@@ -1,6 +1,6 @@
 # UniVerse
 
-A local-first study workspace for university courses: record and transcribe lectures, keep slides and notes together, and turn the material into exam practice with Meta's Muse Spark model.
+A local-first study workspace for university courses that uses two kinds of AI: local models on the Mac's GPU for the daily, private work (transcription, sorting, a tutor), and Meta's Muse Spark for the one heavy job, turning a whole semester into exam practice with checked sources.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)
@@ -26,7 +26,7 @@ Students sit through lectures, slides, past exams and tutorial sheets, but the m
 - **Keeps each lecture in one place:** notes with clickable timestamps into the audio, the slides, and the transcript side by side.
 - **Builds exam practice from the course's own material.** The whole subject (slides as Markdown, transcripts, notes) goes to a large model, and the reply comes back as questions, a study guide and exam-relevance labels. Every claim must quote its source page or transcript line, and the app checks those quotes before importing anything.
 - **Lets you practise offline** with spaced repetition (FSRS), track progress towards the exam date, and search the whole subject semantically (LanceDB).
-- **Includes a local AI tutor** that answers, quizzes or starts from zero, using only passages from the course and citing them.
+- **Runs AI on the Mac itself:** a local model sorts each transcript into lecture content, questions and classmates' side talk (which stays on the laptop), tutors you from the course's own passages with clickable citations, and double-checks answers the automatic grader marked wrong.
 
 ## How we use Meta's models
 
@@ -44,11 +44,30 @@ With API mode on, *Run everything through the API* in the Claude tab does two th
 
 Whatever comes back goes through the same checks as a pasted reply: unknown ids, quotes that don't appear on the cited page and broken lines are rejected, so a bad answer costs no more than a bad paste. Each run asks before sending, because it sends course material to the provider and costs money. The key is read from `UNIVERSE_API_KEY` or the settings file and is never part of an error message. HTTP redirects are refused so the key can't follow one to another host.
 
-**What does *not* use Meta's models:** transcription (whisper.cpp), transcript sorting and the tutor (a local model via LM Studio or Ollama), and the default copy & paste flow. The optional fine-tuning scaffold in [`modal_training/`](modal_training/) defaults to Qwen2.5 and accepts any Hugging Face base model, including Llama, via `--base-model`.
+**What does *not* use Meta's models:** everything that runs on the Mac (next section) and the default copy & paste flow. The optional fine-tuning scaffold in [`modal_training/`](modal_training/) defaults to Qwen2.5 and accepts any Hugging Face base model, including Llama, via `--base-model`.
 
 ### How Muse Code was used to build it
 
 Parts of the code work ran through Muse Code: Claude Code running on `muse-spark-1.3` through the Meta Model API. It did first-pass code reviews and test-first fixes from written briefs, with only file tools and the test runner allowed. Every diff it produced was reviewed and the test suite run before committing. It never saw real student data.
+
+## Local AI on the Mac
+
+Apple Silicon's GPU and unified memory run small models fast enough for everyday work, so UniVerse keeps everything except the whole-course job on the laptop: free, offline, and private.
+
+| What | Runs with | Code |
+|---|---|---|
+| **Transcription** of lectures, German and English mixed | whisper.cpp on the GPU via Metal | [`transcriber.py`](universe/services/transcriber.py) |
+| **Live check while recording:** every 45 s to 3 min it transcribes the last 15 s and shows how clearly the lecturer comes through, so a bad mic is noticed during the lecture | whisper.cpp | [`live_check.py`](universe/services/live_check.py) |
+| **Sorting the transcript** into lecture content, questions, answers and side talk, in the background after each transcription | a local LLM through any OpenAI-compatible server (LM Studio, Ollama, `mlx_lm`); Qwen 3.5 9B is preferred when loaded | [`local_llm.py`](universe/services/local_llm.py), [`relevance.py`](universe/services/relevance.py) |
+| **Tutor chat** (explain, quiz me as we go, start from zero): each turn first searches the course and hands the model the best passages, numbered, so answers cite them as clickable [1], [2] | the same local LLM | [`tutor.py`](universe/services/tutor.py) |
+| **Second opinion in practice:** when the string-and-number grader marks an answer wrong ("1,2 Mio." vs. 1200000), the local model re-reads it and may suggest counting it; the student decides | the same local LLM | [`answer_check.py`](universe/services/answer_check.py) |
+| **PDF → Markdown without the cloud** (optional): Marker reads every page, MinerU's vision model re-reads pages with formulas or tables, and the version that better matches the PDF's own text wins | PyTorch on the GPU (MPS), in separate environments | [`local_conversion.py`](universe/services/local_conversion.py), [`install_converters.sh`](tools/install_converters.sh) |
+| **Semantic search** over slides, transcripts and notes | local embeddings, LanceDB | [`vector_index.py`](universe/services/vector_index.py) |
+| **Who spoke** (optional): lecturer vs. neighbours | sherpa-onnx speaker embeddings | [`speakers.py`](universe/services/speakers.py) |
+
+**Privacy:** side talk the local model attributes to other voices (classmates near the microphone) stays on the Mac unless the student opts in, and lines the student marks private never leave it. Lines in the lecturer's own voice that the small model calls off-topic are still sent, because small models misjudge noisy audio.
+
+**Battery:** background AI pauses on battery below 20 %, a local model idle for 5 minutes is unloaded from memory, and the status bar shows CPU, GPU and battery while AI work runs ([`system_monitor.py`](universe/services/system_monitor.py), [`lmstudio.py`](universe/services/lmstudio.py)).
 
 ## Architecture
 
@@ -127,6 +146,8 @@ brew install whisper-cpp
 mkdir -p ~/.universe_data/models && curl -L -o ~/.universe_data/models/ggml-large-v3-turbo-q5_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
 
+**Optional, for the local AI:** install [LM Studio](https://lmstudio.ai), download a chat model (the app prefers Qwen 3.5 9B; any chat model works), load it and start the local server on its default port 1234. UniVerse finds it on its own; Ollama on port 11434 and `mlx_lm.server` on 8080 work too. Without a server, sorting and the tutor say so and stay off.
+
 **Tests and lint:**
 
 ```bash
@@ -142,7 +163,8 @@ The full feature guide (keyboard shortcuts, local PDF conversion, the local AI s
 ## Tech stack
 
 - **App:** Python 3.11+, PySide6 (Qt 6), PyObjC for native macOS chrome
-- **AI:** Meta Model API (`muse-spark-1.3`) in API mode; whisper.cpp for speech-to-text; any OpenAI-compatible local server (LM Studio, Ollama, `mlx_lm`) for sorting and the tutor
+- **Cloud AI:** Meta Model API (`muse-spark-1.3`) in API mode
+- **Local AI:** whisper.cpp (Metal) for speech-to-text; any OpenAI-compatible local server (LM Studio, Ollama, `mlx_lm`), Qwen 3.5 9B preferred, for sorting, the tutor and answer re-checks; Marker and MinerU (PyTorch, MPS) for on-device PDF conversion
 - **Documents:** PyMuPDF; optional Marker and MinerU for on-device PDF conversion
 - **Search:** LanceDB with an offline hashing embedder (sentence-transformers optional)
 - **Practice:** FSRS spaced repetition, implemented in [`fsrs.py`](universe/services/fsrs.py)
