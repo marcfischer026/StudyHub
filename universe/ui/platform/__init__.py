@@ -20,6 +20,18 @@ def _workspace():
     return NSWorkspace.sharedWorkspace()
 
 
+def quick_tooltips(delay_ms: int) -> None:
+    """Native controls (toolbar, glass capsules) explain themselves after ``delay_ms`` of
+    hovering instead of the system's leisurely default. Only for this process, nothing is saved."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from Foundation import NSUserDefaults
+    except ImportError:  # pyobjc missing
+        return
+    NSUserDefaults.standardUserDefaults().registerDefaults_({"NSInitialToolTipDelay": delay_ms})
+
+
 def reduce_motion() -> bool:
     """The user asked the OS to cut animations; skip ours too."""
     workspace = _workspace()

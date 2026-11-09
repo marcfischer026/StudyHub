@@ -16,7 +16,7 @@ A local-first university learning workspace for Apple Silicon Macs. Organise any
   - **Documents**: every PDF of the open lecture and of its subject in one list. Each has coloured tags: its type (**Slides**, **Past exam**, **Task**) and your own. Right-click a document or use *🏷 Tags* to add or remove tags, create new ones (a colour alone is enough) and change colours; click tags above the list to filter (several narrow it down). Import asks for the type: slides belong to the open lecture, past exams and tasks to the whole subject, and show up under every lecture of it. Changing a tag never moves the file. Below the list is the PDF viewer (PyMuPDF). Scroll continuously through all slides (trackpad, ↑/↓), flip with ←/→ or ◀ ▶, zoom with − / + / Fit (Fit follows the panel width). Drag PDFs onto the panel to import. Drag across slide text to select it and copy it (⌘C or right-click → *Copy* / *Copy page text*); the **Mark** tool highlights text or any area in yellow, green, blue or pink, saved into the PDF (right-click a mark to remove it).
   - **Transcript**: whisper.cpp segments; click a line to play from there.
   - **AI Tutor**: Claude, Practice, Guide, Progress and Search tabs, for the whole subject.
-  - **Recordings**: the lecture's audio files (`sounddevice` records 16 kHz mono WAV), import, transcription, auto-transcribe switch.
+  - **Recordings**: the lecture's audio files (`sounddevice` records 16 kHz mono WAV), import, transcription, auto-transcribe switch. With it on, UniVerse also catches up by itself: shortly after start and every ten minutes it queues every recording without a transcript and, while the local AI runs, every transcript not sorted yet, in all subjects. *Tools → Transcribe and Sort Everything Open* does the same on demand and retries what failed.
 - **Linked timestamps**: `⌘T` inserts `[▶ HH:MM:SS]` at the current recording time or playback position; clicking a stamp plays the audio from that point.
 - **Offline transcription** with whisper.cpp, GPU-accelerated via Metal.
 - **Semantic search** per subject over transcripts, slide pages and notes (LanceDB).
@@ -157,9 +157,13 @@ A laptop microphone also catches what your neighbours say. UniVerse sorts every 
 
 In the **Transcript** panel exam-relevant lines are highlighted ★, questions ❓ and answers 💬 tinted, private talk 🔇 greyed. Filter by *Exam-relevant*, *Questions & answers*, *Hide private talk* … and right-click (several lines at once) to correct a label — your corrections are never overwritten. **Private talk is left out of the Claude export, the search index and the training data;** exam-relevant lines are listed first in the export.
 
+### Forgotten to stop?
+
+When no speech has been heard for 10 minutes while a recording runs (or it has been paused that long), UniVerse asks whether to stop, bounces its Dock icon and sends a notification if you are in another app. It never stops a recording by itself; *Keep Recording* asks again after the same time without speech. Switch it off or change the minutes in *Settings → Recording*.
+
 ### Live check while recording
 
-You can't tell how the laptop mic hears the room compared to your ears. While you record, a status next to the level meter tells you, so you can ask the lecturer to speak up (or move closer) before the lecture is lost:
+You can't tell how the laptop mic hears the room compared to your ears. While you record, a field right beside the Record button tells you in a few words (*Voice clear*, *Voice too quiet*, …; the full wording below is in its tooltip and menu), so you can ask the lecturer to speak up (or move closer) before the lecture is lost:
 
 | Status | Meaning |
 |---|---|

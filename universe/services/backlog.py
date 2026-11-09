@@ -1,0 +1,69 @@
+"""What is still waiting for the computer: recordings without a transcript and
+transcripts the local AI has not sorted yet, across every subject and lecture.
+
+No Qt here. The main window asks for the backlog off the UI thread and queues
+each item as a background job (see ``MainWindow.catch_up``).
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..storage import Lecture, Workspace
+
+# Labels a classifier pass has not touched: nothing yet, or only the offline exam-cue rules.
+UNSORTED_SOURCES = ("", "rules")
+
+
+@dataclass
+class Backlog:
+    untranscribed: list[Path] = field(default_factory=list)  # audio files with no transcript
+    unsorted: list[tuple[Lecture, str]] = field(default_factory=list)  # (lecture, audio stem)
+
+    def __bool__(self) -> bool:
+        return bool(self.untranscribed or self.unsorted)
+
+
+_checked: dict[Path, tuple[int, bool]] = {}  # transcript -> (mtime, needs sorting): a sweep re-reads only changed files
+
+
+def needs_sorting(transcript_json: Path) -> bool:
+    """True if any line has no category and no classifier or hand has been over it.
+    A file that cannot be read is left alone: sorting it would fail the same way."""
+    try:
+        changed = transcript_json.stat().st_mtime_ns
+        known = _checked.get(transcript_json)
+        if known is not None and known[0] == changed:
+            return known[1]
+        segments = json.loads(transcript_json.read_text(encoding="utf-8")).get("segments", [])
+    except (OSError, ValueError, AttributeError):
+        return False
+    waiting = any(
+        isinstance(seg, dict) and not seg.get("category") and seg.get("source", "") in UNSORTED_SOURCES for seg in segments
+    )
+    _checked[transcript_json] = (changed, waiting)
+    return waiting
+
+
+def find(workspace: Workspace, transcribe: bool = True, sort: bool = True, skip: frozenset[Path] = frozenset()) -> Backlog:
+    """The open work in ``workspace``, oldest lecture folder first. ``skip`` holds audio
+    files to leave out, e.g. the recording still being written."""
+    backlog = Backlog()
+    for subject in workspace.subjects():
+        for lecture in subject.lectures():
+            try:
+                audio = lecture.audio_files()
+                done = {p.stem: p for p in lecture.transcripts()}
+            except OSError:
+                continue  # folder went away while we looked
+            for path in audio:
+                if path in skip:
+                    continue
+                if path.stem not in done:
+                    if transcribe:
+                        backlog.untranscribed.append(path)
+                elif sort and needs_sorting(done[path.stem]):
+                    backlog.unsorted.append((lecture, path.stem))
+    return backlog

@@ -22,6 +22,7 @@ def main() -> int:
     window.show()
     window.raise_()  # started from a terminal, macOS would otherwise leave it behind
     window.activateWindow()
+    window.start_catching_up()
     return app.exec()
 
 

@@ -1,0 +1,177 @@
+"""Tests for catching up: what still waits for a transcript or for sorting, in every subject."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import universe  # noqa: E402,F401
+from universe.config import Settings  # noqa: E402
+from universe.ui.main_window import MainWindow  # noqa: E402  (before PySide6: lancedb fails to import after it on Python 3.15)
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from universe.services import backlog  # noqa: E402
+from universe.services.transcriber import Segment, Transcript  # noqa: E402
+from universe.storage import Workspace  # noqa: E402
+
+app = QApplication.instance() or QApplication([])
+
+
+def add_audio(lecture, stem: str) -> Path:
+    path = lecture.dir("audio") / f"{stem}.wav"
+    path.write_bytes(b"RIFF")
+    return path
+
+
+def add_transcript(lecture, stem: str, *segments: Segment) -> Path:
+    return Transcript(f"{stem}.wav", list(segments)).save(lecture.dir("transcripts"))
+
+
+class FindTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Workspace(Path(tempfile.mkdtemp()))
+        self.first = self.workspace.create_subject("Finance").create_lecture("Week 1")
+        self.second = self.workspace.create_subject("Law").create_lecture("Week 1")
+
+    def test_recordings_without_transcript_in_every_subject(self):
+        a, b = add_audio(self.first, "a"), add_audio(self.second, "b")
+        done = add_audio(self.second, "done")
+        add_transcript(self.second, "done", Segment(0, 1, "Hello", category="lecture", source="local"))
+        found = backlog.find(self.workspace)
+        self.assertEqual(found.untranscribed, [a, b])
+        self.assertNotIn(done, found.untranscribed)
+        self.assertEqual(found.unsorted, [])
+
+    def test_transcript_no_classifier_has_seen_waits_for_sorting(self):
+        add_audio(self.first, "a")
+        add_transcript(self.first, "a", Segment(0, 1, "Hello"), Segment(1, 2, "In the exam", exam=True, source="rules"))
+        found = backlog.find(self.workspace)
+        self.assertEqual([(lec.path, stem) for lec, stem in found.unsorted], [(self.first.path, "a")])
+
+    def test_line_marked_by_hand_without_category_does_not_keep_it_open(self):
+        add_audio(self.first, "a")
+        add_transcript(
+            self.first,
+            "a",
+            Segment(0, 1, "Hello", category="lecture", source="local"),
+            Segment(1, 2, "Important", exam=True, source="manual"),  # exam set by hand, category never chosen
+            Segment(2, 3, "Hm", source="local"),  # the model answered with no usable category
+        )
+        self.assertFalse(backlog.find(self.workspace))
+
+    def test_running_recording_and_switched_off_parts_are_left_out(self):
+        running = add_audio(self.first, "running")
+        add_audio(self.first, "b")
+        add_transcript(self.first, "b", Segment(0, 1, "Hello"))
+        self.assertFalse(backlog.find(self.workspace, sort=False, skip=frozenset({running})))
+        self.assertEqual(backlog.find(self.workspace, transcribe=False).untranscribed, [])
+
+    def test_sorted_meanwhile_is_noticed(self):
+        add_audio(self.first, "a")
+        path = add_transcript(self.first, "a", Segment(0, 1, "Hello"))
+        self.assertTrue(backlog.needs_sorting(path))
+        add_transcript(self.first, "a", Segment(0, 1, "Hello", category="lecture", source="local"))
+        os.utime(path, ns=(1, path.stat().st_mtime_ns + 1_000_000))  # a later write, even on a coarse clock
+        self.assertFalse(backlog.needs_sorting(path))
+
+    def test_broken_transcript_is_left_alone(self):
+        add_audio(self.first, "a")
+        (self.first.dir("transcripts") / "a.json").write_text("{not json")
+        self.assertFalse(backlog.find(self.workspace))
+
+
+class CatchUpTests(unittest.TestCase):
+    """The window queues what the sweep found, quietly, and does not hammer on failures."""
+
+    def setUp(self):
+        patcher = mock.patch("universe.ui.main_window.QMessageBox")
+        self.message_box = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.window = MainWindow(Settings())
+        self.addCleanup(self.window.deleteLater)
+        self.window._catch_up_timer.start()  # as after start_catching_up(), without the sweep at start
+        self.addCleanup(self.window._catch_up_timer.stop)
+        self.window.workspace = Workspace(Path(tempfile.mkdtemp()))
+        self.lecture = self.window.workspace.create_subject("Finance").create_lecture("Week 1")
+        self.submitted: list = []
+        self.window.jobs.find = lambda key: None
+        self.window.jobs.submit = lambda kind, title, fn, on_done=None, on_fail=None, key=None: (
+            self.submitted.append((kind, key, on_fail)) or object()
+        )
+        # The sweep runs in place instead of on a worker thread.
+        self.window._start = lambda worker, on_done=None, on_fail=None, pool=None: on_done(worker.fn())
+        for target, value in (("transcriber.check_setup", []), ("local_llm.find_server", ("url", "model"))):
+            patch = mock.patch(f"universe.ui.main_window.{target}", return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def kinds(self) -> list[str]:
+        return [kind for kind, _, _ in self.submitted]
+
+    def test_everything_open_is_queued_without_dialogs(self):
+        add_audio(self.lecture, "a")
+        add_audio(self.lecture, "b")
+        add_transcript(self.lecture, "b", Segment(0, 1, "Hello"))
+        self.window.catch_up()
+        self.assertEqual(self.kinds(), ["transcribe", "classify"])
+        self.message_box.warning.assert_not_called()
+
+    def test_switched_off_in_settings_queues_nothing(self):
+        add_audio(self.lecture, "a")
+        add_audio(self.lecture, "b")
+        add_transcript(self.lecture, "b", Segment(0, 1, "Hello"))
+        self.window.settings.auto_transcribe = False
+        self.window.settings.local_classify = False
+        self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+        self.window.catch_up(manual=True)  # the menu command does it anyway
+        self.assertEqual(self.kinds(), ["transcribe", "classify"])
+
+    def test_sorting_waits_while_the_local_ai_is_not_running(self):
+        add_audio(self.lecture, "b")
+        add_transcript(self.lecture, "b", Segment(0, 1, "Hello"))
+        from universe.services import local_llm
+
+        with mock.patch("universe.ui.main_window.local_llm.find_server", side_effect=local_llm.LocalLLMUnavailable("off")):
+            self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+        self.window.catch_up()
+        self.assertEqual(self.kinds(), ["classify"])
+
+    def test_failed_transcription_is_not_retried_by_itself(self):
+        add_audio(self.lecture, "a")
+        self.window.catch_up()
+        self.submitted.pop()[2]("whisper crashed")
+        self.message_box.warning.assert_not_called()  # a status line, no dialog in the middle of a lecture
+        self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+        self.window.catch_up(manual=True)
+        self.assertEqual(self.kinds(), ["transcribe"])
+
+    def test_window_that_was_not_started_begins_no_work_on_its_own(self):
+        add_audio(self.lecture, "a")
+        self.window._catch_up_timer.stop()
+        self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+
+    def test_running_recording_is_not_transcribed(self):
+        path = add_audio(self.lecture, "a")
+        recorder = self.window.audio.recorder
+        recorder.path, recorder._stream = path, object()
+        self.addCleanup(setattr, recorder, "_stream", None)
+        self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

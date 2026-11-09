@@ -26,8 +26,9 @@ Three columns in a `QSplitter` (`universe/ui/workbench.py`) replace the floating
   get centre space. Practice stays a tab inside AI Tutor for now.
 - Toolbar: on macOS a native `NSToolbar` (Liquid Glass on macOS 26), elsewhere a Qt
   toolbar. From left: sidebar toggle, Record, Timestamp, mode switcher, Export / Import,
-  inspector toggle. With the native toolbar, timer, level meter and microphone sit in the
-  status bar. No breadcrumb: the window title already says where you are,
+  inspector toggle. With the native toolbar, how well the lecturer is heard shows in a small field beside Record
+  (coloured dot, two or three words, hidden unless recording); timer, level meter and
+  microphone sit in the status bar. No breadcrumb: the window title already says where you are,
   and the toolbar needs that room at half-screen width.
 - Status bar: holds the activity indicator and transient messages. Its panel shows CPU, GPU and memory in the app's own colours (usage_chart.py), quiet on purpose. Each readout is the value (memory in GB of the total) with the window's high, low and average under it. Below is a two-minute chart: three smooth lines (saturated blue for CPU, teal for GPU, orange for memory, each at least 4.8:1 on the chart background, which is white in light mode) on a three-level grid, a dot where each line is now with its value beside it, and the values at any moment on hover. Secondary text is a step darker than the muted token, for contrast on the tinted panel. The chart runs one reading behind the clock, so lines grow in continuously instead of jumping a segment every two seconds. The numbers glide to each reading. Nothing flashes, and Reduce motion stops the movement. The popup is a panel inside the main window, not a window of its own: in a full-screen window on macOS a separate popup window can switch Spaces and flickers when it resizes. It closes on Esc or a click outside, and it resizes only when its content needs it, growing upwards from the status bar.
 - **Narrow windows:** when the window is too narrow for every part you want (half a laptop

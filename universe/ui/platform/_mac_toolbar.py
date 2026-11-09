@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import objc
 from AppKit import (
+    NSBezierPath,
+    NSButton,
     NSColor,
+    NSFont,
     NSImage,
     NSImageSymbolConfiguration,
     NSObject,
@@ -19,8 +22,10 @@ from AppKit import (
 from PySide6.QtGui import QColor, QCursor
 
 from .. import style
-from .toolbar import SPACE, Button, Group, Menu
+from .toolbar import SPACE, Button, Group, Menu, Status
 
+IMAGE_LEADING = 7  # NSImageLeading
+TOOLBAR_BEZEL = 11  # NSBezelStyleToolbar (NSBezelStyleTexturedRounded before macOS 14)
 SELECT_ONE = 0  # NSToolbarItemGroupSelectionModeSelectOne
 PROMINENT = 1  # NSToolbarItemStyleProminent (macOS 26)
 
@@ -32,12 +37,29 @@ def _ns_color(color: str):
     return NSColor.colorWithSRGBRed_green_blue_alpha_(c.redF(), c.greenF(), c.blueF(), 1.0)
 
 
-def _symbol(name: str, label: str, tint: str = ""):
+def _symbol(name: str, label: str, tint: str = "", inner: str = ""):
+    """``inner``: colour of the glyph inside a filled symbol, e.g. the square in stop.circle.fill."""
     image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, label)
     if image is not None and tint:
-        config = NSImageSymbolConfiguration.configurationWithPaletteColors_([_ns_color(tint)])
+        colors = [_ns_color(inner), _ns_color(tint)] if inner else [_ns_color(tint)]
+        config = NSImageSymbolConfiguration.configurationWithPaletteColors_(colors)
         image = image.imageWithSymbolConfiguration_(config)
     return image
+
+
+def _dot(color: str, size: float = 8.0):
+    """A filled circle in ``color``. Drawn, not a symbol: a button paints symbols in its own text colour."""
+    fill = _ns_color(color)
+
+    def draw(rect) -> bool:
+        fill.setFill()
+        NSBezierPath.bezierPathWithOvalInRect_(rect).fill()
+        return True
+
+    def spaced(rect) -> bool:  # room after the dot: a button sets image and title close together
+        return draw(((rect.origin.x, rect.origin.y), (size, size)))
+
+    return NSImage.imageWithSize_flipped_drawingHandler_((size + 4, size), False, spaced)
 
 
 class UniVerseToolbarDelegate(NSObject):
@@ -58,7 +80,9 @@ class UniVerseToolbarDelegate(NSObject):
         return self.items.get(str(identifier))
 
     def clicked_(self, sender):
-        handler = self.handlers.get(str(sender.itemIdentifier()))
+        # Toolbar items carry an item identifier; the button inside a Status item its own.
+        own = sender.itemIdentifier() if sender.respondsToSelector_("itemIdentifier") else sender.identifier()
+        handler = self.handlers.get(str(own))
         if handler is not None:
             handler(sender)
 
@@ -79,6 +103,8 @@ class NativeToolbar:
                 self._group(spec)
             elif isinstance(spec, Menu):
                 self._menu(spec)
+            elif isinstance(spec, Status):
+                self._status(spec)
         self.toolbar = NSToolbar.alloc().initWithIdentifier_("UniVerseMain")
         self.toolbar.setDelegate_(self.delegate)
         self.toolbar.setDisplayMode_(NSToolbarDisplayModeIconOnly)
@@ -108,7 +134,8 @@ class NativeToolbar:
             checked = action.isCheckable() and action.isChecked()
             name = spec.symbol_when_checked if checked and spec.symbol_when_checked else spec.symbol
             label = action.text().replace("&", "")
-            item.setImage_(_symbol(name, label, "white" if spec.prominent else spec.tint))
+            swapped = name != spec.symbol and name.endswith(".fill") and spec.tint
+            item.setImage_(_symbol(name, label, "white" if spec.prominent else spec.tint, "white" if swapped else ""))
             item.setLabel_(label)
             item.setToolTip_(action.toolTip() or label)
             item.setEnabled_(action.isEnabled())
@@ -143,6 +170,38 @@ class NativeToolbar:
         for _, action in spec.choices:
             action.changed.connect(refresh)
         self.delegate.handlers[spec.key] = chosen
+
+    def _status(self, spec: Status) -> None:
+        button = NSButton.buttonWithTitle_target_action_("", self.delegate, "clicked:")
+        button.setIdentifier_(spec.key)
+        button.setBezelStyle_(TOOLBAR_BEZEL)
+        button.setImagePosition_(IMAGE_LEADING)
+        button.setFont_(NSFont.systemFontOfSize_(NSFont.smallSystemFontSize() + 1))
+        item = NSToolbarItem.alloc().initWithItemIdentifier_(spec.key)
+        item.setView_(button)
+        self.delegate.items[spec.key] = item
+        self.delegate.order.append(spec.key)
+        shown = {}  # what the button shows now: the timer asks ten times a second
+
+        def refresh() -> None:
+            action = spec.action
+            now = {"text": action.text(), "tip": action.toolTip(), "color": spec.color(), "visible": action.isVisible()}
+            if now == shown:
+                return
+            shown.update(now)
+            button.setImage_(_dot(now["color"]))
+            button.setTitle_(now["text"])
+            button.setToolTip_(now["tip"] or now["text"])
+            button.sizeToFit()
+            item.setLabel_(now["text"])
+            if hasattr(item, "setHidden_"):  # macOS 15+
+                item.setHidden_(not now["visible"])
+            else:
+                button.setHidden_(not now["visible"])
+
+        refresh()
+        spec.action.changed.connect(refresh)
+        self.delegate.handlers[spec.key] = lambda _sender: spec.menu().popup(QCursor.pos())
 
     def _menu(self, spec: Menu) -> None:
         item = NSToolbarItem.alloc().initWithItemIdentifier_(spec.key)

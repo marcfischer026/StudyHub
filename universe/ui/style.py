@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
 
 # Muted blue, hue ~210°: calm enough for hours of reading, kept off the stock
 # macOS blue and out of the indigo/violet band. Contrast ≥ 5:1 in both themes.
@@ -231,7 +231,23 @@ def stylesheet(t: Tokens | None = None) -> str:
     """
 
 
+TOOLTIP_DELAY_MS = 400  # hovering this long over a button explains it (Qt's default is 700)
+
+
+class _QuickTips(QProxyStyle):
+    """The platform style, with tooltips that come up sooner."""
+
+    def styleHint(self, hint, option=None, widget=None, returnData=None) -> int:
+        if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
+            return TOOLTIP_DELAY_MS
+        return super().styleHint(hint, option, widget, returnData)
+
+
 def apply(app: QApplication) -> None:
+    from .platform import quick_tooltips
+
+    app.setStyle(_QuickTips())  # the app takes ownership
+    quick_tooltips(TOOLTIP_DELAY_MS)
     app.setStyleSheet(stylesheet())
     # Switching macOS between light and dark while the app runs: rebuild with the new tokens.
     # Icons look their colour up when painted, so they follow by themselves.

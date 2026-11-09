@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -40,6 +41,7 @@ from ..services.audio_player import AudioPlayer, duration, needs_playback_copy
 from ..services.audio_recorder import AudioRecorder
 from ..services import live_check
 from ..services.live_check import LiveMonitor, LiveStatus
+from ..services.stop_reminder import StopReminder
 from ..services.timestamps import format_seconds
 from ..storage import Lecture, clock_time, write_slide_marks, write_timeline
 from . import icons, style
@@ -55,11 +57,13 @@ def open_mic_privacy_settings() -> None:
 
 class AudioController(QObject):
     filesChanged = Signal()
+    filesImported = Signal()  # audio came in from outside: it may want a transcript
     currentChanged = Signal()
     recordingChanged = Signal(bool)
     recordingFinished = Signal(object)  # Path
     transcribeRequested = Signal(object)  # Path
     silenceDetected = Signal()
+    stopSuggested = Signal(str, int)  # "silence" | "paused", minutes it has lasted: forgotten to stop?
     error = Signal(str)
     tick = Signal()
 
@@ -74,6 +78,7 @@ class AudioController(QObject):
         self._slide_marks: list[dict] = []  # page turns of the running recording
         self.live: LiveMonitor | None = None
         self._silence_warned = False
+        self._stop_reminder = StopReminder(settings.stop_reminder_minutes * 60)
 
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self._on_tick)
@@ -134,6 +139,7 @@ class AudioController(QObject):
             last = self.lecture.import_file(path, "audio")
         self.filesChanged.emit()
         self.select(last)
+        self.filesImported.emit()
 
     def release(self) -> None:
         """Let go of open files (before the sidebar renames/deletes folders)."""
@@ -159,6 +165,7 @@ class AudioController(QObject):
         self._slide_marks = []
         write_timeline(path, self._timeline)
         self._silence_warned = False
+        self._stop_reminder.restart()
         language = lecture.subject.meta.get("language") or self.settings.whisper_language
         self.live = LiveMonitor(self.settings, language=language)
         self.recorder.monitor = self.live
@@ -258,7 +265,19 @@ class AudioController(QObject):
         ):
             self._silence_warned = True
             self.silenceDetected.emit()
+        if self.recorder.recording and self.settings.stop_reminder:
+            reminder = self._stop_reminder
+            reminder.quiet_seconds = self.settings.stop_reminder_minutes * 60  # may change in Settings meanwhile
+            now = time.monotonic()
+            state = self.live.status.state if self.live is not None else "listening"
+            reason = reminder.update(now, state, self.recorder.paused)
+            if reason:
+                self.stopSuggested.emit(reason, round(reminder.quiet_for(now) / 60))
         self.tick.emit()
+
+    def keep_recording(self) -> None:
+        """Answer to the stop reminder: carry on, and ask again only after as much quiet again."""
+        self._stop_reminder.restart()
 
     def shutdown(self) -> None:
         self.stop_recording()
@@ -305,12 +324,17 @@ class RecordControls(QWidget):
         self.live_menu = QMenu(self)
         self.live_menu.aboutToShow.connect(self._fill_live_menu)
         self.live.setMenu(self.live_menu)
+        # The same verdict in a few words, for the field beside Record in the native toolbar.
+        self.live_action = QAction(self)
+        self.live_action.setVisible(False)
+        self.live_state = "listening"
 
         self.warning = QPushButton("No sound — fix microphone")
         self.warning.setObjectName("warningButton")
         self.warning.setIcon(icons.icon("triangle-alert", style.WARNING))
         self.warning.clicked.connect(self._show_mic_help)
         self.warning.hide()
+        self._live_in_toolbar = False
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -342,9 +366,11 @@ class RecordControls(QWidget):
         self.pause_btn.setVisible(recording)
         self.time.setVisible(recording)
         self.level.setVisible(recording)
-        self.live.setVisible(recording)
+        self.live.setVisible(recording and not self._live_in_toolbar)
         self.live.setText("Listening…")
         self.live.setIcon(icons.dot(LIVE_COLORS.get("listening", style.NEUTRAL)))
+        self._show_live("listening", "Listening…")
+        self.live_action.setVisible(recording)
         if not recording:
             self.warning.hide()
             self.level.setValue(0)
@@ -359,7 +385,22 @@ class RecordControls(QWidget):
                 status = self.audio.live.status
                 self.live.setText(live_summary(status, rec.elapsed()))
                 self.live.setIcon(icons.dot(LIVE_COLORS.get(status.state, style.NEUTRAL)))
-                self.live.setToolTip(live_details(status, rec.elapsed()) + "\n\nClick for what the computer heard.")
+                details = live_details(status, rec.elapsed()) + "\n\nClick for what the computer heard."
+                self.live.setToolTip(details)
+                self._show_live(status.state, details)
+
+    def _show_live(self, state: str, details: str) -> None:
+        self.live_state = state
+        self.live_action.setText(LIVE_SHORT.get(state, "Listening…"))
+        self.live_action.setToolTip(details)
+
+    def live_color(self) -> str:
+        return LIVE_COLORS.get(self.live_state, style.NEUTRAL)
+
+    def move_live_to_toolbar(self) -> None:
+        """The native toolbar shows the verdict beside Record; the status bar keeps time, level and microphone."""
+        self._live_in_toolbar = True
+        self.live.hide()
 
     def _fill_live_menu(self) -> None:
         self.live_menu.clear()
@@ -608,7 +649,10 @@ class RecordingsPanel(QWidget):
         self.transcribe_btn.setObjectName("primaryButton")
         self.transcribe_btn.clicked.connect(self._transcribe)
         self.auto = QCheckBox("Auto-transcribe")
-        self.auto.setToolTip("Transcribe automatically after recording")
+        self.auto.setToolTip(
+            "Transcribe every recording by itself: right after recording, and whatever is still\n"
+            "open in any subject (imported audio, work a quit interrupted) once the app runs."
+        )
         self.auto.setChecked(audio.settings.auto_transcribe)
         self.auto.toggled.connect(self._set_auto)
         self.progress = QProgressBar(maximum=100)
@@ -770,6 +814,16 @@ LIVE_COLORS = {
     "okay": style.WARNING,
     "quiet": style.DANGER,
     "neighbours": style.ATTENTION,
+}
+# For the field beside Record: the verdict in two or three words, details in its tooltip and menu.
+LIVE_SHORT = {
+    "listening": "Listening…",
+    "silence": "No speech",
+    "no_lecturer": "Lecturer not heard",
+    "clear": "Voice clear",
+    "okay": "Voice a bit quiet",
+    "quiet": "Voice too quiet",
+    "neighbours": "Neighbours louder",
 }
 HEARD_FRESH_S = 90  # older live checks no longer describe the room
 

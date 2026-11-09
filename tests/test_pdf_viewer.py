@@ -124,5 +124,64 @@ class PdfViewerTests(unittest.TestCase):
         self.assertEqual(viewer.selected_text(), "Entropy measures disorder")
 
 
+class LastPageTests(unittest.TestCase):
+    """Each PDF opens on the page it was left on."""
+
+    def make(self, name: str, pages: int) -> Path:
+        doc = pymupdf.open()
+        for n in range(pages):
+            doc.new_page(width=600, height=400).insert_text((50, 100), f"Page {n + 1}")
+        path = Path(self.folder) / name
+        doc.save(path)
+        return path
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.slides, self.exam = self.make("slides.pdf", 8), self.make("exam.pdf", 3)
+        self.viewer = PdfViewer()
+        self.viewer.resize(700, 600)
+
+    def open(self, path: Path) -> None:
+        self.viewer.open_file(path)
+        QApplication.processEvents()  # the jump to the page runs once the pages are laid out
+
+    def test_switching_away_and_back_lands_on_the_same_page(self):
+        self.open(self.slides)
+        self.viewer.go_to_page(6)
+        self.open(self.exam)
+        self.assertEqual(self.viewer.page.value(), 1)
+        self.viewer.go_to_page(2)
+        self.open(self.slides)
+        self.assertEqual(self.viewer.page.value(), 6)
+        self.open(self.exam)
+        self.assertEqual(self.viewer.page.value(), 2)
+
+    def test_position_survives_a_restart(self):
+        self.open(self.slides)
+        self.viewer.go_to_page(5)
+        saved = self.viewer.saved_positions()
+        again = PdfViewer()
+        again.resize(700, 600)
+        again.positions = saved
+        again.open_file(self.slides)
+        QApplication.processEvents()
+        self.assertEqual(again.page.value(), 5)
+
+    def test_shorter_file_under_the_same_name_opens_on_its_last_page(self):
+        self.viewer.positions = {str(self.exam): 40}
+        self.open(self.exam)
+        self.assertEqual(self.viewer.page.value(), 3)
+
+    def test_turning_back_to_the_start_is_remembered_too(self):
+        self.open(self.slides)
+        self.viewer.go_to_page(6)
+        self.open(self.exam)
+        self.open(self.slides)
+        self.viewer.go_to_page(1)
+        self.open(self.exam)
+        self.open(self.slides)
+        self.assertEqual(self.viewer.page.value(), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -131,8 +131,23 @@ class SettingsDialog(QDialog):
         if current and self.input_device.findData(current) < 0:
             self.input_device.addItem(f"{current} (not connected)", current)
         self.input_device.setCurrentIndex(max(0, self.input_device.findData(current)))
+        self.stop_reminder = QCheckBox("Remind me to stop a recording that has gone quiet")
+        self.stop_reminder.setChecked(self.settings.stop_reminder)
+        self.stop_reminder_minutes = QSpinBox(minimum=2, maximum=120, suffix=" min")
+        self.stop_reminder_minutes.setValue(self.settings.stop_reminder_minutes)
+        self.stop_reminder_minutes.setEnabled(self.settings.stop_reminder)
+        self.stop_reminder.toggled.connect(self.stop_reminder_minutes.setEnabled)
         return _form(
             ("Microphone", self.input_device),
+            (None, self.stop_reminder),
+            ("Ask after", self.stop_reminder_minutes),
+            (
+                None,
+                _hint(
+                    "When no speech has been heard for this long (or the recording has been paused that long), "
+                    "UniVerse asks whether to stop. It never stops a recording by itself."
+                ),
+            ),
             (None, _hint("Recordings are 16 kHz mono WAV, the format whisper.cpp expects.")),
         )
 
@@ -361,6 +376,8 @@ class SettingsDialog(QDialog):
         s.whisper_threads = self.whisper_threads.value()
         s.auto_transcribe = self.auto_transcribe.isChecked()
         s.input_device = self.input_device.currentData()
+        s.stop_reminder = self.stop_reminder.isChecked()
+        s.stop_reminder_minutes = self.stop_reminder_minutes.value()
         s.local_classify = self.local_classify.isChecked()
         s.ai_recheck = self.ai_recheck.isChecked()
         s.local_llm_url = self.local_llm_url.text().strip()

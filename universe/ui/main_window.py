@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import json
 import subprocess
+import sys
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from ..config import Settings
 from ..professors import ProfessorStore
-from ..services import local_llm, moodle_ical, relevance, transcriber
+from ..services import backlog, local_llm, moodle_ical, relevance, transcriber
 from ..services.pdf_tools import guess_kind
 from ..services.subject_model import load_subject, locate
 from ..services.vector_index import SubjectIndex, get_embedder
@@ -49,6 +51,9 @@ from .workbench import MODES, Workbench
 from .workers import Worker
 
 DRAG_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
+CATCH_UP_AFTER_START_MS = 4000  # the window is up and the last lecture open before the folders are searched
+CATCH_UP_EVERY_MS = 10 * 60 * 1000
+CATCH_UP_TRIES = {"transcribe": 1, "classify": 3}  # automatic tries per file and session; by hand always works
 COMPACT_TOOLBAR_BELOW = 1200  # window width at which the mode switcher drops its labels
 # View menu: (part, title, shortcut). ⌥⌘ keeps ⌘1–⌘4 free for workspace modes.
 PART_ACTIONS = (
@@ -57,6 +62,17 @@ PART_ACTIONS = (
     ("documents", "Documents", "Ctrl+Alt+P"),
     ("inspector", "Inspector", "Ctrl+Alt+I"),
 )
+
+
+def notify(title: str, text: str) -> None:
+    """A macOS notification, for when the window is not in front. Best effort."""
+    if sys.platform != "darwin":
+        return
+    script = f"display notification {json.dumps(text, ensure_ascii=False)} with title {json.dumps(title, ensure_ascii=False)}"
+    try:
+        subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
 
 
 def dropped_files(mime) -> list[Path]:
@@ -76,6 +92,9 @@ class MainWindow(QMainWindow):
         self._keep_alive: set[Worker] = set()
         self._events: list[moodle_ical.Event] = []
         self._ready = False
+        self._stop_box: QMessageBox | None = None  # "still recording?", while it is up
+        self._catching_up = False  # a sweep for open work is looking through the folders
+        self._catch_up_failures: dict[tuple, int] = {}  # job key -> failed automatic tries this session
 
         self.setWindowTitle("UniVerse")
         self.resize(1440, 900)
@@ -105,6 +124,9 @@ class MainWindow(QMainWindow):
 
         self.sidebar = Sidebar(self.workspace)
         self.documents = DocumentsPanel(self._import_folder)
+        self.documents.viewer.positions = {
+            str(k): v for k, v in settings.slide_positions.items() if isinstance(v, int)
+        }  # each PDF opens on the page it was left on
         self.documents.viewer.figureClipped.connect(self._add_figure)
         self.documents.viewer.linkRequested.connect(self._link_page)
         self.transcript = TranscriptPanel()
@@ -146,6 +168,8 @@ class MainWindow(QMainWindow):
         self._moodle_timer.start()
         if transcriber.check_setup(settings):
             self.statusBar().showMessage("Transcription not set up — see Tools → Check Transcription Setup.", 8000)
+        self._catch_up_timer = QTimer(self, interval=CATCH_UP_EVERY_MS)  # runs once start_catching_up() is called
+        self._catch_up_timer.timeout.connect(self.catch_up)
 
     # --- layout -------------------------------------------------------------
 
@@ -226,13 +250,14 @@ class MainWindow(QMainWindow):
 
     def _install_native_toolbar(self) -> None:
         """macOS 26: Liquid Glass toolbar with SF Symbols; the Qt toolbar steps out of the way."""
-        T = native_toolbar
+        T, controls = native_toolbar, self.record_controls
         modes = {"lecture": "note.text", "read": "book", "review": "clock.arrow.circlepath", "exam": "checklist"}
         self._native_toolbar = T.install(
             self,
             [
                 T.Button("sidebar", "sidebar.left", self.part_actions["sidebar"]),
                 T.Button("record", "record.circle", self.record_action, symbol_when_checked="stop.circle.fill", tint="red"),
+                T.Status("live", controls.live_action, controls.live_color, lambda: controls.live_menu),
                 T.Button("stamp", "timer", self.stamp_action),
                 T.SPACE,
                 T.Group("modes", [(modes.get(key, "circle"), action) for key, action in self.mode_actions.items()]),
@@ -244,8 +269,10 @@ class MainWindow(QMainWindow):
         )
         self.toolbar.hide()
         self.toolbar.toggleViewAction().setVisible(False)
-        # Timer, level, live check and microphone move to the status bar; Record sits in the toolbar.
+        # Record and how well the lecturer is heard sit in the toolbar; timer, level and
+        # microphone move to the status bar.
         self.record_controls.record_btn.hide()
+        self.record_controls.move_live_to_toolbar()
         self.statusBar().insertPermanentWidget(0, self.record_controls)
 
     def _build_mode_switcher(self) -> QWidget:
@@ -382,6 +409,8 @@ class MainWindow(QMainWindow):
         tools = bar.addMenu("&Tools")
         add(tools, "Rebuild Search Index (Subject)", self._rebuild_index)
         add(tools, "Check Transcription Setup", self._check_whisper)
+        catch_up = add(tools, "Transcribe and Sort Everything Open", lambda: self.catch_up(manual=True))
+        catch_up.setToolTip("Every recording without a transcript and every unsorted transcript, in all subjects")
 
         view = bar.addMenu("&View")
         for action in self.part_actions.values():
@@ -428,6 +457,8 @@ class MainWindow(QMainWindow):
         self.audio.recordingChanged.connect(self._on_recording_changed)
         self.audio.recordingFinished.connect(self._on_recording_finished)
         self.audio.transcribeRequested.connect(self.transcribe)
+        self.audio.filesImported.connect(self.catch_up)
+        self.recordings.auto.toggled.connect(lambda on: on and self.catch_up())
         self.recordings.deleteRequested.connect(self.delete_recordings)
         self.recordings.moveRequested.connect(self.move_recordings)
         self.sidebar.recordingsDropped.connect(self.move_recordings)
@@ -435,6 +466,7 @@ class MainWindow(QMainWindow):
             lambda: self.statusBar().showMessage("The microphone is silent — click the warning in the toolbar for help.")
         )
         self.audio.error.connect(lambda msg: QMessageBox.warning(self, "Audio", msg))
+        self.audio.stopSuggested.connect(self._suggest_stop)
 
         self.notes.seekRequested.connect(self._seek_from_notes)
         self.notes.anchorActivated.connect(self._jump_to_anchor)
@@ -719,7 +751,45 @@ class MainWindow(QMainWindow):
             if document and shown:
                 self.audio.start_slide_marks(document.folder, document.path.name, shown[1])
 
+    def _suggest_stop(self, reason: str, minutes: int) -> None:
+        """The recording has gone quiet for a while: ask, never stop it unasked."""
+        if self._stop_box is not None or not self.audio.recording:
+            return
+        what = (
+            f"The recording has been paused for {minutes} minutes."
+            if reason == "paused"
+            else f"No speech for {minutes} minutes — is the lecture over?"
+        )
+        box = self._stop_box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Still recording?")
+        box.setText(f"Still recording. {what}")
+        box.setInformativeText(
+            "Nothing stops by itself. If you keep recording, UniVerse asks again after the same time "
+            "without speech. Switch the reminder off in Settings → Recording."
+        )
+        stop = box.addButton("Stop Recording", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("Keep Recording", QMessageBox.ButtonRole.RejectRole))
+        box.setWindowModality(Qt.WindowModality.NonModal)  # notes stay usable while it waits
+
+        def answered(_result=None) -> None:
+            self._stop_box = None
+            if not self.audio.recording:
+                return
+            if box.clickedButton() is stop:
+                self.toggle_recording()
+            else:
+                self.audio.keep_recording()
+
+        box.finished.connect(answered)
+        box.show()
+        QApplication.alert(self)  # the Dock icon bounces if you are in another app
+        if not self.isActiveWindow():
+            notify("UniVerse is still recording", what)
+
     def _on_recording_finished(self, path: Path) -> None:
+        if self._stop_box is not None:  # stopped some other way: the question is moot
+            self._stop_box.close()
         self.statusBar().showMessage(f"Saved {path.name}.", 6000)
         self.recordings.refresh()
 
@@ -834,12 +904,16 @@ class MainWindow(QMainWindow):
         if not self.documents.open_page(folder, pdf, page):
             self.statusBar().showMessage(f"{label or pdf} is not in this lecture's documents.", 6000)
 
-    def transcribe(self, audio_path: Path) -> None:
-        """Queue a whisper.cpp transcription (see the activity indicator, bottom right)."""
+    def transcribe(self, audio_path: Path, automatic: bool = False) -> bool:
+        """Queue a whisper.cpp transcription (see the activity indicator, bottom right).
+        ``automatic``: queued by :meth:`catch_up`, so nothing pops up and no pane is switched.
+        Returns whether a job was queued."""
         problems = transcriber.check_setup(self.settings)
         if problems:
-            QMessageBox.warning(self, "Transcription", "\n\n".join(problems))
-            return
+            if not automatic:
+                QMessageBox.warning(self, "Transcription", "\n\n".join(problems))
+            return False
+        key = ("transcribe", str(audio_path))
         # The file may belong to a lecture other than the open one (recording kept
         # running while switching), so derive it from the path: <Subject>/Lectures/<Lecture>/audio/<file>.
         lecture = Lecture(Subject(audio_path.parents[3]), audio_path.parents[1])
@@ -867,31 +941,108 @@ class MainWindow(QMainWindow):
             if self._is_open(lecture):
                 self.transcript.refresh(select_stem=audio_path.stem)
                 self.recordings.refresh()
-                self.workbench.inspector.show_pane("transcript")
+                if not automatic:
+                    self.workbench.inspector.show_pane("transcript")
             if self.settings.local_classify:
                 self.classify(lecture, only=audio_path.stem, automatic=True)  # stage 3; re-indexes when done
             else:
                 self.schedule_index(lecture)
 
-        queued = self.jobs.submit(
-            "transcribe",
-            f"Transcribing {audio_path.stem}",
-            job,
-            done,
-            lambda message: QMessageBox.warning(self, "Transcription failed", message),
-            key=("transcribe", str(audio_path)),
-        )
-        if queued is None:
+        def failed(message):
+            if automatic:
+                self._catch_up_failures[key] = self._catch_up_failures.get(key, 0) + 1
+                self.statusBar().showMessage(
+                    f"Could not transcribe {audio_path.name}: {message.splitlines()[0] if message else 'unknown error'} "
+                    "— try “Transcribe” in the Recordings panel.",
+                    12000,
+                )
+            else:
+                QMessageBox.warning(self, "Transcription failed", message)
+
+        queued = self.jobs.submit("transcribe", f"Transcribing {audio_path.stem}", job, done, failed, key=key)
+        if queued is None and not automatic:
             self.statusBar().showMessage(f"{audio_path.name} is already being transcribed.", 4000)
+        return queued is not None
+
+    # --- catching up: everything not transcribed or not sorted yet ----------
+
+    def start_catching_up(self) -> None:
+        """Whatever was left open (imported audio, a quit in mid-queue, the local AI not running
+        then) is picked up shortly after start and looked for again every few minutes. Called by
+        the app's entry point, so a window built elsewhere (tests) starts no work on its own."""
+        self._catch_up_timer.start()
+        QTimer.singleShot(CATCH_UP_AFTER_START_MS, self.catch_up)
+
+    def catch_up(self, manual: bool = False) -> None:
+        """Queue every recording without a transcript and every transcript the local AI has
+        not sorted, in all subjects. Runs by itself (Settings: auto-transcribe, sort with the
+        local AI); ``manual`` is the menu command, which also retries what failed before."""
+        if manual:
+            self._catch_up_failures.clear()
+        elif not self._catch_up_timer.isActive():
+            return  # not switched on (see start_catching_up)
+        if self._catching_up:
+            return
+        settings = self.settings
+        ready = not transcriber.check_setup(settings)
+        want_transcripts = ready and (manual or settings.auto_transcribe)
+        want_sorting = manual or settings.local_classify
+        if not (want_transcripts or want_sorting):
+            if manual:
+                self.statusBar().showMessage("Transcription is not set up — see Tools → Check Transcription Setup.", 8000)
+            return
+        recorder = self.audio.recorder
+        skip = frozenset({recorder.path}) if self.audio.recording and recorder.path else frozenset()
+
+        def look():
+            ai_running = False
+            if want_sorting:
+                try:
+                    local_llm.find_server(settings)
+                    ai_running = True
+                except local_llm.LocalLLMUnavailable:
+                    pass  # sorting waits until the local AI runs; the next sweep asks again
+            return backlog.find(self.workspace, want_transcripts, ai_running, skip), ai_running
+
+        def found(result) -> None:
+            self._catching_up = False
+            open_work, ai_running = result
+            tried = self._catch_up_failures
+            queued = 0
+            for path in open_work.untranscribed:
+                if tried.get(("transcribe", str(path)), 0) < CATCH_UP_TRIES["transcribe"] and path.exists():
+                    queued += self.transcribe(path, automatic=True)
+            for lecture, stem in open_work.unsorted:
+                key = ("classify", str(lecture.path), stem)
+                if tried.get(key, 0) < CATCH_UP_TRIES["classify"] and lecture.path.exists():
+                    queued += self.classify(lecture, only=stem, automatic=True)
+            if queued:
+                self.statusBar().showMessage(
+                    f"Catching up: {queued} recording{'s' * (queued != 1)} queued to transcribe or sort "
+                    "(progress: bottom right).",
+                    8000,
+                )
+            elif manual:
+                waiting = "" if ai_running or not want_sorting else " Sorting waits for the local AI (start LM Studio)."
+                self.statusBar().showMessage(f"Nothing left to transcribe.{waiting}", 8000)
+
+        self._catching_up = True
+        self._start(Worker(look), found, lambda _message: setattr(self, "_catching_up", False))
 
     # --- relevance: what is lecture content, what is side talk -------------
 
-    def classify(self, lecture: Lecture, only: str = "", automatic: bool = False) -> None:
+    def classify(self, lecture: Lecture, only: str = "", automatic: bool = False) -> bool:
         """Queue sorting of transcript segments with the local LLM (lecture / question /
-        answer / off_topic, exam hints). ``only`` limits it to one audio stem."""
-        context = relevance.course_context(lecture)
+        answer / off_topic, exam hints). ``only`` limits it to one audio stem.
+        Returns whether a job was queued."""
+        key = ("classify", str(lecture.path), only)
+        if self.jobs.find(key):
+            if not automatic:
+                self.statusBar().showMessage("This transcript is already being sorted.", 4000)
+            return False
 
         def job(progress, control):
+            context = relevance.course_context(lecture)  # reads the slides: not on the UI thread
             paths = lecture.transcripts()
             targets = [(n, p) for n, p in enumerate(paths, start=1) if not only or p.stem == only]
             for done_count, (t_no, path) in enumerate(targets):
@@ -926,6 +1077,7 @@ class MainWindow(QMainWindow):
         def failed(message):
             self.schedule_index(lecture)
             if automatic:
+                self._catch_up_failures[key] = self._catch_up_failures.get(key, 0) + 1
                 self.statusBar().showMessage(
                     "Local AI not reachable — transcript not sorted. Start LM Studio, then use "
                     "“Sort with local AI” in the Transcript panel (or let Claude do it via Export).",
@@ -934,10 +1086,7 @@ class MainWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, "Sort with local AI", message)
 
-        title = f"Sorting {only or lecture.name}"
-        if self.jobs.submit("classify", title, job, done, failed, key=("classify", str(lecture.path), only)) is None:
-            if not automatic:
-                self.statusBar().showMessage("This transcript is already being sorted.", 4000)
+        return self.jobs.submit("classify", f"Sorting {only or lecture.name}", job, done, failed, key=key) is not None
 
     def _on_jobs_changed(self) -> None:
         """Mirror the running job in the Recordings and Transcript panels."""
@@ -1100,6 +1249,7 @@ class MainWindow(QMainWindow):
             self.activity._apply_battery_rules()
             self.activity.refresh()
             self.ai.claude.show_api_mode()
+            self.catch_up()  # auto-transcribe or the local AI may just have been switched on
             if not self.settings.moodle_calendar_url:
                 self._set_events([])
             self.refresh_moodle()
@@ -1189,6 +1339,7 @@ class MainWindow(QMainWindow):
         self.settings.layout = self.workbench.state()
         self.settings.last_subject = self.subject.name if self.subject else ""
         self.settings.last_lecture = self.lecture.name if self.lecture else ""
+        self.settings.slide_positions = self.documents.viewer.saved_positions()
         self.settings.save()
         study_pool.waitForDone(5000)
         workers.index_pool.waitForDone(5000)

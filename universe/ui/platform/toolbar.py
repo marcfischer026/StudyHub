@@ -44,6 +44,18 @@ class Menu:
     menu: Callable
 
 
+@dataclass
+class Status:
+    """A small field with a coloured dot and a few words, e.g. how well the microphone
+    hears the lecturer. It shows ``action``'s text and tooltip, hides with the action,
+    and opens ``menu`` on a click."""
+
+    key: str
+    action: QAction
+    color: Callable[[], str]  # the dot, e.g. "#1A7F37"
+    menu: Callable
+
+
 SPACE = "space"  # flexible space between the left and right clusters
 
 

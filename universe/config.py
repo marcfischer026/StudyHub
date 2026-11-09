@@ -97,6 +97,8 @@ class Settings:
     local_llm_model: str = ""  # "" = best installed chat model (local_llm.PREFERRED_MODELS)
     ai_recheck: bool = True  # practice: a local LLM looks again at answers the automatic check marked wrong
     local_llm_unload_after: int = 300  # seconds without AI work before the model is unloaded; 0 = keep loaded
+    stop_reminder: bool = True  # ask whether to stop when a running recording has gone quiet (stop_reminder.py)
+    stop_reminder_minutes: int = 10  # minutes without speech (or paused) before asking
     live_check: bool = True  # while recording, transcribe a few seconds every 30 s to show what the mic understands
     speaker_model: str = ""  # speaker-embedding .onnx in models_dir(); "" = best found (needs sherpa-onnx)
     speaker_threshold: float = 0.2  # cosine similarity above which two voices count as one (tuned for TitaNet-small)
@@ -110,6 +112,7 @@ class Settings:
     layout: dict = field(default_factory=dict)  # Workbench.state(): divider positions, shown parts, inspector pane
     last_subject: str = ""
     last_lecture: str = ""
+    slide_positions: dict = field(default_factory=dict)  # PDF path -> page it was left on (PdfViewer.positions)
     settings_version: int = 2
 
     def whisper_model_path(self) -> Path:

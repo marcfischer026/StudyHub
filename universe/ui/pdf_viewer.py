@@ -39,6 +39,7 @@ from .platform import floating
 from .style import ACCENT
 
 PAGE_GAP = 12
+REMEMBERED_POSITIONS = 300  # PDFs whose last page is kept; the oldest drop out
 GLASS_ROOM = 48  # extra space below the last page for the floating controls
 KEEP_RENDERED = 6  # pages beyond this distance from the viewport drop their pixmap
 WORD_SLACK = 3  # points: a press this close to a word starts a text selection, not an area
@@ -151,6 +152,7 @@ class PdfViewer(QWidget):
         self.fit_mode = True  # zoom follows the panel width until the user zooms by hand
         self.page_labels: list[SlidePage] = []
         self._shown: tuple[Path, int] | None = None  # what pageChanged last said
+        self.positions: dict[str, int] = {}  # PDF path -> page it was left on; the window keeps it across restarts
         self._jumping = False  # on the way to a page: the ones passed are not page turns
         self._settle = QTimer(self, singleShot=True, interval=1500)  # scrolled pages count once they stay
         self._settle.timeout.connect(self._emit_settled)
@@ -335,6 +337,21 @@ class PdfViewer(QWidget):
         """Open file name and page, if a PDF is showing."""
         return (self.path.name, self.page.value()) if self.doc is not None else None
 
+    def _remember_position(self) -> None:
+        if self.doc is None or self.path is None:
+            return
+        key = str(self.path)
+        self.positions.pop(key, None)  # back in as the newest
+        if self.page.value() > 1:  # page 1 is where a PDF opens anyway
+            self.positions[key] = self.page.value()
+        while len(self.positions) > REMEMBERED_POSITIONS:
+            del self.positions[next(iter(self.positions))]
+
+    def saved_positions(self) -> dict[str, int]:
+        """Every remembered page, the open PDF included: for the settings file."""
+        self._remember_position()
+        return dict(self.positions)
+
     # --- document -----------------------------------------------------------
 
     def _clear_pages(self) -> None:
@@ -361,6 +378,7 @@ class PdfViewer(QWidget):
         """Show ``path``, or ``message`` when there is nothing to show."""
         self._settle.stop()
         self._pending = None
+        self._remember_position()
         if self.doc is not None:
             self.doc.close()
             self.doc = None
@@ -379,14 +397,15 @@ class PdfViewer(QWidget):
             label = SlidePage(self, i)
             self.pages_layout.addWidget(label)
             self.page_labels.append(label)
+        start = min(max(1, self.positions.get(str(path), 1)), max(1, self.doc.page_count))  # where you left it
         self.page.blockSignals(True)
         self.page.setMaximum(max(1, self.doc.page_count))
-        self.page.setValue(1)
+        self.page.setValue(start)
         self.page.blockSignals(False)
         self.page_count.setText(f"/ {self.doc.page_count}")
         if self.fit_mode:
             self.zoom = self._fit_zoom()
-        self._apply_zoom(keep_page=1)
+        self._apply_zoom(keep_page=start)
         self._glass_changed()
 
     # --- zoom ---------------------------------------------------------------
