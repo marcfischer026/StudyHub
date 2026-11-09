@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..config import LANGUAGES, Settings, data_root, installed_models
-from ..services import api_mode, lmstudio, local_llm, moodle_ical
+from ..services import api_mode, lmstudio, local_llm, moodle_ical, updater
 from ..services.audio_recorder import AudioRecorder
 from . import workers
 from .segmented import SegmentedTabs
@@ -34,6 +35,12 @@ def find_models(settings: Settings) -> tuple[str, list[str]]:
     """(base url, chat model ids) of the local AI server ``settings`` points at."""
     url, model = local_llm.find_server(dataclasses.replace(settings, local_llm_model=""))
     return url, local_llm.rank_models(lmstudio.chat_models(lmstudio.server_root(url)) or [model])
+
+
+def version_line() -> str:
+    """E.g. "0.1.0 · stable (updates itself)"."""
+    stable = updater.channel() == "stable"
+    return f"{__version__} · {'stable' if stable else 'development (your working copy)'}"
 
 
 def _form(*rows) -> QWidget:
@@ -266,6 +273,9 @@ class SettingsDialog(QDialog):
 
     def _general_tab(self) -> QWidget:
         self.embedding_model = QLineEdit(self.settings.embedding_model)
+        self.auto_update = QCheckBox("Install updates by itself")
+        self.auto_update.setChecked(self.settings.auto_update)
+        self.auto_update.setEnabled(updater.channel() == "stable")
         reveal = QPushButton("Show in Finder", autoDefault=False)
         reveal.clicked.connect(lambda: subprocess.run(["open", str(data_root())]))
         folder_row = QHBoxLayout()
@@ -275,6 +285,15 @@ class SettingsDialog(QDialog):
         folder = QWidget()
         folder.setLayout(folder_row)
         return _form(
+            ("Version", QLabel(version_line())),
+            (None, self.auto_update),
+            (
+                None,
+                _hint(
+                    "UniVerse is the everyday version and follows the released (stable) state. UniVerse Dev runs the "
+                    "working copy and never updates itself. An update is used from the next start."
+                ),
+            ),
             ("Data folder", folder),
             (None, _hint("Set UNIVERSE_DATA_DIR before starting UniVerse to use another folder.")),
             ("Search embedding model", self.embedding_model),
@@ -390,6 +409,7 @@ class SettingsDialog(QDialog):
         s.moodle_calendar_url = self.moodle_url.text().strip()
         s.battery_pause_below = self.battery_pause_below.value()
         s.only_when_charging = self.only_when_charging.isChecked()
+        s.auto_update = self.auto_update.isChecked()
         s.embedding_model = self.embedding_model.text().strip() or Settings().embedding_model
         s.save()
 

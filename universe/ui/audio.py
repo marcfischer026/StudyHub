@@ -464,7 +464,8 @@ class RecordControls(QWidget):
         box.setText("UniVerse is recording, but the microphone delivers silence.")
         box.setInformativeText(
             "• Pick another microphone from the microphone menu (an iPhone or headset mic may be selected but not nearby).\n"
-            "• Or allow microphone access for the app you launched UniVerse from (Terminal, iTerm, VS Code, Claude) "
+            "• Or allow microphone access for UniVerse (started from its icon) or for the app you launched it from "
+            "(Terminal, iTerm, VS Code, Claude) "
             "in System Settings → Privacy & Security → Microphone, then restart UniVerse."
         )
         open_btn = box.addButton("Open Privacy Settings", QMessageBox.ButtonRole.ActionRole)

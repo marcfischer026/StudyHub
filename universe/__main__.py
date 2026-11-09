@@ -2,20 +2,55 @@
 
 from __future__ import annotations
 
+import os
 import sys
+from datetime import datetime
+from pathlib import Path
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
+from . import __version__
 from .config import Settings
+from .services import updater
 from .ui import style
 from .ui.main_window import MainWindow
 
+ICONS = Path(__file__).parent / "ui" / "assets" / "app"
+TOOL_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")  # whisper-cli, ffmpeg, git
+
+
+def app_name() -> str:
+    return "UniVerse" if updater.channel() == "stable" or "UNIVERSE_CHANNEL" not in os.environ else "UniVerse Dev"
+
+
+def prepare_process(name: str) -> None:
+    """Started from its icon the app gets a bare PATH and would call itself "Python" in the
+    menu bar: add Homebrew's tools and give the process the app's name."""
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join([*(d for d in TOOL_DIRS if d not in paths and Path(d).is_dir()), *paths])
+    if sys.platform != "darwin":
+        return
+    try:
+        from Foundation import NSBundle
+    except ImportError:  # pyobjc missing: only the name in the menu bar is off
+        return
+    info = NSBundle.mainBundle().localizedInfoDictionary() or NSBundle.mainBundle().infoDictionary()
+    if info is not None:
+        info["CFBundleName"] = name
+
 
 def main() -> int:
+    name = app_name()
+    prepare_process(name)
+    print(f"{datetime.now():%Y-%m-%d %H:%M} {name} {__version__} · {updater.app_dir()} · {sys.executable}", flush=True)
     app = QApplication(sys.argv)
-    app.setApplicationName("UniVerse")
-    app.setApplicationDisplayName("UniVerse")
+    app.setApplicationName("UniVerse")  # also names the settings; the same for both versions
+    app.setApplicationDisplayName(name)
     app.setOrganizationName("UniVerse")
+    icon = ICONS / f"{name}.png"
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))  # the Dock icon, however the app was started
     style.apply(app)
     settings = Settings.load()
     window = MainWindow(settings)

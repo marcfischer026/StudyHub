@@ -30,9 +30,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import __version__
 from ..config import Settings
 from ..professors import ProfessorStore
-from ..services import backlog, local_llm, moodle_ical, relevance, transcriber
+from ..services import backlog, local_llm, moodle_ical, relevance, transcriber, updater
 from ..services.pdf_tools import guess_kind
 from ..services.subject_model import load_subject, locate
 from ..services.vector_index import SubjectIndex, get_embedder
@@ -56,6 +57,7 @@ from .workers import Worker
 
 DRAG_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
 CATCH_UP_AFTER_START_MS = 4000  # the window is up and the last lecture open before the folders are searched
+UPDATE_AFTER_START_MS = 8000  # stable only: look for a released update once the app is up
 CATCH_UP_EVERY_MS = 10 * 60 * 1000
 CATCH_UP_TRIES = {"transcribe": 1, "classify": 3}  # automatic tries per file and session; by hand always works
 COMPACT_TOOLBAR_BELOW = 1200  # window width at which the mode switcher drops its labels
@@ -122,6 +124,7 @@ class MainWindow(QMainWindow):
         self._events: list[moodle_ical.Event] = []
         self._ready = False
         self._stop_box: QMessageBox | None = None  # "still recording?", while it is up
+        self._updating = False  # an update check is on its way
         self._catching_up = False  # a sweep for open work is looking through the folders
         self._catch_up_failures: dict[tuple, int] = {}  # job key -> failed automatic tries this session
 
@@ -439,6 +442,7 @@ class MainWindow(QMainWindow):
         tools = bar.addMenu("&Tools")
         add(tools, "Rebuild Search Index (Subject)", self._rebuild_index)
         add(tools, "Check Transcription Setup", self._check_whisper)
+        add(tools, "Check for Updates…", lambda: self.check_for_updates(manual=True))
         catch_up = add(tools, "Transcribe and Sort Everything Open", lambda: self.catch_up(manual=True))
         catch_up.setToolTip("Every recording without a transcript and every unsorted transcript, in all subjects")
 
@@ -996,12 +1000,56 @@ class MainWindow(QMainWindow):
 
     # --- catching up: everything not transcribed or not sorted yet ----------
 
+    # --- updates: the everyday (stable) app keeps itself current -------------
+
+    def check_for_updates(self, manual: bool = False) -> None:
+        """Stable only: fetch what was released and install it; it is used from the next start.
+        By itself this runs once after start (Settings → General); ``manual`` is the menu command."""
+        if updater.channel() != "stable":
+            if manual:
+                QMessageBox.information(
+                    self,
+                    "Updates",
+                    "This is UniVerse Dev: it runs your working copy and never updates itself.\n\n"
+                    "The everyday app, UniVerse, follows the stable branch (tools/release.sh moves it).",
+                )
+            return
+        if self._updating or not (manual or self.settings.auto_update):
+            return
+        self._updating = True
+
+        def done(found) -> None:
+            self._updating = False
+            if found is None:
+                if manual:
+                    QMessageBox.information(self, "Updates", f"UniVerse {__version__} is up to date.")
+                return
+            what = f"UniVerse {found.version}" if found.version and found.version != __version__ else "An update"
+            self.statusBar().showMessage(f"{what} is installed — quit and open UniVerse again to use it.")
+            if manual:
+                notes = "\n".join(f"• {line}" for line in found.notes)
+                QMessageBox.information(
+                    self, "Updates", f"{what} is installed. Quit and open UniVerse again to use it.\n\n{notes}"
+                )
+            elif not self.isActiveWindow():
+                notify("UniVerse was updated", "Quit and open it again to use the new version.")
+
+        def failed(message: str) -> None:
+            self._updating = False
+            if manual:
+                QMessageBox.warning(self, "Updates", f"Could not update:\n{message}")
+            else:  # offline in the lecture hall is normal: say it quietly, try again next start
+                self.statusBar().showMessage(f"No update check: {message}", 6000)
+
+        self._start(Worker(updater.update), done, failed)
+
     def start_catching_up(self) -> None:
         """Whatever was left open (imported audio, a quit in mid-queue, the local AI not running
         then) is picked up shortly after start and looked for again every few minutes. Called by
         the app's entry point, so a window built elsewhere (tests) starts no work on its own."""
         self._catch_up_timer.start()
         QTimer.singleShot(CATCH_UP_AFTER_START_MS, self.catch_up)
+        QTimer.singleShot(UPDATE_AFTER_START_MS, self.check_for_updates)
 
     def catch_up(self, manual: bool = False) -> None:
         """Queue every recording without a transcript and every transcript the local AI has

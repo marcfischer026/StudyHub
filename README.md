@@ -160,6 +160,26 @@ pipx run ruff check .
 
 The full feature guide (keyboard shortcuts, local PDF conversion, the local AI sorting, speaker recognition, data layout, troubleshooting) is in [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md).
 
+## Run it as an app (stable and Dev)
+
+```bash
+.venv/bin/python tools/install_app.py   # --stable or --dev for just one
+```
+
+This puts two apps into `~/Applications` (needs git and the Xcode command line tools):
+
+| App | Code it runs | Data | Updates |
+|---|---|---|---|
+| **UniVerse** | its own clone on the `stable` branch, in `~/Library/Application Support/UniVerse/app`, with its own Python environment | `~/.universe_data`, your real lectures | by itself |
+| **UniVerse Dev** (graphite icon, DEV tag) | this checkout as it is | `~/.universe_data_dev`; only the speech models are shared | never |
+
+- **Updates:** a few seconds after start UniVerse fetches the `stable` branch, fast-forwards to it, installs new requirements if `requirements.txt` changed, and asks you to quit and reopen. It never updates over changes made in its copy, and a failed install leaves the old version in place. Switch it off in *Settings → General*; *Tools → Check for Updates* runs it by hand.
+- **Releasing:** `tools/release.sh` (or `tools/release.sh 0.2.0` to set the version and tag) runs the tests, pushes `main` and moves `stable` to it.
+- **Why a real app:** the launcher ([`tools/launcher.c`](tools/launcher.c)) runs Python inside the app itself, so the Dock and menu bar show UniVerse and macOS asks for the microphone on behalf of UniVerse, not of a terminal.
+- **Keys and logs:** optional keys such as `UNIVERSE_API_KEY` are read from `.env` in the app's code folder or from `~/.config/universe/env`; logs go to `~/Library/Logs/UniVerse/`.
+
+Starting from a terminal (`.venv/bin/python -m universe`) works as before.
+
 ## Tech stack
 
 - **App:** Python 3.11+, PySide6 (Qt 6), PyObjC for native macOS chrome

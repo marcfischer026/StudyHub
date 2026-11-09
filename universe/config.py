@@ -107,6 +107,7 @@ class Settings:
     api_url: str = ""  # OpenAI-compatible base URL
     api_key: str = ""  # UNIVERSE_API_KEY wins over this
     api_model: str = ""
+    auto_update: bool = True  # the installed stable app updates itself at start (services/updater.py); Dev never does
     embedding_model: str = "all-MiniLM-L6-v2"  # used only if sentence-transformers is installed
     window_geometry: str = ""
     layout: dict = field(default_factory=dict)  # Workbench.state(): divider positions, shown parts, inspector pane
