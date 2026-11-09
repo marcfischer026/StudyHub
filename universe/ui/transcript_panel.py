@@ -76,7 +76,8 @@ class TranscriptPanel(QWidget):
         self.filter = QComboBox()
         self.filter.addItems(FILTERS)
         self.filter.currentIndexChanged.connect(lambda _i: self._apply_filter())
-        self.find = QLineEdit(placeholderText="Find in transcript…")
+        self.find = QLineEdit(placeholderText="Find in transcript…", objectName="searchField")
+        self.find.addAction(icons.icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.find.setClearButtonEnabled(True)
         self.find.textChanged.connect(lambda _t: self._apply_filter())
 

@@ -85,7 +85,7 @@ class AIPanel(QWidget):
 
     def _build_search_tab(self) -> QWidget:
         tab = QWidget()
-        self.query = QLineEdit(placeholderText="Ask or search across transcripts, slides and notes…")
+        self.query = QLineEdit(placeholderText="Ask or search across transcripts, slides and notes…", objectName="searchField")
         self.query.returnPressed.connect(self._search)
         self.scope = QComboBox()
         self.scope.addItems(["Whole subject", "This lecture"])

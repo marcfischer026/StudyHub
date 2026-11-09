@@ -41,6 +41,7 @@ from ..storage import DOC_TYPES, TAG_PALETTE, Document, Lecture, Subject, import
 from . import icons, style
 from .pdf_viewer import PdfViewer
 
+LIST_ROOM = 190  # px the document list takes at most by itself; drag the divider for more
 EMPTY_TEXT = "No documents yet.\n\nClick “Import PDF…” or drag a PDF file here."
 FILTERED_TEXT = "No document has all the selected tags."
 UNKNOWN_TAG_COLOR = TAG_PALETTE["Grey"]
@@ -188,7 +189,7 @@ class DocumentsPanel(QWidget):
         self.viewer = PdfViewer()
         import_btn = QPushButton("Import PDF…")
         import_btn.clicked.connect(self.import_pdf)
-        self.tags_btn = QToolButton(text="Tags")
+        self.tags_btn = QToolButton(text="Tags", objectName="sidebarAction")
         self.tags_btn.setIcon(icons.icon("tag"))
         self.tags_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.tags_btn.setToolTip("Add or remove tags on the selected document (or right-click it)")
@@ -214,7 +215,8 @@ class DocumentsPanel(QWidget):
         top.addWidget(self.filter_bar, 1)
         top.addWidget(self.tags_btn, alignment=Qt.AlignmentFlag.AlignTop)
         top.addWidget(import_btn, alignment=Qt.AlignmentFlag.AlignTop)
-        split = QSplitter(Qt.Orientation.Vertical)
+        split = self.split = QSplitter(Qt.Orientation.Vertical)
+        self._listed = -1  # rows the list was last sized for
         split.addWidget(self.list)
         split.addWidget(self.viewer)
         split.setStretchFactor(0, 0)
@@ -263,6 +265,13 @@ class DocumentsPanel(QWidget):
         current = next((i for i, doc in enumerate(shown) if doc.path == keep), 0 if shown else -1)
         self.list.setCurrentRow(current)
         self.list.blockSignals(False)
+        # As tall as its rows and no taller: the slide gets the rest, and no empty box when there is nothing to list.
+        rows = sum(self.list.sizeHintForRow(i) for i in range(self.list.count()))
+        self.list.setMaximumHeight(rows + 2 * self.list.frameWidth() + 2)
+        self.list.setVisible(bool(shown))
+        if self.list.count() != self._listed:  # a divider you dragged stays until the list changes
+            self._listed = self.list.count()
+            self.split.setSizes([min(self.list.maximumHeight(), LIST_ROOM), 10_000])
         self.tags_btn.setEnabled(bool(shown))
         self._open_current()
 

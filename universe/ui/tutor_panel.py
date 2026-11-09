@@ -55,7 +55,7 @@ class TutorPanel(ScopedPanel):
         self.browser = QTextBrowser()
         self.browser.setOpenLinks(False)
         self.browser.anchorClicked.connect(self.open_link)
-        self.input = QLineEdit(placeholderText="Ask a question or answer the tutor…")
+        self.input = QLineEdit(placeholderText="Ask a question or answer the tutor…", objectName="searchField")
         self.input.returnPressed.connect(self.send)
         self.send_btn = QPushButton("Send")
         self.send_btn.clicked.connect(self.send)

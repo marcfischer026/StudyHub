@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import icons
+from . import icons, style
 from .platform import floating
 from .style import ACCENT
 
@@ -248,14 +248,16 @@ class PdfViewer(QWidget):
         self.pages_layout.setSpacing(PAGE_GAP)
         self.pages_layout.setContentsMargins(PAGE_GAP, PAGE_GAP, PAGE_GAP, PAGE_GAP)
         self.pages_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        # Laid over the page area, not into the page column: there a wrapped label is cut off.
         self.message = QLabel("", alignment=Qt.AlignmentFlag.AlignCenter, wordWrap=True)
         self.message.setObjectName("muted")
-        self.pages_layout.addWidget(self.message)
+        self.message.setContentsMargins(style.SPACE[4], style.SPACE[4], style.SPACE[4], style.SPACE[4])
 
         self.scroll = QScrollArea(widgetResizable=True)
         self.scroll.setWidget(self.pages)
         self.scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.scroll.verticalScrollBar().valueChanged.connect(self._update_visible)
+        self.message.setParent(self.scroll.viewport())
         self.scroll.viewport().installEventFilter(self)
         self.scroll.installEventFilter(self)  # ← / → flip slides; ↑ ↓ and the trackpad scroll
         self._refit = QTimer(self, singleShot=True, interval=120)
@@ -367,7 +369,9 @@ class PdfViewer(QWidget):
     def _show_message(self, text: str) -> None:
         self._clear_pages()
         self.message.setText(text)
+        self.message.setGeometry(self.scroll.viewport().rect())
         self.message.show()
+        self.message.raise_()
         self.page.setMaximum(1)
         self.page_count.setText("/ 0")
         self.prev_btn.setEnabled(False)
@@ -443,8 +447,10 @@ class PdfViewer(QWidget):
         QTimer.singleShot(0, lambda: self.go_to_page(keep_page))
 
     def eventFilter(self, obj, event) -> bool:
-        if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize and self.fit_mode:
-            self._refit.start()
+        if obj is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self.message.setGeometry(self.scroll.viewport().rect())
+            if self.fit_mode:
+                self._refit.start()
         if obj is self.scroll and event.type() == QEvent.Type.KeyPress and event.modifiers() == Qt.KeyboardModifier.NoModifier:
             step = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1}.get(event.key())
             if step and self.page_labels:
@@ -453,7 +459,7 @@ class PdfViewer(QWidget):
         return super().eventFilter(obj, event)
 
     def _refit_now(self) -> None:
-        if self.doc is not None and self.fit_mode and abs(self._fit_zoom() - self.zoom) > 0.01:
+        if self.doc is not None and self.fit_mode and abs(self._fit_zoom() - self.zoom) > 0.001:  # 0.01 left a wide slide up to 10 px over the edge
             self._set_zoom(self._fit_zoom(), manual=False)
 
     # --- navigation and lazy rendering --------------------------------------

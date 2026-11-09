@@ -117,6 +117,17 @@ def describe(context: dict) -> tuple[str | None, str | None]:
 # Heading sizes as QTextCharFormat.FontSizeAdjustment (0 = body size). Calmer than Qt's
 # Markdown defaults (3/2/1), so a heading fits a narrow column without breaking mid-word.
 HEADING_SIZE = {1: 2, 2: 1, 3: 0}
+# Air for reading (px): between the lines of a paragraph, below every paragraph or list item,
+# and above a heading so it belongs to what follows. Markdown stores none of it.
+LINE_GAP, BLOCK_GAP, HEADING_ABOVE = 3, 6, 16
+
+
+def spaced(block_fmt: QTextBlockFormat, level: int, first: bool = False) -> QTextBlockFormat:
+    """``block_fmt`` with the editor's spacing for a heading of ``level`` (0: normal text)."""
+    block_fmt.setLineHeight(LINE_GAP, QTextBlockFormat.LineHeightTypes.LineDistanceHeight.value)
+    block_fmt.setTopMargin(HEADING_ABOVE if level and not first else 0)
+    block_fmt.setBottomMargin(BLOCK_GAP)
+    return block_fmt
 LINE_CHARS = 75  # longest line in characters; wider panes get side margins instead
 
 
@@ -263,7 +274,7 @@ class NoteEditor(QWidget):
         self.edit.cursorPositionChanged.connect(self._update_format_buttons)
         self.edit.currentCharFormatChanged.connect(lambda _fmt: self._update_format_buttons())
 
-        self.find_field = QLineEdit(placeholderText="Find in notes…")
+        self.find_field = QLineEdit(placeholderText="Find in notes…", objectName="searchField")
         self.find_field.setClearButtonEnabled(True)
         self.find_field.textChanged.connect(lambda _t: self._find(0))
         self.find_field.returnPressed.connect(lambda: self._find(1))
@@ -356,11 +367,14 @@ class NoteEditor(QWidget):
         self._loading = True
         # Figures are linked as "figures/x.png", relative to the lecture folder.
         self.edit.document().setBaseUrl(QUrl.fromLocalFile(f"{lecture.path}/") if lecture else QUrl())
+        self.edit.document().setUndoRedoEnabled(False)  # ⌘Z must not take the typesetting below back
         self.edit.setMarkdown(lecture.read_notes() if lecture else "")
         self._apply_bottom_room()
         self._size_headings()
+        self._space_blocks()
         self._fit_images()
         self._restore_anchors(lecture.read_anchors() if lecture else [])
+        self.edit.document().setUndoRedoEnabled(True)
         self._loading = False
         self.edit.blockSignals(False)
         self.dirty = False
@@ -437,6 +451,14 @@ class NoteEditor(QWidget):
                 line = QTextCursor(block)
                 line.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
                 line.mergeCharFormat(char_fmt)
+            block = block.next()
+
+    def _space_blocks(self) -> None:
+        """Loaded notes get the editor's line and paragraph spacing; what is typed after inherits it."""
+        block = self.edit.document().begin()
+        while block.isValid():
+            first = block.blockNumber() == 0
+            QTextCursor(block).setBlockFormat(spaced(block.blockFormat(), block.blockFormat().headingLevel(), first))
             block = block.next()
 
     def _fit_images(self) -> None:
@@ -579,7 +601,7 @@ class NoteEditor(QWidget):
         block_fmt = cursor.blockFormat()
         level = 0 if block_fmt.headingLevel() == level else level
         block_fmt.setHeadingLevel(level)
-        cursor.setBlockFormat(block_fmt)
+        cursor.setBlockFormat(spaced(block_fmt, level, first=cursor.blockNumber() == 0))
         char_fmt = QTextCharFormat()
         char_fmt.setProperty(QTextCharFormat.Property.FontSizeAdjustment, HEADING_SIZE.get(level, 0))
         char_fmt.setFontWeight(QFont.Weight.Bold if level else QFont.Weight.Normal)

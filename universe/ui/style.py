@@ -157,7 +157,12 @@ def stylesheet(t: Tokens | None = None) -> str:
     /* Floating panels (workbench.Panel) on a quiet window background; inside, no boxes in boxes. */
     QMainWindow, QSplitter#workbench, QSplitter#centerSplit {{ background: {t.window}; }}
     QStatusBar {{ background: {t.window}; border: none; }}
+    QStatusBar::item {{ border: none; }}
     Panel QAbstractScrollArea {{ border: none; }}
+    /* A scrolling area inside a panel is the panel's own surface, not a second, greyer box in it. */
+    /* Only the viewport and what it shows: a rule that reaches the scroll bars turns them into Qt's own. */
+    Panel QScrollArea, Panel QScrollArea > QWidget#qt_scrollarea_viewport,
+    Panel QScrollArea > QWidget#qt_scrollarea_viewport > QWidget {{ background: transparent; }}
 
     /* A macOS segmented control (segmented.py): a light track, the chosen segment raised. */
     QFrame#segmentTrack {{ background: {t.hover}; border-radius: {m}px; }}
@@ -204,13 +209,23 @@ def stylesheet(t: Tokens | None = None) -> str:
     }}
     QListWidget#lectureList::item:hover {{ border-color: {t.accent}; }}
 
-    QLineEdit#sidebarSearch {{
+    /* Every find and ask field: a soft filled capsule like the sidebar's, no hard frame. */
+    QLineEdit#sidebarSearch, QLineEdit#searchField {{
         background: {t.hover}; border: none; border-radius: {m}px; padding: 4px 6px; min-height: 18px;
     }}
+    QLineEdit#searchField:focus {{ background: {t.card}; border: 1px solid {t.accent}; padding: 3px 5px; }}
     QTreeWidget#subjectTree {{ border: none; background: transparent; }}
     QTreeWidget#subjectTree::item {{ padding: 4px; border-radius: {s}px; }}
     QTreeWidget#subjectTree::item:hover {{ background: {t.hover}; }}
     QTreeWidget#subjectTree::item:selected {{ background: {t.accent_fill}; color: white; }}
+    /* A lecture's row starts in the indent: one pill across both, not two blues side by side. */
+    QTreeWidget#subjectTree::branch {{ background: transparent; }}
+    QTreeWidget#subjectTree::branch:selected {{
+        background: {t.accent_fill}; border-top-left-radius: {s}px; border-bottom-left-radius: {s}px;
+    }}
+    QTreeWidget#subjectTree::item:!has-children:selected {{
+        border-top-left-radius: 0; border-bottom-left-radius: 0;
+    }}
 
     QTextEdit#notesEdit {{ border: none; font-size: 15px; }}
     QToolButton#activityLabel {{ border: none; padding: 0 4px; }}

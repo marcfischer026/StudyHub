@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QFile, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -21,6 +21,10 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QStackedWidget,
+    QStatusBar,
+    QStyle,
+    QStyleOption,
+    QStylePainter,
     QToolBar,
     QToolButton,
     QWidget,
@@ -62,6 +66,31 @@ PART_ACTIONS = (
     ("documents", "Documents", "Ctrl+Alt+P"),
     ("inspector", "Inspector", "Ctrl+Alt+I"),
 )
+
+
+class StatusBar(QStatusBar):
+    """The status bar, kept clear of the window's rounded corners: Qt paints a message 6 px
+    from the edge whatever the margins say, so the message is painted here."""
+
+    INSET = style.SPACE[2]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setContentsMargins(self.INSET, 0, self.INSET, 0)  # the widgets on the right
+        self.setSizeGripEnabled(False)
+        self.messageChanged.connect(lambda _text: self.update())
+
+    def paintEvent(self, event) -> None:
+        painter = QStylePainter(self)
+        option = QStyleOption()
+        option.initFrom(self)
+        painter.drawPrimitive(QStyle.PrimitiveElement.PE_PanelStatusBar, option)
+        text = self.currentMessage()
+        if text:
+            room = self.rect().adjusted(self.INSET, 0, -self.INSET, 0)
+            text = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, room.width())
+            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            painter.drawText(room, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine, text)
 
 
 def notify(title: str, text: str) -> None:
@@ -108,6 +137,7 @@ class MainWindow(QMainWindow):
                 self.setWindowFlag(Qt.WindowType.ExpandedClientAreaHint, True)
             self.setWindowFlag(Qt.WindowType.NoTitleBarBackgroundHint, True)
 
+        self.setStatusBar(StatusBar())
         self.jobs = JobManager(self)  # transcription + local AI, one at a time, pausable
 
         # notes: welcome page or the open lecture (header, notes, player)
