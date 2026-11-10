@@ -294,7 +294,7 @@ class PdfViewer(QWidget):
                     F.DIVIDER,
                     F.Button("scissors", self.snipper),
                     F.Button("highlighter", self.highlighter),
-                    F.Menu("paintpalette", "Highlight colour", self.highlighter.menu),
+                    F.Menu("paintpalette", "Highlight colour", self.highlighter.menu, color=lambda: QColor.fromRgbF(*HIGHLIGHT_COLORS[self.highlight_color]).name()),
                     F.Button("eraser", self.eraser),
                 ],
                 visible=lambda: self.doc is not None,
@@ -544,6 +544,7 @@ class PdfViewer(QWidget):
         self.highlight_color = name
         self.highlighter.setIcon(self._swatch(name))
         self.highlighter.setChecked(True)
+        self._glass_changed()  # the capsule's dot takes the new colour
 
     def _page_words(self, index: int) -> list[tuple]:
         if index not in self._words:

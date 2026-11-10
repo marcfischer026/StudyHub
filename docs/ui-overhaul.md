@@ -82,6 +82,15 @@ parts lives in View, with the ⌥⌘ shortcuts above.
   ±10 s, a position slider, the time and a recording menu. The notes get room below the
   last line so the capsule never covers text you can't scroll to. In a narrow panel the
   slider steps aside before the time. Without recordings the plain hint stays under the notes.
+- The sidebar's "+ Subject" and "+ Lecture" float the same way in a capsule under the list,
+  with their words: a bare plus twice would not say which is which. The list ends above the
+  capsule, so its last row stays reachable.
+- The PDF capsule shows the highlighter's colour as a dot (it opens the colour menu), with a
+  hairline rim so yellow reads on a white slide.
+- A capsule whose panel has no room (squeezed by a mode switch) is hidden, not just faded:
+  an invisible capsule would still take clicks.
+- Not glass, on purpose: the notes' format bar and everything else inside the text editor,
+  lists, forms and the inspector's tabs. Glass there would sit behind or between text.
 - No glow, no gradients, no coloured shadows.
 
 ## Colour
@@ -140,6 +149,11 @@ Subtle but present, always for a reason (`universe/ui/motion.py`):
 - No fade when parts step aside during a window resize: that would flicker.
 - Not built, on purpose: a width animation for sidebar/inspector (the splitter's minimum
   widths make it jumpy) and a colour fade on the record button (stylesheets can't animate).
+- The glass capsules move the way system glass does, drawn by AppKit (`platform/_mac_floating.py`):
+  a capsule fades in while rising 8 pt (0.28 s) and fades out faster (0.14 s); its width glides
+  (0.22 s) when an item steps aside or a text grows, but follows at once while its panel is
+  dragged or resized; a pressed symbol bounces once; play melts into pause. Each answers an
+  action, none runs on its own.
 - No hover-grow, no fade-in on lists, no looping animation.
 - macOS "Reduce motion" turns all of it off; "Reduce transparency" is handled by
   macOS for the native toolbar.

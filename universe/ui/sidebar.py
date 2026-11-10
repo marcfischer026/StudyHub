@@ -23,11 +23,13 @@ from PySide6.QtWidgets import (
 
 from ..storage import Lecture, Subject, Workspace
 from . import icons
+from .platform import floating
 from .audio import recordings_from_mime
 from .style import ACCENT
 
 ROLE = Qt.ItemDataRole.UserRole
 DROP_BG = QColor(ACCENT)
+GLASS_ROOM = 46  # under the list, for the floating add buttons
 DROP_BG.setAlpha(60)  # translucent accent: works in light and dark mode
 
 
@@ -144,6 +146,20 @@ class Sidebar(QWidget):
         layout.addWidget(self.tree, 1)
         layout.addWidget(self.empty, 1)
         layout.addLayout(buttons)
+        self._glass = None
+        if floating.available():
+            # macOS 26: the add buttons float in a Liquid Glass capsule, like the players' controls.
+            for button in (add_subject, add_lecture):
+                button.hide()
+            layout.addSpacing(GLASS_ROOM)  # the list ends above the capsule: its last row stays reachable
+            self._glass = floating.attach(
+                self,
+                [
+                    floating.Button("plus", add_subject, keep=floating.MUST, label="Subject"),
+                    floating.DIVIDER,
+                    floating.Button("plus", add_lecture, keep=floating.MUST, label="Lecture"),
+                ],
+            )
 
         self.refresh()
 

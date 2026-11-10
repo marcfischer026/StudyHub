@@ -5,6 +5,10 @@ slide scrolls under the capsule and shows through it, blurred. Each item
 mirrors a Qt control that stays in the widget tree (hidden), so the logic,
 shortcuts and tests keep working on the Qt side. Without native glass the
 Qt controls simply stay visible.
+
+The capsule moves the way system glass does (``_mac_floating.py``): it fades and rises
+in, changes width smoothly when items step aside, a pressed symbol bounces and a symbol
+that changes (play/pause) morphs. "Reduce motion" turns all of that off.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ class Button:
     symbol: str | Callable[[], str]  # SF Symbol name, or a function for one that changes (play/pause)
     mirror: QAbstractButton  # clicking the glass button clicks this; its checked/enabled/tooltip show
     keep: int = HIGH
+    label: str = ""  # shown beside the symbol, where the symbol alone would not say enough
 
 
 @dataclass
@@ -45,6 +50,7 @@ class Menu:
     tooltip: str
     menu: Callable  # returns the QMenu to pop up
     keep: int = LOW
+    color: Callable[[], str] | None = None  # shows a dot in this colour instead of the symbol (the pen's colour)
 
 
 @dataclass

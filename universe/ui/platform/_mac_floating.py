@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import time
+
 import objc
 from AppKit import (
+    NSAnimationContext,
+    NSBezierPath,
     NSBox,
     NSBoxSeparator,
     NSButton,
     NSFont,
     NSGlassEffectView,
+    NSColor,
     NSEvent,
+    NSImage,
+    NSImageView,
     NSObject,
     NSSlider,
     NSStackView,
@@ -19,12 +26,54 @@ from AppKit import (
 from PySide6.QtCore import QEvent, QObject, QPoint
 from PySide6.QtGui import QCursor
 
-from ._mac_toolbar import _ns_color, _symbol
+from . import reduce_motion
+from ._mac_toolbar import IMAGE_LEADING, _ns_color, _symbol
 from .floating import DIVIDER, LOW, MUST, Menu, Slider, Text
 
 HEIGHT = 36  # points; the capsule's corners are half of it
 MARGIN = 14  # above the host's bottom edge
 TRACKED = {QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide}
+# Motion, in seconds. Short: the capsule answers the hand, it does not perform.
+APPEAR, LEAVE, RESIZE = 0.28, 0.14, 0.22
+RISE = 8  # points the capsule comes up from while it fades in
+DISABLED_ALPHA = 0.35
+
+
+def _symbol_effects():
+    """(bounce effect, replace transition) from the Symbols framework, or (None, None)."""
+    try:
+        objc.loadBundle("Symbols", {}, bundle_path="/System/Library/Frameworks/Symbols.framework")
+        return objc.lookUpClass("NSSymbolBounceEffect").effect(), objc.lookUpClass("NSSymbolReplaceContentTransition").transition()
+    except Exception:  # an older macOS: symbols simply do not move
+        return None, None
+
+
+BOUNCE, REPLACE = _symbol_effects()
+
+
+def _swatch(color: str, size: float = 13.0):
+    """A filled circle in ``color`` with a hairline rim, so yellow still shows on a white slide."""
+    fill = _ns_color(color)
+
+    def draw(rect) -> bool:
+        circle = NSBezierPath.bezierPathWithOvalInRect_(((rect.origin.x + 0.5, rect.origin.y + 0.5), (size - 1, size - 1)))
+        fill.setFill()
+        circle.fill()
+        NSColor.labelColor().colorWithAlphaComponent_(0.28).setStroke()
+        circle.setLineWidth_(1.0)
+        circle.stroke()
+        return True
+
+    return NSImage.imageWithSize_flipped_drawingHandler_((size, size), False, draw)
+
+
+def _animate(seconds: float, changes, done=None) -> None:
+    def group(context) -> None:
+        context.setDuration_(seconds)
+        context.setAllowsImplicitAnimation_(True)
+        changes()  # may return something; an Objective-C block here must not
+
+    NSAnimationContext.runAnimationGroup_completionHandler_(group, done)
 
 
 class _Target(NSObject):
@@ -46,6 +95,9 @@ class GlassBar(QObject):
         self.items = items
         self.visible = visible
         self.glass = None
+        self._shown = False  # as last placed: showing it again animates
+        self._host_rect = None
+        self._gliding = (None, 0.0)  # frame an animation is heading for, and until when
         self.target = _Target.alloc().init()
         self._refreshers = []
         self._layout_key = None  # what the last fitting was for
@@ -109,32 +161,83 @@ class GlassBar(QObject):
             for signal in spec.changed:
                 signal.connect(self.refresh)
             return button
-        symbol = spec.symbol if isinstance(spec.symbol, str) else spec.symbol()
-        button = NSButton.buttonWithImage_target_action_(_symbol(symbol, spec.tooltip if isinstance(spec, Menu) else ""), self.target, "clicked:")
-        button.setBordered_(False)
-        button.setTag_(tag)
         if isinstance(spec, Menu):
+            image = _swatch(spec.color()) if spec.color else _symbol(spec.symbol, spec.tooltip)
+            button = NSButton.buttonWithImage_target_action_(image, self.target, "clicked:")
+            button.setBordered_(False)
+            button.setTag_(tag)
             button.setToolTip_(spec.tooltip)
+            button.setAccessibilityLabel_(spec.tooltip)
             self.target.handlers[tag] = lambda: spec.menu().popup(QCursor.pos())
+            if spec.color:
+                shown_color = [spec.color()]
+
+                def recolor() -> None:
+                    if spec.color() != shown_color[0]:
+                        shown_color[0] = spec.color()
+                        button.setImage_(_swatch(shown_color[0]))
+
+                self._refreshers.append(recolor)
             return button
+        symbol = spec.symbol if isinstance(spec.symbol, str) else spec.symbol()
         mirror = spec.mirror
-        self.target.handlers[tag] = mirror.click
         mirror.installEventFilter(self)  # enabled changes
         if mirror.isCheckable():
             mirror.toggled.connect(self.refresh)
+        if spec.label:
+            # Symbol and word: a plain native button (AppKit animates symbols only in image views).
+            button = NSButton.buttonWithTitle_image_target_action_(spec.label, _symbol(symbol, ""), self.target, "clicked:")
+            button.setImagePosition_(IMAGE_LEADING)
+            button.setBordered_(False)
+            button.setFont_(NSFont.systemFontOfSize_(12))
+            button.setTag_(tag)
+            self.target.handlers[tag] = mirror.click
 
+            def refresh_labelled() -> None:
+                button.setEnabled_(mirror.isEnabled())
+                button.setToolTip_(mirror.toolTip())
+
+            self._refreshers.append(refresh_labelled)
+            return button
+        # The button takes the click, the tooltip and VoiceOver; the symbol sits in an image
+        # view on top of it, because that is where symbols can bounce and morph.
+        picture = NSImageView.imageViewWithImage_(_symbol(symbol, ""))
+        picture.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        picture.setAccessibilityElement_(False)  # VoiceOver reads the button, once
+        button = NSButton.buttonWithTitle_target_action_("", self.target, "clicked:")
+        button.setBordered_(False)
+        button.setTransparent_(True)
+        button.setTag_(tag)
+        button.addSubview_(picture)
+        size = picture.fittingSize()
+        button.widthAnchor().constraintEqualToConstant_(size.width + 1).setActive_(True)  # as wide as a plain image button
+        button.heightAnchor().constraintEqualToConstant_(HEIGHT - 8).setActive_(True)
+        picture.centerXAnchor().constraintEqualToAnchor_(button.centerXAnchor()).setActive_(True)
+        picture.centerYAnchor().constraintEqualToAnchor_(button.centerYAnchor()).setActive_(True)
+
+        def pressed() -> None:
+            if BOUNCE is not None and not reduce_motion():
+                picture.addSymbolEffect_(BOUNCE)
+            mirror.click()
+
+        self.target.handlers[tag] = pressed
         shown_symbol = [symbol]
 
         def refresh() -> None:
             if not isinstance(spec.symbol, str) and spec.symbol() != shown_symbol[0]:
                 shown_symbol[0] = spec.symbol()
-                button.setImage_(_symbol(shown_symbol[0], ""))
+                image = _symbol(shown_symbol[0], "")
+                if REPLACE is not None and not reduce_motion():
+                    picture.setSymbolImage_withContentTransition_(image, REPLACE)  # play melts into pause
+                else:
+                    picture.setImage_(image)
             button.setEnabled_(mirror.isEnabled())
+            picture.setAlphaValue_(1.0 if mirror.isEnabled() else DISABLED_ALPHA)
             button.setToolTip_(mirror.toolTip())
             # VoiceOver reads the tool's name, not the symbol's ("scissors").
             button.setAccessibilityLabel_(mirror.text() or mirror.toolTip().split("\n")[0].split(":")[0])
             # A tool that is on shows in the accent colour, like a selected toolbar item.
-            button.setContentTintColor_(_ns_color("accent") if mirror.isChecked() else None)
+            picture.setContentTintColor_(_ns_color("accent") if mirror.isChecked() else None)
 
         self._refreshers.append(refresh)
         return button
@@ -167,13 +270,24 @@ class GlassBar(QObject):
             refresh()
         self.place()
 
+    def _left(self) -> None:
+        """The fade-out is over. Hidden, not just invisible: a clear capsule would still take clicks."""
+        if not self._shown:
+            self.glass.setHidden_(True)
+
     def place(self) -> None:
         if self.glass is None:
             return
         host = self.host
-        shown = host.isVisible() and self.visible()
-        self.glass.setHidden_(not shown)
+        # A panel a splitter squeezed to nothing still counts as visible to Qt: no capsule without room.
+        shown = host.isVisible() and host.width() > 2 * MARGIN + HEIGHT and not host.visibleRegion().isEmpty() and self.visible()
+        moving = not reduce_motion()
         if not shown:
+            if self._shown and moving:  # fade out, then step out of the way of clicks
+                _animate(LEAVE, lambda: self.glass.animator().setAlphaValue_(0.0), self._left)
+            else:
+                self.glass.setHidden_(True)
+            self._shown = False
             return
         room = host.width() - 2 * MARGIN
         # Fitting is only redone when the room or a text changed, not on every playback tick.
@@ -192,4 +306,28 @@ class GlassBar(QObject):
         corner = host.mapTo(host.window(), QPoint(0, 0))  # the window's view is flipped: y down, like Qt
         x = corner.x() + (host.width() - width) / 2
         y = corner.y() + host.height() - HEIGHT - MARGIN
-        self.glass.setFrame_(((x, y), (width, HEIGHT)))
+        frame = ((x, y), (width, HEIGHT))
+        host_rect = (corner.x(), corner.y(), host.width(), host.height())
+        appearing, self._shown = not self._shown, True
+        settled, self._host_rect = host_rect == self._host_rect, host_rect
+        self.glass.setHidden_(False)
+        if appearing and moving:  # comes up into place while it fades in
+            self.glass.setAlphaValue_(0.0)
+            self.glass.setFrame_(((x, y + RISE), (width, HEIGHT)))
+
+            def arrive() -> None:
+                self.glass.animator().setAlphaValue_(1.0)
+                self.glass.animator().setFrame_(frame)
+
+            _animate(APPEAR, arrive)
+            self._gliding = (frame, time.monotonic() + APPEAR)
+        elif settled and moving and abs(self.glass.frame().size.width - width) > 0.5:
+            # Only its own content changed (an item stepped aside, a longer time): glide to the new
+            # width. While the panel itself moves or resizes it follows at once, or it would lag behind.
+            _animate(RESIZE, lambda: self.glass.animator().setFrame_(frame))
+            self._gliding = (frame, time.monotonic() + RESIZE)
+        elif self._gliding[0] == frame and time.monotonic() < self._gliding[1]:
+            pass  # already on its way there: a playback tick must not cut the glide short
+        else:
+            self.glass.setAlphaValue_(1.0)
+            self.glass.setFrame_(frame)
