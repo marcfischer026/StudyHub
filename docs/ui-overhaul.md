@@ -91,7 +91,20 @@ parts lives in View, with the ⌥⌘ shortcuts above.
   an invisible capsule would still take clicks.
 - Not glass, on purpose: the notes' format bar and everything else inside the text editor,
   lists, forms and the inspector's tabs. Glass there would sit behind or between text.
-- No glow, no gradients, no coloured shadows.
+- Since 2026-11-10, on request, the glass is loud instead of quiet, after Control Center:
+  - **Backdrop.** The window is no longer flat grey but a deep blue base with wide aqua, violet
+    and pink glows (`style.paint_backdrop`, tokens `backdrop`; a darker set for dark mode),
+    painted once per size by the main window. Glass needs colour to bend: the native toolbar
+    capsules and the sidebar capsule now show it.
+  - **Frosted panels.** Sidebar, documents and inspector are translucent cards (`Tokens.frost`,
+    62 % white in light mode) with 18 px corners and a rim that is bright at the top. The
+    notes panel stays solid, and long text inside a frosted card (transcript, tutor chat,
+    slides) keeps its white sheet: nothing you read for long lies on colour.
+  - **Capsules.** 44 pt high; every symbol is a 30 pt round button. A tool that is on, and
+    the main action (play), sits on a filled accent circle with a white symbol.
+  - The status bar lies on the backdrop, which is deep at the bottom in both modes, so its
+    text is white.
+- No coloured shadows; the only gradients are the backdrop and the panels' rim.
 
 ## Colour
 

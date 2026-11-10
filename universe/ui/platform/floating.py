@@ -33,6 +33,7 @@ class Button:
     mirror: QAbstractButton  # clicking the glass button clicks this; its checked/enabled/tooltip show
     keep: int = HIGH
     label: str = ""  # shown beside the symbol, where the symbol alone would not say enough
+    prominent: bool = False  # the capsule's main action (play): always on a filled accent circle
 
 
 @dataclass

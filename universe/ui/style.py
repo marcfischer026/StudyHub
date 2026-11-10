@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QPalette
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QLinearGradient, QPainter, QPalette, QRadialGradient
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
 
 # Muted blue, hue ~210°: calm enough for hours of reading, kept off the stock
@@ -34,7 +34,7 @@ ACCENT = ACCENT_LIGHT
 
 SPACE = (4, 8, 12, 16, 24)  # the only spacing values; index with SPACE[n]
 RADIUS_S, RADIUS_M, RADIUS_L = 4, 6, 10  # controls / cards and inputs / popovers
-RADIUS_PANEL, PANEL_INSET = 12, 4  # the floating panels; an inset of 4 keeps square content inside the curve
+RADIUS_PANEL, PANEL_INSET = 18, 6  # the floating panels; the inset keeps square content inside the curve
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,10 @@ class Tokens:
     separator: str  # opaque hairline
     raised: str  # the chosen segment of a segmented control
     rim: str  # edge of a floating panel
-    window: str  # behind the panels
+    window: str  # behind the panels, where the backdrop is not painted (dialogs)
+    frost: str  # fill of a frosted panel: the backdrop's colour comes through
+    frost_rim: str  # the bright edge glass catches
+    backdrop: tuple  # (top-left, bottom-right) of the base, then (x, y, radius, colour) glows; fractions of the window
     mono: str  # font family for times and timestamps
 
     def accent_tint(self, alpha: int) -> QColor:
@@ -108,6 +111,15 @@ def tokens(dark: bool | None = None) -> Tokens:
             raised="#636366",
             rim="#3A3A3C",
             window="#141416",
+            frost="rgba(22,26,40,0.62)",
+            frost_rim="rgba(255,255,255,0.20)",
+            backdrop=(
+                ("#081230", "#0A0B24"),
+                (0.05, 0.0, 0.75, "rgba(30,96,230,0.70)"),
+                (0.95, 0.35, 0.60, "rgba(104,58,214,0.62)"),
+                (0.55, 1.05, 0.60, "rgba(196,54,140,0.40)"),
+                (0.0, 1.0, 0.50, "rgba(12,140,160,0.38)"),
+            ),
             mono=mono,
         )
     return Tokens(
@@ -124,8 +136,37 @@ def tokens(dark: bool | None = None) -> Tokens:
         raised="#FFFFFF",
         rim="#DADADC",
         window="#E8E8EB",
+        frost="rgba(255,255,255,0.62)",
+        frost_rim="rgba(255,255,255,0.85)",
+        backdrop=(
+            ("#1877E8", "#0B4DB4"),
+            (0.05, 0.0, 0.75, "rgba(70,200,250,0.85)"),
+            (0.95, 0.35, 0.60, "rgba(140,104,244,0.80)"),
+            (0.55, 1.05, 0.60, "rgba(244,130,200,0.60)"),
+            (0.0, 1.0, 0.50, "rgba(8,58,150,0.75)"),
+        ),
         mono=mono,
     )
+
+
+def paint_backdrop(painter: QPainter, rect: QRectF, t: Tokens | None = None) -> None:
+    """The colour behind the panels: a deep base with a few wide, soft glows. Glass needs
+    something to bend; on flat grey it is only a white pill."""
+    t = t or tokens()
+    (start, end), *glows = t.backdrop
+    base = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    base.setColorAt(0.0, QColor(start))
+    base.setColorAt(1.0, QColor(end))
+    painter.fillRect(rect, base)
+    reach = max(rect.width(), rect.height())
+    for x, y, radius, colour in glows:
+        centre = QPointF(rect.left() + x * rect.width(), rect.top() + y * rect.height())
+        glow = QRadialGradient(centre, radius * reach)
+        colour = qcolor(colour)
+        glow.setColorAt(0.0, colour)
+        colour.setAlpha(0)
+        glow.setColorAt(1.0, colour)
+        painter.fillRect(rect, glow)
 
 
 def stylesheet(t: Tokens | None = None) -> str:
@@ -158,8 +199,10 @@ def stylesheet(t: Tokens | None = None) -> str:
     QToolButton#sidebarAction:hover {{ background: {t.hover}; }}
     QTabBar::tab {{ padding: 4px 12px; }}
     /* Floating panels (workbench.Panel) on a quiet window background; inside, no boxes in boxes. */
-    QMainWindow, QSplitter#workbench, QSplitter#centerSplit {{ background: {t.window}; }}
-    QStatusBar {{ background: {t.window}; border: none; }}
+    QSplitter#workbench, QSplitter#centerSplit {{ background: transparent; }}
+    /* The status bar lies on the backdrop (main_window paints it), which is deep at the bottom in both modes. */
+    QStatusBar {{ background: transparent; border: none; color: rgba(255,255,255,0.92); }}
+    QStatusBar QLabel, QStatusBar QToolButton {{ color: rgba(255,255,255,0.92); }}
     QStatusBar::item {{ border: none; }}
     Panel QAbstractScrollArea {{ border: none; }}
     /* A scrolling area inside a panel is the panel's own surface, not a second, greyer box in it. */

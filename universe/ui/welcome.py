@@ -31,7 +31,7 @@ from .platform import floating
 
 ROLE = Qt.ItemDataRole.UserRole
 DEADLINES_SHOWN = 8
-GLASS_ROOM = 56  # below the last line of notes, for the floating player
+GLASS_ROOM = 64  # below the last line of notes, for the floating player
 
 
 STACK_BUTTONS_BELOW = 380  # page width at which the two buttons go one under the other
@@ -259,7 +259,7 @@ class LectureView(QWidget):
             self._glass = F.attach(
                 notes.edit,
                 [
-                    F.Button(lambda: "pause.fill" if audio.player.playing else "play.fill", player.play_btn, keep=F.MUST),
+                    F.Button(lambda: "pause.fill" if audio.player.playing else "play.fill", player.play_btn, keep=F.MUST, prominent=True),
                     F.Button("gobackward.10", player.back_btn),
                     F.Button("goforward.10", player.fwd_btn),
                     F.Slider(player.slider, player.seek_to),

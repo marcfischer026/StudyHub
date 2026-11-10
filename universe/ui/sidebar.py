@@ -29,7 +29,7 @@ from .style import ACCENT
 
 ROLE = Qt.ItemDataRole.UserRole
 DROP_BG = QColor(ACCENT)
-GLASS_ROOM = 46  # under the list, for the floating add buttons
+GLASS_ROOM = 54  # under the list, for the floating add buttons
 DROP_BG.setAlpha(60)  # translucent accent: works in light and dark mode
 
 

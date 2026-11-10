@@ -13,7 +13,7 @@ import base64
 from dataclasses import dataclass
 
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette
+from PySide6.QtGui import QColor, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QSplitter, QStackedWidget, QToolButton, QVBoxLayout, QWidget
 
 from . import icons, motion, style
@@ -35,9 +35,13 @@ class Panel(QWidget):
     SHADOW = 3  # px below the card for the shadow
     SIDE = 1  # px left and right for the rim's anti-aliasing
 
-    def __init__(self, content: QWidget, parent=None):
+    def __init__(self, content: QWidget, parent=None, frosted: bool = True):
+        """``frosted``: the backdrop's colour comes through the card. Off for the notes: text
+        you write and read for an hour stays on a solid page. Inside a frosted card, long text
+        (transcript, tutor chat) keeps its white sheet, like the slides."""
         super().__init__(parent)
         self.content = content
+        self.frosted = frosted
         layout = QVBoxLayout(self)
         inset = style.PANEL_INSET
         layout.setContentsMargins(self.SIDE + inset, inset, self.SIDE + inset, self.SHADOW + inset)
@@ -51,11 +55,27 @@ class Panel(QWidget):
         path = QPainterPath()
         path.addRoundedRect(card, style.RADIUS_PANEL, style.RADIUS_PANEL)
         painter.setPen(Qt.PenStyle.NoPen)
-        for offset, alpha in ((3, 6), (2, 10), (1, 16)):  # soft, short, straight down
-            painter.setBrush(QColor(0, 0, 0, alpha * (3 if t.dark else 1)))
+        for offset, alpha in ((3, 12), (2, 18), (1, 26)):  # soft, short, straight down
+            painter.setBrush(QColor(0, 0, 0, alpha * (2 if t.dark else 1)))
             painter.drawPath(path.translated(0, offset))
-        painter.setBrush(self.palette().color(QPalette.ColorRole.Base))
-        painter.setPen(QColor(t.rim))
+        if not self.frosted:
+            painter.setBrush(QGuiApplication.palette().color(QPalette.ColorRole.Base))
+            painter.setPen(style.qcolor(t.frost_rim))
+            painter.drawPath(path)
+            return
+        painter.setBrush(style.qcolor(t.frost))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawPath(path)
+        # Light falls from above: the rim is bright at the top and fades down the sides.
+        rim = QLinearGradient(card.topLeft(), card.bottomLeft())
+        bright = style.qcolor(t.frost_rim)
+        faint = QColor(bright)
+        faint.setAlpha(bright.alpha() // 3)
+        rim.setColorAt(0.0, bright)
+        rim.setColorAt(0.35, faint)
+        rim.setColorAt(1.0, faint)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(rim, 1.2))
         painter.drawPath(path)
 
 
@@ -156,7 +176,7 @@ class Workbench(QSplitter):
         self.center = QSplitter(Qt.Orientation.Horizontal, objectName="centerSplit")
         self.center.setHandleWidth(PANEL_GAP)
         self.parts = {"sidebar": sidebar, "notes": notes, "documents": documents, "inspector": self.inspector}
-        self.frames = {part: Panel(widget) for part, widget in self.parts.items()}  # what the splitters hold
+        self.frames = {part: Panel(widget, frosted=part != "notes") for part, widget in self.parts.items()}  # what the splitters hold
         self.center.addWidget(self.frames["notes"])
         self.center.addWidget(self.frames["documents"])
         self.wanted = dict.fromkeys(PARTS, True)

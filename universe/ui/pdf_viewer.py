@@ -40,7 +40,7 @@ from .style import ACCENT
 
 PAGE_GAP = 12
 REMEMBERED_POSITIONS = 300  # PDFs whose last page is kept; the oldest drop out
-GLASS_ROOM = 48  # extra space below the last page for the floating controls
+GLASS_ROOM = 56  # extra space below the last page for the floating controls
 KEEP_RENDERED = 6  # pages beyond this distance from the viewport drop their pixmap
 WORD_SLACK = 3  # points: a press this close to a word starts a text selection, not an area
 HIGHLIGHT_COLORS = {  # name -> RGB 0..1, as PDF annotations store them

@@ -30,7 +30,8 @@ from . import reduce_motion
 from ._mac_toolbar import IMAGE_LEADING, _ns_color, _symbol
 from .floating import DIVIDER, LOW, MUST, Menu, Slider, Text
 
-HEIGHT = 36  # points; the capsule's corners are half of it
+HEIGHT = 44  # points; the capsule's corners are half of it
+BUBBLE = 30  # a symbol button: round, filled with the accent while its tool is on
 MARGIN = 14  # above the host's bottom edge
 TRACKED = {QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide}
 # Motion, in seconds. Short: the capsule answers the hand, it does not perform.
@@ -119,13 +120,17 @@ class GlassBar(QObject):
         content = objc.objc_object(c_void_p=int(self.host.window().winId()))
         stack = NSStackView.alloc().init()
         stack.setOrientation_(NSUserInterfaceLayoutOrientationHorizontal)
-        stack.setSpacing_(10)
-        stack.setEdgeInsets_((0, 14, 0, 14))
+        stack.setSpacing_(4)
+        stack.setEdgeInsets_((0, 7, 0, 7))
         stack.setDetachesHiddenViews_(True)  # a hidden item gives its room back
         self.views = []
         for tag, spec in enumerate(self.items):
             view = self._view(tag, spec)
             stack.addArrangedSubview_(view)
+            if isinstance(spec, (Text, Slider)):  # bubbles sit close; a number or a slider wants air
+                stack.setCustomSpacing_afterView_(8, view)
+                if self.views:
+                    stack.setCustomSpacing_afterView_(8, self.views[-1][2])
             self.views.append((LOW if spec == DIVIDER else spec.keep, tag, view))
         self.glass = NSGlassEffectView.alloc().init()
         self.glass.setCornerRadius_(HEIGHT / 2)
@@ -136,7 +141,7 @@ class GlassBar(QObject):
 
     def _view(self, tag: int, spec):
         if spec == DIVIDER:
-            line = NSBox.alloc().initWithFrame_(((0, 0), (1, 18)))
+            line = NSBox.alloc().initWithFrame_(((0, 0), (1, 20)))
             line.setBoxType_(NSBoxSeparator)
             return line
         if isinstance(spec, Slider):
@@ -209,9 +214,15 @@ class GlassBar(QObject):
         button.setTransparent_(True)
         button.setTag_(tag)
         button.addSubview_(picture)
-        size = picture.fittingSize()
-        button.widthAnchor().constraintEqualToConstant_(size.width + 1).setActive_(True)  # as wide as a plain image button
-        button.heightAnchor().constraintEqualToConstant_(HEIGHT - 8).setActive_(True)
+        button.widthAnchor().constraintEqualToConstant_(BUBBLE).setActive_(True)
+        button.heightAnchor().constraintEqualToConstant_(BUBBLE).setActive_(True)
+        fill = NSBox.alloc().initWithFrame_(((0, 0), (BUBBLE, BUBBLE)))  # the circle behind a tool that is on
+        fill.setBoxType_(4)  # NSBoxCustom
+        fill.setBorderWidth_(0)
+        fill.setCornerRadius_(BUBBLE / 2)
+        fill.setFillColor_(_ns_color("accent"))
+        fill.setHidden_(True)
+        button.addSubview_positioned_relativeTo_(fill, -1, picture)  # NSWindowBelow
         picture.centerXAnchor().constraintEqualToAnchor_(button.centerXAnchor()).setActive_(True)
         picture.centerYAnchor().constraintEqualToAnchor_(button.centerYAnchor()).setActive_(True)
 
@@ -236,8 +247,11 @@ class GlassBar(QObject):
             button.setToolTip_(mirror.toolTip())
             # VoiceOver reads the tool's name, not the symbol's ("scissors").
             button.setAccessibilityLabel_(mirror.text() or mirror.toolTip().split("\n")[0].split(":")[0])
-            # A tool that is on shows in the accent colour, like a selected toolbar item.
-            picture.setContentTintColor_(_ns_color("accent") if mirror.isChecked() else None)
+            # A tool that is on sits on a filled accent circle, white on blue, like a control that is
+            # on in Control Center. So does the capsule's main action.
+            filled = spec.prominent or mirror.isChecked()
+            fill.setHidden_(not filled)
+            picture.setContentTintColor_(NSColor.whiteColor() if filled else None)
 
         self._refreshers.append(refresh)
         return button

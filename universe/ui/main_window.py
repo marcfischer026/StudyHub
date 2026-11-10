@@ -10,8 +10,8 @@ import warnings
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QFile, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPalette
+from PySide6.QtCore import QByteArray, QEvent, QFile, QRectF, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -91,7 +91,7 @@ class StatusBar(QStatusBar):
         if text:
             room = self.rect().adjusted(self.INSET, 0, -self.INSET, 0)
             text = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, room.width())
-            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            painter.setPen(QColor(255, 255, 255, 235))  # on the backdrop, deep down here in light and dark
             painter.drawText(room, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine, text)
 
 
@@ -349,6 +349,21 @@ class MainWindow(QMainWindow):
         ready, self._ready = self._ready, False
         self.workbench.reset_mode()
         self._ready = ready
+
+    def paintEvent(self, event) -> None:
+        """The backdrop behind the panels, toolbar and status bar. Kept as a picture: gradients
+        this wide are slow to draw again for every blink of a cursor."""
+        t = style.tokens()
+        ratio = self.devicePixelRatioF()
+        key = (self.size(), ratio, t.dark)
+        if getattr(self, "_backdrop_key", None) != key:
+            self._backdrop_key = key
+            self._backdrop = QPixmap(self.size() * ratio)
+            self._backdrop.setDevicePixelRatio(ratio)
+            painter = QPainter(self._backdrop)
+            style.paint_backdrop(painter, QRectF(self.rect()), t)
+            painter.end()
+        QPainter(self).drawPixmap(0, 0, self._backdrop)
 
     def resizeEvent(self, event) -> None:
         # Mode labels need room; at half a screen the icons (with tooltips) stay.
