@@ -317,6 +317,11 @@ def _mark_line(mark, unit: str) -> str:
     return f"✎ boxed something on this {unit}{color}"
 
 
+def _note_mark(mark) -> str:
+    """A marker pen in the notes, worded like a highlight on a slide."""
+    return f'✎ highlighted ({mark.color}): "{mark.text}"' if mark.text else f"✎ highlighted ({mark.color})"
+
+
 def _raw_text(text: str) -> str:
     """PDF text extraction puts each bullet on a line of its own; that costs tokens and reads badly."""
     lines = re.sub(r"^([•▪◦‣●○■□–-])[ \t]*\n(?=\S)", r"\1 ", text.strip(), flags=re.MULTILINE).splitlines()
@@ -452,6 +457,7 @@ def _note_blocks(lecture: LectureView, excluded: set[str] = frozenset()) -> list
         else:
             tags = [tag for tag in note.tags if tag.split(".")[0] not in excluded]
             text = f"{note.ref} {note.text}" + (f" ⟨{' · '.join(tags)}⟩" if tags else "")
+            text += "".join(f" {_note_mark(mark)}" for mark in note.marks)
         blocks.append((note.ref, text + "\n"))
     return blocks
 

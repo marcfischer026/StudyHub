@@ -23,7 +23,7 @@ import numpy as np
 import pyarrow as pa
 
 from ..storage import Document, Lecture, Subject
-from . import slide_links
+from . import markers, slide_links
 from .subject_model import best_pages
 from .timestamps import make_stamp
 from .transcriber import Transcript
@@ -141,7 +141,7 @@ def lecture_chunks(lecture: Lecture) -> list[Chunk]:
     for document in lecture.documents():
         chunks += _document_chunks(document, lecture.subject, lecture.name)
 
-    for piece in _split(slide_links.for_export(lecture.read_notes())):
+    for piece in _split(slide_links.for_export(markers.strip(lecture.read_notes()))):
         chunks.append(Chunk(lecture.name, "notes", "notes", piece))
 
     return chunks

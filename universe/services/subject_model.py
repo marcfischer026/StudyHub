@@ -46,7 +46,7 @@ from ..storage import (
     recording_time,
     write_json,
 )
-from . import moodle_ical, pdf_conversion, pdf_tools, slide_links, speakers
+from . import markers, moodle_ical, pdf_conversion, pdf_tools, slide_links, speakers
 from .pdf_conversion import PageCheck
 from .pdf_tools import Mark
 from .transcriber import Segment, Transcript
@@ -248,6 +248,7 @@ class NoteLineView:
     text: str  # as written, with links to PDFs replaced by their ids
     tags: tuple[str, ...] = ()  # where the student was when writing it: page, time of day, segment
     figure: FigureView | None = None
+    marks: tuple[Mark, ...] = ()  # what the student went over with a marker pen; empty text: the whole line
 
 
 @dataclass(frozen=True)
@@ -578,9 +579,12 @@ def _load_notes(lecture: Lecture, number: int, find_page, find_segment) -> tuple
     own_notes = False
     line_no = 0
     anchor_index = 0
+    marker = ""  # colour of a mark that runs on from the line above
     for line in lecture.read_notes().splitlines():
         if not line.strip():
+            marker = ""  # a mark ends with its paragraph
             continue
+        line, marked, marker = markers.split_line(line, marker)
         match = FIGURE_RE.search(line)
         if match:
             figures += 1
@@ -609,7 +613,9 @@ def _load_notes(lecture: Lecture, number: int, find_page, find_segment) -> tuple
                     break
         if not (stripped.startswith("#") and plain_line(line) == lecture.name):
             own_notes = True
-        views.append(NoteLineView(f"N{number:02d}.{line_no}", pdf_tools.clean_text(_resolve_links(line, find_page)), tags))
+        whole = plain_line(line)
+        marks = tuple(Mark("" if plain_line(text) == whole else MARKDOWN_MARKUP.sub("", text), color) for color, text in marked)
+        views.append(NoteLineView(f"N{number:02d}.{line_no}", pdf_tools.clean_text(_resolve_links(line, find_page)), tags, marks=marks))
     return tuple(views), own_notes
 
 
@@ -632,7 +638,8 @@ def _content_hash(subject: Subject, documents: tuple[DocumentView, ...], recordi
         "documents": [_document_state(subject, d) for d in documents],
         # Not the count of normal lines: Claude's own labels change that, and its reply must not reopen the lecture.
         "recordings": [(r.uid, len(r.segments), r.count("private")) for r in recordings],
-        "notes": [(n.text, n.tags) for n in notes],
+        # Marks only where there are some: notes without any keep the hash they had before markers existed.
+        "notes": [(n.text, n.tags, n.marks) if n.marks else (n.text, n.tags) for n in notes],
     }
     return hashlib.sha256(json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()[:12]
 

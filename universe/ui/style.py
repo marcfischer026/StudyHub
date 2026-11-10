@@ -137,10 +137,13 @@ def stylesheet(t: Tokens | None = None) -> str:
         border-bottom: 1px solid {t.border};
     }}
     QToolBar#mainToolbar::handle {{ image: none; width: 0px; }}
-    QToolBar#formatBar {{ spacing: 4px; border: none; padding: 4px 0; }}
-    QToolBar#formatBar QToolButton {{ padding: 4px 8px; border-radius: {s}px; }}
+    QToolBar#formatBar {{ spacing: 2px; border: none; padding: 4px 0; }}
+    QToolBar#formatBar QToolButton {{ padding: 4px 6px; border-radius: {s}px; }}
     QToolBar#formatBar QToolButton:hover {{ background: {t.hover}; }}
     QToolBar#formatBar QToolButton:checked {{ background: {t.accent_fill}; color: white; }}
+    QToolBar#formatBar QToolButton[popupMode="1"] {{ padding-right: 16px; }}
+    QToolBar#formatBar QToolButton::menu-button {{ border: none; background: transparent; width: 16px; }}
+    QToolBar#formatBar QToolButton::menu-arrow {{ width: 9px; height: 9px; }}
 
     QSplitter#workbench::handle, QSplitter#centerSplit::handle {{ background: transparent; }}
     QWidget#inspectorHeader {{ border-bottom: 1px solid {t.separator}; }}

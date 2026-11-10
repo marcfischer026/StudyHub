@@ -20,7 +20,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 import universe  # noqa: E402,F401
 from universe.services import claude_export, slide_links, subject_model  # noqa: E402
 from universe.storage import Workspace  # noqa: E402
-from universe.ui.note_editor import HEADING_SIZE, LINE_CHARS, NoteEditor  # noqa: E402
+from universe.ui.note_editor import HEADING_SIZE, LINE_CHARS, MARKER, NoteEditor, anchor_of  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -257,6 +257,100 @@ class ReadingLayoutTests(unittest.TestCase):
         self.notes.resize(400, 600)
         app.processEvents()
         self.assertEqual(edit.viewportMargins().left(), 0)
+
+
+class MarkerTests(unittest.TestCase):
+    """Marker pens colour text in the editor and are saved as <mark class="…">."""
+
+    def setUp(self):
+        self.lecture = Workspace(Path(tempfile.mkdtemp())).create_subject("Finance").create_lecture("Week 1")
+        self.lecture.write_notes("")
+        self.notes = NoteEditor(time_source=lambda: None)
+        self.notes.set_lecture(self.lecture)
+        self.notes.resize(600, 400)
+        self.notes.show()
+        self.addCleanup(self.notes.hide)
+        self.edit = self.notes.edit
+        self.edit.setFocus()
+
+    def select(self, text: str) -> None:
+        self.edit.setTextCursor(self.edit.document().find(text))
+
+    def reload(self) -> str:
+        self.notes.save()
+        self.notes.set_lecture(None)
+        self.notes.set_lecture(self.lecture)
+        return self.lecture.read_notes().strip()
+
+    def marker_of(self, text: str) -> str:
+        return self.edit.document().find(text).charFormat().stringProperty(MARKER)
+
+    def test_marking_a_selection_is_saved_and_shown_again(self):
+        QTest.keyClicks(self.edit, "Der Kapitalwert ist positiv")
+        self.select("Kapitalwert")
+        self.notes.marker_action.trigger()
+        self.assertTrue(self.notes.marker_action.isChecked())
+        self.assertEqual(self.reload(), 'Der <mark class="yellow">Kapitalwert</mark> ist positiv')
+        self.assertEqual(self.edit.toPlainText(), "Der Kapitalwert ist positiv")
+        self.assertEqual(self.marker_of("Kapitalwert"), "yellow")
+        self.assertEqual(self.marker_of("positiv"), "")
+        self.assertFalse(self.notes.dirty)  # painting the marks after loading is not an edit
+
+    def test_marking_again_takes_it_off_and_another_colour_replaces_it(self):
+        QTest.keyClicks(self.edit, "Zins und Tilgung")
+        self.select("Zins")
+        self.notes.marker_action.trigger()
+        self.select("Zins")
+        self.notes.marker_choices["pink"].trigger()
+        self.assertEqual(self.notes.marker_color, "pink")
+        self.assertEqual(self.reload(), '<mark class="pink">Zins</mark> und Tilgung')
+        self.select("Zins")
+        self.notes.marker_action.trigger()
+        self.assertEqual(self.reload(), "Zins und Tilgung")
+
+    def test_pen_without_a_selection_marks_what_is_typed_next(self):
+        QTest.keyClicks(self.edit, "normal ")
+        self.notes.marker_action.trigger()
+        QTest.keyClicks(self.edit, "wichtig")
+        self.notes.marker_action.trigger()
+        QTest.keyClicks(self.edit, " normal")
+        self.assertEqual(self.reload(), 'normal <mark class="yellow">wichtig</mark> normal')
+
+    def test_marks_nest_with_bold_and_survive_in_lists_and_headings(self):
+        source = (
+            '# <mark class="green">Titel</mark>\n\n'
+            '<mark class="blue">vor **fett** nach</mark>\n\n'
+            '**ganz <mark class="yellow">fett</mark> hier**\n\n'
+            '- [ ] <mark class="pink">Aufgabe</mark> 3'
+        )
+        self.lecture.write_notes(source + "\n")
+        self.notes.set_lecture(None)
+        self.notes.set_lecture(self.lecture)
+        self.assertNotIn("<mark", self.edit.toPlainText())
+        self.assertEqual(self.notes.to_markdown().strip(), source)
+
+    def test_a_line_keeps_its_anchor_when_part_of_it_is_marked(self):
+        self.notes.context_source = lambda: {"pdf": "VL 1.pdf", "doc": "slides", "page": 3}
+        QTest.keyClicks(self.edit, "Barwert merken")
+        self.select("Barwert")
+        self.notes.marker_action.trigger()
+        self.reload()
+        self.assertEqual(anchor_of(self.edit.document().firstBlock())["page"], 3)
+
+    def test_export_names_what_was_marked_and_keeps_the_line_quotable(self):
+        long = "Ein Satz mit vielen Worten, damit die Zeile umbricht und die Markierung"
+        self.lecture.write_notes(
+            f'Der <mark class="yellow">Kapitalwert</mark> ist positiv\n\n<mark class="pink">Ganze Zeile</mark>\n\n'
+            f'{long} <mark class="green">über zwei\nZeilen</mark> geht\n'
+        )
+        view = subject_model.load_subject(self.lecture.subject)
+        lines = claude_export.render_notes(view.lectures[0]).splitlines()
+        self.assertEqual(lines[0], 'N01.1 Der Kapitalwert ist positiv ✎ highlighted (yellow): "Kapitalwert"')
+        self.assertEqual(lines[1], "N01.2 Ganze Zeile ✎ highlighted (pink)")
+        self.assertTrue(lines[2].endswith('✎ highlighted (green): "über zwei"'))
+        self.assertEqual(lines[3], 'N01.4 Zeilen geht ✎ highlighted (green): "Zeilen"')
+        self.assertEqual(view.lectures[0].notes[0].text, "Der Kapitalwert ist positiv")
+
 
 if __name__ == "__main__":
     unittest.main()

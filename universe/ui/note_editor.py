@@ -8,6 +8,8 @@ right-click it) to get back to both. Anchors live in ``notes.anchors.json``.
 Markdown typed at the start of a line becomes formatting right away (``# `` →
 heading, ``- `` → bullets, ``1. `` → numbered list, ``[ ] `` → checkbox), as do
 ``**bold**`` and ``*italic*``. Tab / ⇧Tab nest list items; ⌘F finds text.
+The marker pen (⇧⌘H) colours the selection, or what is typed next; it is saved
+as ``<mark class="yellow">`` (see ``services/markers.py``).
 ⌘L links the PDF page in view; clicking such a link opens that page again.
 """
 
@@ -18,14 +20,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QRegularExpression, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QRect, QRegularExpression, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
     QFont,
     QGuiApplication,
+    QIcon,
+    QIconEngine,
     QImage,
     QKeySequence,
+    QPainter,
+    QPixmap,
     QSyntaxHighlighter,
     QTextBlockFormat,
     QTextBlockUserData,
@@ -37,6 +43,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QSizePolicy,
     QTextEdit,
     QToolBar,
@@ -45,7 +52,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..services import slide_links, timestamps
+from ..services import markers, slide_links, timestamps
 from ..storage import DOC_TYPES, Lecture
 from . import icons, style
 
@@ -85,6 +92,14 @@ LINE_SHORTCUTS = (
     (re.compile(r"[-*+]"), "bullets"),
     (re.compile(r"(\d{1,3})[.)]"), "numbered"),
 )
+# Marker pens: translucent, so the text keeps its colour and reads in light and dark mode.
+MARKER_COLORS = {
+    "yellow": QColor(255, 204, 0, 120),
+    "green": QColor(52, 199, 89, 105),
+    "blue": QColor(50, 150, 255, 105),
+    "pink": QColor(255, 70, 150, 105),
+}
+MARKER = QTextCharFormat.Property.UserProperty + 1  # a character's marker colour, by name
 BOLD_TYPED = re.compile(r"(?<![*\w])\*\*([^*\s](?:[^*]*[^*\s])?)\*\*$")
 ITALIC_TYPED = re.compile(r"(?<![*\w])\*([^*\s](?:[^*]*[^*\s])?)\*$")
 
@@ -95,6 +110,47 @@ class _Anchor(QTextBlockUserData):
     def __init__(self, context: dict):
         super().__init__()
         self.context = context
+
+
+class _PenIcon(QIconEngine):
+    """The highlighter icon over a stroke in the pen's colour."""
+
+    def __init__(self, color: str):
+        super().__init__()
+        self.color = color
+
+    def paint(self, painter: QPainter, rect, mode, state) -> None:
+        bar = max(2, rect.height() // 6)
+        icons.icon("highlighter").paint(painter, rect.adjusted(1, 0, -1, -bar), Qt.AlignmentFlag.AlignCenter, mode, state)
+        stroke = QColor(MARKER_COLORS[self.color])
+        stroke.setAlpha(255)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(stroke)
+        painter.drawRoundedRect(rect.adjusted(0, rect.height() - bar, 0, 0), bar / 2, bar / 2)
+
+    def pixmap(self, size, mode, state) -> QPixmap:
+        return self.scaledPixmap(size, mode, state, 1.0)
+
+    def scaledPixmap(self, size, mode, state, scale: float) -> QPixmap:
+        image = QPixmap(size * scale)
+        image.setDevicePixelRatio(scale)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        self.paint(painter, QRect(QPoint(0, 0), size), mode, state)
+        painter.end()
+        return image
+
+    def clone(self) -> QIconEngine:
+        return _PenIcon(self.color)
+
+
+def marker_format(color: str) -> QTextCharFormat:
+    """Character format for text marked in ``color``; "" takes the marker off."""
+    fmt = QTextCharFormat()
+    fmt.setProperty(MARKER, color)
+    fmt.setBackground(MARKER_COLORS[color] if color else Qt.BrushStyle.NoBrush)
+    return fmt
 
 
 def anchor_of(block) -> dict | None:
@@ -260,6 +316,7 @@ class NoteEditor(QWidget):
         self._format_action(toolbar, "checkbox", "To-do", "Checkbox (⇧⌘K, or type [ ] ) — click the box to tick it", "Ctrl+Shift+K", lambda: self._toggle_checkbox(), icon="square-check")
         self._action(toolbar, "Slide", "Link the PDF page in view; click the link to open it again (⌘L)", "Ctrl+L", lambda: self.insert_slide_link(), icon="link")
         self._action(None, "Find", "Find in notes (⌘F)", QKeySequence.StandardKey.Find, self._show_find)
+        self._add_marker(toolbar)
         toolbar.addSeparator()
         self._action(toolbar, "Timestamp", "Insert timestamp at the current recording/playback time (⌘T)", None, self.insert_timestamp, icon="timer")
         spacer = QWidget()
@@ -328,6 +385,70 @@ class NoteEditor(QWidget):
         action.triggered.connect(self._update_format_buttons)  # the click toggled it; the text decides
         self.format_actions[key] = action
 
+    def _add_marker(self, toolbar: QToolBar) -> None:
+        """The marker pen: the button marks in the current colour, its arrow picks another."""
+        self.marker_color = markers.COLORS[0]
+        self.marker_action = QAction("Mark", self, checkable=True)
+        self.marker_action.setShortcut(QKeySequence("Ctrl+Shift+H"))
+        self.marker_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.marker_action.triggered.connect(lambda: self._toggle_marker())
+        self.marker_action.triggered.connect(self._update_format_buttons)
+        self.format_actions["marker"] = self.marker_action
+        self.marker_button = QToolButton()
+        self.marker_button.setDefaultAction(self.marker_action)
+        self.marker_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        menu = QMenu(self.marker_button)
+        self.marker_choices: dict[str, QAction] = {}
+        for color in markers.COLORS:
+            choice = menu.addAction(QIcon(_PenIcon(color)), color.capitalize())
+            choice.setCheckable(True)
+            choice.triggered.connect(lambda _=False, color=color: self._pick_marker(color))
+            self.marker_choices[color] = choice
+        menu.addSeparator()
+        menu.addAction(icons.icon("eraser"), "Remove marker", lambda: self._set_marker(""))
+        self.marker_button.setMenu(menu)
+        toolbar.addWidget(self.marker_button)
+        self._show_marker_color()
+
+    def _show_marker_color(self) -> None:
+        self.marker_action.setIcon(QIcon(_PenIcon(self.marker_color)))
+        self.marker_action.setToolTip(
+            f"Marker pen, {self.marker_color} (⇧⌘H): colours the selection, or what you type next.\n"
+            "Again takes it off. Pick the colour from the arrow menu."
+        )
+        for color, choice in self.marker_choices.items():
+            choice.setChecked(color == self.marker_color)
+
+    def _pick_marker(self, color: str) -> None:
+        self.marker_color = color
+        self._show_marker_color()
+        self._set_marker(color)
+
+    def _marker_at_cursor(self) -> str:
+        """The colour the selection is marked in from end to end (without one: what is typed next)."""
+        cursor = self.edit.textCursor()
+        if not cursor.hasSelection():
+            return self.edit.currentCharFormat().stringProperty(MARKER)
+        found = set()
+        block = self.edit.document().findBlock(cursor.selectionStart())
+        while block.isValid() and block.position() < cursor.selectionEnd():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                if fragment.position() < cursor.selectionEnd() and fragment.position() + fragment.length() > cursor.selectionStart():
+                    found.add(fragment.charFormat().stringProperty(MARKER))
+                it += 1
+            block = block.next()
+        return found.pop() if len(found) == 1 else ""
+
+    def _toggle_marker(self) -> None:
+        self._set_marker("" if self._marker_at_cursor() == self.marker_color else self.marker_color)
+
+    def _set_marker(self, color: str) -> None:
+        self.edit.mergeCurrentCharFormat(marker_format(color))
+        self._update_format_buttons()
+        self.edit.setFocus()
+
     def _update_format_buttons(self) -> None:
         cursor = self.edit.textCursor()
         heading = cursor.blockFormat().headingLevel()
@@ -343,6 +464,7 @@ class NoteEditor(QWidget):
             "bullets": style in BULLET_STYLES and not checkbox,
             "numbered": style in NUMBERED,
             "checkbox": checkbox,
+            "marker": bool(self._marker_at_cursor()),
         }
         for key, active in states.items():
             self.format_actions[key].setChecked(active)
@@ -368,7 +490,8 @@ class NoteEditor(QWidget):
         # Figures are linked as "figures/x.png", relative to the lecture folder.
         self.edit.document().setBaseUrl(QUrl.fromLocalFile(f"{lecture.path}/") if lecture else QUrl())
         self.edit.document().setUndoRedoEnabled(False)  # ⌘Z must not take the typesetting below back
-        self.edit.setMarkdown(lecture.read_notes() if lecture else "")
+        self.edit.setMarkdown(markers.to_sentinels(lecture.read_notes()) if lecture else "")
+        self._paint_markers()
         self._apply_bottom_room()
         self._size_headings()
         self._space_blocks()
@@ -386,12 +509,63 @@ class NoteEditor(QWidget):
         self.autosave.stop()
         if self.lecture is None or not self.dirty or not self.lecture.path.exists():
             return False
-        self.lecture.write_notes(timestamps.normalize(self.edit.toMarkdown()))
+        self.lecture.write_notes(timestamps.normalize(self.to_markdown()))
         self.lecture.write_anchors(self._collect_anchors())
         self.dirty = False
         self.status.setText("Saved")
         self.saved.emit()
         return True
+
+    def to_markdown(self) -> str:
+        """The notes as Markdown, marker pens included (Qt's writer drops background colours)."""
+        copy = self.edit.document().clone()
+        spans = []  # [start, end, colour, format, emphases] of each run of marked text, per paragraph
+        block = copy.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fragment = it.fragment()
+                fmt = fragment.charFormat()
+                color = fmt.stringProperty(MARKER)
+                start, end = fragment.position(), fragment.position() + fragment.length()
+                if color in markers.OPEN and not fmt.isImageFormat():
+                    emphasis = (fmt.fontWeight() >= QFont.Weight.Bold, fmt.fontItalic())
+                    if spans and spans[-1][1] == start and spans[-1][2] == color:
+                        spans[-1][1] = end  # bold inside a mark splits it into fragments
+                        spans[-1][4].add(emphasis)
+                    else:
+                        spans.append([start, end, color, fmt, {emphasis}])
+                it += 1
+            block = block.next()
+        cursor = QTextCursor(copy)
+        for start, end, color, fmt, emphases in reversed(spans):  # from the end: earlier positions stay valid
+            # Bold all through: the tags go inside the stars. Mixed: outside, so tags and stars nest.
+            fmt = fmt if len(emphases) == 1 else QTextCharFormat()
+            for position, sentinel in ((end, markers.CLOSE), (start, markers.OPEN[color])):
+                cursor.setPosition(position)
+                cursor.insertText(sentinel, fmt)
+        return markers.to_tags(copy.toMarkdown())
+
+    def _paint_markers(self) -> None:
+        """After loading: colour what stands between a pair of mark sentinels and drop the pair."""
+        doc = self.edit.document()
+        cursor = QTextCursor(doc)
+        block = doc.lastBlock()
+        while block.isValid():  # backwards, like the pairs in a line: earlier positions stay valid
+            found = [(m.start(), m.group(0)) for m in markers.SENTINEL.finditer(block.text())]
+            end = None
+            for at, sentinel in reversed(found):
+                position = block.position() + at
+                cursor.setPosition(position)
+                cursor.deleteChar()
+                if sentinel == markers.CLOSE:
+                    end = position
+                elif end is not None:
+                    cursor.setPosition(position)
+                    cursor.setPosition(end - 1, QTextCursor.MoveMode.KeepAnchor)  # the opening character is gone
+                    cursor.mergeCharFormat(marker_format(markers.COLOR_OF[sentinel]))
+                    end = None
+            block = block.previous()
 
     def _on_changed(self) -> None:
         self.dirty = True
