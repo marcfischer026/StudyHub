@@ -104,6 +104,12 @@ parts lives in View, with the ⌥⌘ shortcuts above.
     the main action (play), sits on a filled accent circle with a white symbol.
   - The status bar lies on the backdrop, which is deep at the bottom in both modes, so its
     text is white.
+  - **Dark is the default** (`Settings.appearance`; View → Appearance switches between Dark,
+    Light and Same as macOS, live). Its backdrop is night foliage: almost black, deep green
+    light, large dark leaf blades and one warm orange bloom (`Tokens.leaves`). Dark panels
+    are clearer glass (36 %) than light ones (76 %): white text holds on dark, while dark
+    text on a coloured light panel needed more frost to stay readable.
+  - The tutor chat is set like a page: larger type, a margin, air between the turns.
 - No coloured shadows; the only gradients are the backdrop and the panels' rim.
 
 ## Colour

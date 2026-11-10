@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QLinearGradient, QPainter, QPalette, QRadialGradient
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QLinearGradient, QPainter, QPainterPath, QPalette, QRadialGradient
 from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle
 
 # Muted blue, hue ~210°: calm enough for hours of reading, kept off the stock
@@ -56,6 +56,7 @@ class Tokens:
     frost_rim: str  # the bright edge glass catches
     backdrop: tuple  # (top-left, bottom-right) of the base, then (x, y, radius, colour) glows; fractions of the window
     mono: str  # font family for times and timestamps
+    leaves: tuple = ()  # (x, y, length, width, degrees, colour): big dark blades over the glows (dark mode)
 
     def accent_tint(self, alpha: int) -> QColor:
         """Translucent accent for backgrounds (drop targets, highlighted lines)."""
@@ -103,7 +104,7 @@ def tokens(dark: bool | None = None) -> Tokens:
             accent_fill=ACCENT_FILL_DARK,
             accent_hover="#346A9E",
             text="rgba(255,255,255,0.88)",
-            muted="rgba(255,255,255,0.55)",
+            muted="rgba(255,255,255,0.68)",
             card="rgba(255,255,255,0.05)",
             border="rgba(255,255,255,0.12)",
             hover="rgba(255,255,255,0.08)",
@@ -111,14 +112,24 @@ def tokens(dark: bool | None = None) -> Tokens:
             raised="#636366",
             rim="#3A3A3C",
             window="#141416",
-            frost="rgba(22,26,40,0.62)",
-            frost_rim="rgba(255,255,255,0.20)",
+            frost="rgba(10,16,15,0.36)",
+            frost_rim="rgba(255,255,255,0.30)",
+            # Night foliage: almost black, deep green light from the corners, one warm bloom.
             backdrop=(
-                ("#081230", "#0A0B24"),
-                (0.05, 0.0, 0.75, "rgba(30,96,230,0.70)"),
-                (0.95, 0.35, 0.60, "rgba(104,58,214,0.62)"),
-                (0.55, 1.05, 0.60, "rgba(196,54,140,0.40)"),
-                (0.0, 1.0, 0.50, "rgba(12,140,160,0.38)"),
+                ("#040A09", "#020504"),
+                (0.10, 0.05, 0.70, "rgba(14,74,60,0.80)"),
+                (0.95, 0.90, 0.65, "rgba(10,60,56,0.75)"),
+                (0.50, 0.30, 0.26, "rgba(255,118,36,0.50)"),
+                (0.46, 0.44, 0.14, "rgba(255,176,64,0.32)"),
+            ),
+            leaves=(
+                (-0.04, 0.95, 1.05, 0.20, -62, "rgba(18,62,52,0.85)"),
+                (0.16, 1.10, 0.80, 0.17, -78, "rgba(10,40,36,0.90)"),
+                (1.02, 0.98, 1.10, 0.22, -118, "rgba(20,70,58,0.85)"),
+                (0.80, 1.12, 0.85, 0.18, -100, "rgba(8,34,32,0.92)"),
+                (0.42, 1.15, 0.70, 0.16, -40, "rgba(14,52,46,0.80)"),
+                (0.02, -0.08, 0.75, 0.18, 70, "rgba(8,32,30,0.88)"),
+                (0.98, -0.10, 0.80, 0.18, 112, "rgba(10,38,34,0.88)"),
             ),
             mono=mono,
         )
@@ -128,7 +139,7 @@ def tokens(dark: bool | None = None) -> Tokens:
         accent_fill=ACCENT_LIGHT,
         accent_hover="#3A72A8",
         text="rgba(0,0,0,0.85)",
-        muted="rgba(0,0,0,0.5)",
+        muted="rgba(0,0,0,0.6)",
         card="rgba(0,0,0,0.035)",
         border="rgba(0,0,0,0.12)",
         hover="rgba(0,0,0,0.06)",
@@ -136,7 +147,7 @@ def tokens(dark: bool | None = None) -> Tokens:
         raised="#FFFFFF",
         rim="#DADADC",
         window="#E8E8EB",
-        frost="rgba(255,255,255,0.62)",
+        frost="rgba(255,255,255,0.76)",
         frost_rim="rgba(255,255,255,0.85)",
         backdrop=(
             ("#1877E8", "#0B4DB4"),
@@ -167,6 +178,27 @@ def paint_backdrop(painter: QPainter, rect: QRectF, t: Tokens | None = None) -> 
         colour.setAlpha(0)
         glow.setColorAt(1.0, colour)
         painter.fillRect(rect, glow)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for x, y, length, width, degrees, colour in t.leaves:
+        # A blade from its stem: dark along the midrib, a little light on the upper edge.
+        long, wide = length * reach, width * reach
+        blade = QPainterPath()
+        blade.moveTo(0, 0)
+        blade.cubicTo(long * 0.25, -wide, long * 0.75, -wide * 0.8, long, 0)
+        blade.cubicTo(long * 0.75, wide * 0.8, long * 0.25, wide, 0, 0)
+        painter.save()
+        painter.translate(rect.left() + x * rect.width(), rect.top() + y * rect.height())
+        painter.rotate(degrees)
+        colour = qcolor(colour)
+        shade = QLinearGradient(0, -wide * 0.6, 0, wide * 0.6)
+        shade.setColorAt(0.0, colour.lighter(170))
+        shade.setColorAt(0.5, colour.darker(160))
+        shade.setColorAt(0.52, colour)
+        shade.setColorAt(1.0, colour.darker(220))
+        painter.setBrush(shade)
+        painter.drawPath(blade)
+        painter.restore()
 
 
 def stylesheet(t: Tokens | None = None) -> str:
@@ -302,6 +334,14 @@ class _QuickTips(QProxyStyle):
         if hint == QStyle.StyleHint.SH_ToolTip_WakeUpDelay:
             return TOOLTIP_DELAY_MS
         return super().styleHint(hint, option, widget, returnData)
+
+
+APPEARANCES = {"system": Qt.ColorScheme.Unknown, "light": Qt.ColorScheme.Light, "dark": Qt.ColorScheme.Dark}
+
+
+def set_appearance(mode: str) -> None:
+    """Light, dark, or whatever macOS is set to. The native toolbar and glass follow."""
+    QGuiApplication.styleHints().setColorScheme(APPEARANCES.get(mode, Qt.ColorScheme.Unknown))
 
 
 def apply(app: QApplication) -> None:

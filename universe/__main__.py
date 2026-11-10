@@ -53,6 +53,7 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(icon)))  # the Dock icon, however the app was started
     style.apply(app)
     settings = Settings.load()
+    style.set_appearance(settings.appearance)
     window = MainWindow(settings)
     window.show()
     window.raise_()  # started from a terminal, macOS would otherwise leave it behind

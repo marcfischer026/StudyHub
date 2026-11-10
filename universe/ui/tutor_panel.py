@@ -54,6 +54,12 @@ class TutorPanel(ScopedPanel):
 
         self.browser = QTextBrowser()
         self.browser.setOpenLinks(False)
+        # A page to read, not a log: larger type, air around it and between the turns.
+        font = self.browser.font()
+        font.setPointSizeF(font.pointSizeF() + 1.5)
+        self.browser.setFont(font)
+        self.browser.document().setDocumentMargin(14)
+        self.browser.document().setDefaultStyleSheet("p { margin-top: 0; margin-bottom: 10px; } li { margin-bottom: 4px; }")
         self.browser.anchorClicked.connect(self.open_link)
         self.input = QLineEdit(placeholderText="Ask a question or answer the tutor…", objectName="searchField")
         self.input.returnPressed.connect(self.send)

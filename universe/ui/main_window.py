@@ -483,7 +483,21 @@ class MainWindow(QMainWindow):
         header.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         header.addAction(self.inspector_left_action)
         view.addSeparator()
+        appearance = view.addMenu("Appearance")
+        self.appearance_group = QActionGroup(self, exclusive=True)
+        for key, title in (("dark", "Dark"), ("light", "Light"), ("system", "Same as macOS")):
+            choice = appearance.addAction(title)
+            choice.setCheckable(True)
+            choice.setChecked(self.settings.appearance == key)
+            choice.triggered.connect(lambda _=False, k=key: self._set_appearance(k))
+            self.appearance_group.addAction(choice)
+        view.addSeparator()
         add(view, "Reset All Modes", self._default_layout)
+
+    def _set_appearance(self, mode: str) -> None:
+        self.settings.appearance = mode
+        self.settings.save()
+        style.set_appearance(mode)
 
     def _connect(self) -> None:
         self.sidebar.lectureSelected.connect(self.open_lecture)

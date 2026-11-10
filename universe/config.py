@@ -109,6 +109,7 @@ class Settings:
     api_model: str = ""
     auto_update: bool = True  # the installed stable app updates itself at start (services/updater.py); Dev never does
     embedding_model: str = "all-MiniLM-L6-v2"  # used only if sentence-transformers is installed
+    appearance: str = "dark"  # "dark", "light" or "system" (follow macOS); View → Appearance
     window_geometry: str = ""
     layout: dict = field(default_factory=dict)  # Workbench.state(): divider positions, shown parts, inspector pane
     last_subject: str = ""

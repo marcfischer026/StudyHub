@@ -10,6 +10,7 @@ A local-first university learning workspace for Apple Silicon Macs. Organise any
 - **Unlimited subjects and lectures**, managed from the Subjects sidebar. Selecting a subject shows an overview of its lectures.
 - **Readable recording names**: subject abbreviation, date and time, e.g. `BWL 2026-10-28 15.30.wav`. The abbreviation is derived from the subject name ("Einführung ins BWL" → BWL, "Corporate Finance" → CF); change it via right-click on the subject → *Abbreviation…*.
 - **Professor profiles**: testing style, focus areas, question types, grading and style notes. Set a default per subject, override per lecture. Used to tailor the Claude prompt.
+- **Dark or light**: *View → Appearance* switches between Dark (the default), Light and Same as macOS.
 - **Notes in the centre**: rich-text editor saved as Markdown with autosave, with a marker pen in yellow, green, blue or pink (⇧⌘H; the arrow picks the colour, again takes it off; marks go to Claude as highlights), the lecture header (subject, professor) above it and the audio player (`pygame.mixer`, ±10 s, slider) below it.
 - **Dockable panels** (`QDockWidget`) around it — drag, float, tab or close them. Closed panels come back from the **▦ Panels** button (top right of the toolbar), the *View* menu, or `⌘1`–`⌘5`; *Reset Layout* in the same menu restores the default:
   - **Subjects**: subject/lecture tree.
