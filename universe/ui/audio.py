@@ -424,28 +424,36 @@ class RecordControls(QWidget):
             self.live_menu.addSeparator()
             self.live_menu.addAction("Live transcription check is off (Settings).").setEnabled(False)
 
-    def _fill_mic_menu(self) -> None:
-        self.mic_menu.clear()
+    def _fill_mic_menu(self, menu: QMenu | None = None) -> None:
+        """Fill a microphone picker; the toolbar button and Audio → Microphone share it."""
+        menu = menu if isinstance(menu, QMenu) else self.mic_menu
+        menu.clear()
         current = self.audio.settings.input_device
         names = self.audio.recorder.input_devices(refresh=True)
-        group = QActionGroup(self.mic_menu)
-        default = QAction(f"System default ({AudioRecorder.default_input_name() or 'none'})", self.mic_menu, checkable=True)
+        group = QActionGroup(menu)
+        default = QAction(f"System default ({AudioRecorder.default_input_name() or 'none'})", menu, checkable=True)
         default.setChecked(current == "" or current not in names)
         default.triggered.connect(lambda: self._choose(""))
         group.addAction(default)
-        self.mic_menu.addAction(default)
-        self.mic_menu.addSeparator()
+        menu.addAction(default)
+        menu.addSeparator()
         for name in names:
-            action = QAction(name, self.mic_menu, checkable=True)
+            action = QAction(name, menu, checkable=True)
             action.setChecked(name == current)
             action.triggered.connect(lambda _=False, n=name: self._choose(n))
             group.addAction(action)
-            self.mic_menu.addAction(action)
-        self.mic_menu.addSeparator()
-        self.mic_menu.addAction("Microphone permissions…", open_mic_privacy_settings)
+            menu.addAction(action)
+        if current and current not in names:  # chosen phone/headset is away: say so instead of hiding it
+            menu.addAction(f"{current} (not connected)").setEnabled(False)
+        menu.addSeparator()
         if self.audio.recording:  # can't switch mid-recording
             for action in group.actions():
                 action.setEnabled(False)
+            menu.addAction("Stop the recording to switch microphones.").setEnabled(False)
+        menu.addAction(
+            "Phone missing? Unlock your iPhone near the Mac (same Apple ID, Wi-Fi and Bluetooth on)"
+        ).setEnabled(False)
+        menu.addAction("Microphone permissions…", open_mic_privacy_settings)
 
     def _choose(self, name: str) -> None:
         self.audio.set_device(name)

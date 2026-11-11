@@ -40,7 +40,7 @@ from ..services.vector_index import SubjectIndex, get_embedder
 from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Lecture, Subject, Workspace, clock_time
 from . import icons, style, workers
 from .ai_panel import AIPanel, hit_target
-from .audio import AudioController, PlayerBar, RecordControls, RecordingsPanel, open_mic_privacy_settings
+from .audio import AudioController, PlayerBar, RecordControls, RecordingsPanel
 from .claude_panel import study_pool
 from .documents_panel import DocumentsPanel
 from .note_editor import NoteEditor
@@ -448,7 +448,10 @@ class MainWindow(QMainWindow):
         add(audio_menu, "Play / Pause", self.audio.toggle_play, "Ctrl+Shift+Space")
         add(audio_menu, "Transcribe Selected Audio", self.recordings._transcribe)
         audio_menu.addSeparator()
-        add(audio_menu, "Microphone Permissions…", open_mic_privacy_settings)
+        # Pick the input here too, e.g. an iPhone's mic (Continuity) instead of the MacBook's.
+        mic_menu = audio_menu.addMenu("Microphone")
+        mic_menu.aboutToShow.connect(lambda: self.record_controls._fill_mic_menu(mic_menu))
+        self.record_controls._fill_mic_menu(mic_menu)  # macOS only shows a submenu that has items
 
         prof_menu = bar.addMenu("&Professors")
         add(prof_menu, "Manage Profiles…", self._manage_professors)
