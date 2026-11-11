@@ -19,14 +19,16 @@ with the text and tables found in it, so the Claude export can read them.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pymupdf
 import shiboken6
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -60,7 +62,8 @@ SELECTION_COLOR.setAlpha(70)
 AREA_OPACITY = 0.35
 MARK_TYPES = [pymupdf.PDF_ANNOT_HIGHLIGHT, pymupdf.PDF_ANNOT_SQUARE]  # what "Remove highlight" removes
 ERASE_TYPES = MARK_TYPES + [pymupdf.PDF_ANNOT_FREE_TEXT]  # what the Unmark tool removes: written text too
-TEXT_SIZE = 11  # points: text written onto a page
+TEXT_SIZE = 11  # points: text written onto a page, until the student picks another size
+TEXT_SIZES = (6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 40, 48)  # the steps A− / A+ go through
 TEXT_FONT = "helv"  # a PDF base font: every reader shows it, umlauts included
 TEXT_COLOR = (0.0, 0.0, 0.0)
 FIELD_TYPES = {  # form fields a click fills in
@@ -116,8 +119,45 @@ def text_box(origin: pymupdf.Point, text: str, size: float = TEXT_SIZE) -> pymup
     lines = text.split("\n") or [""]
     # The annotation draws with inner margins: a tighter box wraps the longest line.
     width = max(pymupdf.get_text_length(line, TEXT_FONT, size) for line in lines) + size * 1.6 + 4
-    height = len(lines) * size * 1.35 + 6
-    return pymupdf.Rect(origin.x, origin.y, origin.x + width, origin.y + height)
+    return pymupdf.Rect(origin.x, origin.y, origin.x + width, origin.y + lines_height(len(lines), size))
+
+
+def lines_height(lines: int, size: float) -> float:
+    return lines * size * 1.35 + 6
+
+
+def wrapped_lines(text: str, width: float, size: float = TEXT_SIZE) -> int:
+    """How many lines ``text`` takes in a text box ``width`` points wide (words wrap, as the PDF draws them)."""
+    room = max(width - size * 1.6 - 4, size)
+    count = 0
+    for paragraph in text.split("\n"):
+        count += 1
+        line = ""
+        for word in paragraph.split(" "):
+            candidate = f"{line} {word}" if line else word
+            if line and pymupdf.get_text_length(candidate, TEXT_FONT, size) > room:
+                count += 1
+                line = word
+            else:
+                line = candidate
+    return count
+
+
+def step_size(size: float, step: int) -> float:
+    """The next size in :data:`TEXT_SIZES` up (``step`` 1) or down (-1) from ``size``."""
+    if step > 0:
+        return next((s for s in TEXT_SIZES if s > size + 0.01), TEXT_SIZES[-1])
+    return next((s for s in reversed(TEXT_SIZES) if s < size - 0.01), TEXT_SIZES[0])
+
+
+def font_size_of(doc: pymupdf.Document, annot) -> float:
+    """The font size a text annotation was written in (its /DA string), else the default."""
+    try:
+        kind, value = doc.xref_get_key(annot.xref, "DA")
+        match = re.search(r"([\d.]+)\s+Tf", value or "")
+        return float(match.group(1)) if match and float(match.group(1)) > 0 else TEXT_SIZE
+    except Exception:
+        return TEXT_SIZE
 
 
 def is_on(value) -> bool:
@@ -125,56 +165,199 @@ def is_on(value) -> bool:
     return value not in (None, False, "", "Off")
 
 
+class _ResizeGrip(QWidget):
+    """The corner of a text box: dragging it sets the box's size, and the text wraps inside."""
+
+    SIZE = 12
+
+    def __init__(self, editor: "PageTextEditor"):
+        super().__init__(editor)
+        self.editor = editor
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # grabbing it must not end the typing
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setToolTip("Drag to size the box; the text wraps inside it")
+        self._start: tuple[QPointF, QSize] | None = None
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(ACCENT))
+        n = self.SIZE
+        painter.drawPolygon([QPointF(n, 2), QPointF(n, n), QPointF(2, n)])
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:
+        self._start = (event.globalPosition(), self.editor.size())
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._start is not None:
+            origin, size = self._start
+            delta = event.globalPosition() - origin
+            zoom = self.editor.zoom
+            self.editor.set_box(QSizeF((size.width() + delta.x()) / zoom, (size.height() + delta.y()) / zoom))
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._start = None
+
+
+class _SizeBar(QFrame):
+    """A small bar above the text being typed: font size down and up, and the box back to fit its text."""
+
+    def __init__(self, editor: "PageTextEditor"):
+        super().__init__(editor.parentWidget())
+        self.editor = editor
+        self.setObjectName("pageTextBar")
+        self.setStyleSheet(
+            "#pageTextBar { background: rgba(255, 255, 255, 245); border: 1px solid rgba(0, 0, 0, 60); border-radius: 6px; }"
+            "#pageTextBar QToolButton, #pageTextBar QLabel { color: #111; background: transparent; border: none; padding: 1px 4px; }"
+            "#pageTextBar QToolButton:hover { background: rgba(0, 0, 0, 20); border-radius: 4px; }"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 1, 2, 1)
+        layout.setSpacing(0)
+
+        def button(text: str, tip: str, action) -> QToolButton:
+            b = QToolButton(text=text)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # the text keeps the focus, so typing goes on
+            b.setToolTip(tip)
+            b.clicked.connect(action)
+            layout.addWidget(b)
+            return b
+
+        self.smaller = button("A−", "Smaller text (⌘−)", lambda: editor.step_size(-1))
+        self.label = QLabel()
+        layout.addWidget(self.label)
+        self.larger = button("A+", "Larger text (⌘+)", lambda: editor.step_size(1))
+        self.fit = button("Fit", "Box fits the text again (no wrapping)", lambda: editor.set_box(None)) if editor.resizable else None
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.label.setText(f"{self.editor.size_pt:g} pt")
+        self.smaller.setEnabled(self.editor.size_pt > TEXT_SIZES[0])
+        self.larger.setEnabled(self.editor.size_pt < TEXT_SIZES[-1])
+        if self.fit is not None:
+            self.fit.setVisible(self.editor.box is not None)
+        self.adjustSize()
+        geo = self.editor.geometry()
+        y = geo.y() - self.height() - 4
+        if y < 0:  # no room above: below the box
+            y = geo.bottom() + 4
+        x = max(0, min(geo.x(), self.parentWidget().width() - self.width()))
+        self.move(x, y)
+        self.raise_()
+
+
 class PageTextEditor(QPlainTextEdit):
     """Typing straight onto the page: a text box or a form field. It saves when it loses focus
-    (or on Return in a one-line field, ⌘Return in any), Esc drops the change."""
+    (or on Return in a one-line field, ⌘Return in any), Esc drops the change.
 
-    def __init__(self, parent: QWidget, text: str, font_px: float, single_line: bool, on_done):
+    The bar above it sets the font size (also ⌘+ / ⌘−); a text box also gets a corner to drag
+    to any size, and its text then wraps inside. ``on_done`` gets ``(text, size, box)`` — ``box``
+    in points, or None for a box that fits its text — or None when the change is dropped."""
+
+    def __init__(
+        self, parent: QWidget, text: str, size_pt: float, zoom: float, single_line: bool, on_done,
+        resizable: bool = True, box: QSizeF | None = None,
+    ):
         super().__init__(parent)
         self._on_done = on_done
         self._single_line = single_line
         self._done = False
+        self.zoom = zoom
+        self.size_pt = float(size_pt)
+        self.resizable = resizable
+        self.box: QSizeF | None = box if resizable else None
+        self._min_size = QSize(0, 0)
         self.setObjectName("pageTextEditor")
         self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.document().setDocumentMargin(1)
-        font = QFont("Helvetica")
-        font.setPixelSize(max(6, round(font_px)))
-        self.setFont(font)
         # The page is paper whatever the theme: dark ink on white, framed in the accent.
         self.setStyleSheet(
             f"#pageTextEditor {{ background: rgba(255, 255, 255, 235); color: #111; border: 1px solid {ACCENT}; border-radius: 2px; }}"
         )
         self.setPlainText(text)
         self.moveCursor(self.textCursor().MoveOperation.End)
+        self.grip = _ResizeGrip(self) if resizable else None
+        self.bar = _SizeBar(self)
+        self._apply_font()
         self.textChanged.connect(self._grow)
 
+    def _apply_font(self) -> None:
+        font = QFont("Helvetica")
+        font.setPixelSize(max(4, round(self.size_pt * self.zoom)))
+        self.setFont(font)
+        # Inner margins as the PDF draws them, so lines wrap where they will on the page.
+        side = round((self.size_pt * 0.8 + 1) * self.zoom) if self.resizable else 2
+        self.setViewportMargins(side, round(self.zoom), side, 0)
+
     def place(self, rect: QRect) -> None:
-        self._min_size = rect.size()
-        self.setGeometry(rect)
+        """Put the editor at ``rect``; a form field's editor stays at least that big."""
+        self.move(rect.topLeft())
+        self._min_size = QSize(0, 0) if self.resizable else rect.size()
+        self.resize(rect.size())
+        self._grow()
+
+    def set_box(self, box: QSizeF | None) -> None:
+        """Size the box (points), or None to fit it to the text again."""
+        if not self.resizable:
+            return
+        if box is not None:
+            box = QSizeF(max(box.width(), self.size_pt * 3 + 6), max(box.height(), lines_height(1, self.size_pt)))
+        self.box = box
+        self._grow()
+
+    def step_size(self, step: int) -> None:
+        self.size_pt = step_size(self.size_pt, step)
+        self._apply_font()
         self._grow()
 
     def _grow(self) -> None:
-        metrics = self.fontMetrics()
-        lines = self.toPlainText().split("\n")
-        width = max(metrics.horizontalAdvance(line) for line in lines) + metrics.averageCharWidth() * 2 + 6
-        height = metrics.lineSpacing() * len(lines) + 6
-        size = self._min_size.expandedTo(QRect(0, 0, width, height).size())
-        if self.parentWidget() is not None:  # stay on the page
-            room = self.parentWidget().width() - self.x()
-            size.setWidth(min(size.width(), max(room, self._min_size.width())))
+        text = self.toPlainText()
+        z = self.zoom
+        if self.box is not None:
+            self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+            height = max(self.box.height(), lines_height(wrapped_lines(text, self.box.width(), self.size_pt), self.size_pt))
+            size = QSize(round(self.box.width() * z), round(height * z))
+        else:
+            self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            if self.resizable:
+                fit = text_box(pymupdf.Point(0, 0), text or " ", self.size_pt)
+                size = QSize(round(fit.width * z), round(fit.height * z))
+            else:  # a form field: as the text needs, at least the field
+                metrics = self.fontMetrics()
+                lines = text.split("\n")
+                size = QSize(
+                    max(metrics.horizontalAdvance(line) for line in lines) + metrics.averageCharWidth() * 2 + 6,
+                    metrics.lineSpacing() * len(lines) + 6,
+                )
+            size = size.expandedTo(self._min_size)
+            if self.parentWidget() is not None:  # stay on the page
+                room = self.parentWidget().width() - self.x()
+                size.setWidth(min(size.width(), max(room, self._min_size.width())))
         self.resize(size)
+        if self.grip is not None:
+            self.grip.move(self.width() - self.grip.width(), self.height() - self.grip.height())
+            self.grip.raise_()
+        self.bar.refresh()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.bar.show()
 
     def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Escape:
+        key, mods = event.key(), event.modifiers()
+        if key == Qt.Key.Key_Escape:
             self.finish(save=False)
             return
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (
-            self._single_line or event.modifiers() & Qt.KeyboardModifier.ControlModifier
-        ):
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (self._single_line or mods & Qt.KeyboardModifier.ControlModifier):
             self.finish()
+            return
+        if mods & Qt.KeyboardModifier.ControlModifier and key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal, Qt.Key.Key_Minus):
+            self.step_size(-1 if key == Qt.Key.Key_Minus else 1)
             return
         super().keyPressEvent(event)
 
@@ -189,8 +372,10 @@ class PageTextEditor(QPlainTextEdit):
         self._done = True
         text = self.toPlainText().rstrip()
         self.hide()
+        self.bar.hide()
+        self.bar.deleteLater()
         self.deleteLater()
-        self._on_done(text if save else None)
+        self._on_done((text, self.size_pt, self.box) if save else None)
 
 
 class SlidePage(QLabel):
@@ -267,6 +452,7 @@ class PdfViewer(QWidget):
         self._drag_word: int | None = None  # index of the word the drag started on
         self._fields: dict[int, list[tuple[pymupdf.Rect, int, int]]] = {}  # page -> (rect, xref, type) of its form fields
         self._editor: PageTextEditor | None = None
+        self.text_size = float(TEXT_SIZE)  # the size the last text was written in: the next one starts there
 
         self.prev_btn = QToolButton()
         self.prev_btn.setIcon(icons.icon("chevron-left"))
@@ -896,18 +1082,23 @@ class PdfViewer(QWidget):
         if self._editor is not None:
             self._editor.finish()
 
-    def _open_editor(self, index: int, rect: QRect, text: str, font_pt: float, single_line: bool, on_done) -> None:
+    def _open_editor(
+        self, index: int, rect: QRect, text: str, font_pt: float, single_line: bool, on_done,
+        resizable: bool = True, box: QSizeF | None = None,
+    ) -> None:
         self._close_editor()
 
-        def done(value):
+        def done(result):
             if not shiboken6.isValid(self):  # the app is closing
                 return
             self._editor = None
-            if value is not None and self.doc is not None:
-                on_done(value)
+            if result is not None and self.doc is not None:
+                on_done(*result)
             self.scroll.setFocus()
 
-        self._editor = PageTextEditor(self.page_labels[index], text, font_pt * self.zoom, single_line, done)
+        self._editor = PageTextEditor(
+            self.page_labels[index], text, font_pt, self.zoom, single_line, done, resizable=resizable, box=box
+        )
         self._editor.place(rect)
         self._editor.show()
         self._editor.setFocus()
@@ -938,14 +1129,17 @@ class PdfViewer(QWidget):
             single = not widget.field_flags & pymupdf.PDF_TX_FIELD_IS_MULTILINE
             self._open_editor(
                 index, self._to_widget(index, widget.rect), str(widget.field_value or ""), size, single,
-                lambda text: self._set_field(index, xref, text),
+                lambda text, new_size, _box: self._set_field(index, xref, text, new_size if new_size != size else None),
+                resizable=False,
             )
 
-    def _set_field(self, index: int, xref: int, value) -> None:
+    def _set_field(self, index: int, xref: int, value, size: float | None = None) -> None:
         page = self.doc[index]
         widget = self._widget(page, xref)
-        if widget is None or widget.field_value == value:
+        if widget is None or (widget.field_value == value and size is None):
             return
+        if size is not None:
+            widget.text_fontsize = size
         widget.field_value = value
         widget.update()
         self._save_and_refresh(index)
@@ -957,37 +1151,61 @@ class PdfViewer(QWidget):
             return
         page = self.doc[index]
         existing = self._highlight_at(page, point, [pymupdf.PDF_ANNOT_FREE_TEXT])
+        box = None
         if existing is not None:
             seen = existing.rect * page.rotation_matrix
             seen.normalize()
             origin, text, replace = seen.tl, existing.info.get("content", ""), existing.xref
+            size = font_size_of(self.doc, existing)
+            fit = text_box(origin, text, size)
+            if seen.width > fit.width + 1 or seen.height > fit.height + 1:  # sized by hand: keep it so
+                box = QSizeF(seen.width, seen.height)
         else:  # the click marks where the first line sits, not the top of the box
+            size = self.text_size
             seen = point * page.rotation_matrix
-            origin, text, replace = pymupdf.Point(seen.x - 2, seen.y - TEXT_SIZE * 0.85), "", None
-        box = text_box(origin, text or " ")
-        widget_rect = QRectF(box.x0 * self.zoom, box.y0 * self.zoom, box.width * self.zoom, box.height * self.zoom).toAlignedRect()
-        self._open_editor(index, widget_rect, text, TEXT_SIZE, False, lambda new: self.place_text(index, origin, new, replace))
+            origin, text, replace = pymupdf.Point(seen.x - 2, seen.y - size * 0.85), "", None
+        z = self.zoom
+        self._open_editor(
+            index, QRect(QPoint(round(origin.x * z), round(origin.y * z)), QSize(1, 1)), text, size, False,
+            lambda new, new_size, new_box: self.place_text(index, origin, new, replace, new_size, new_box),
+            box=box,
+        )
 
-    def place_text(self, index: int, origin: pymupdf.Point, text: str, replace: int | None = None) -> None:
+    def place_text(
+        self, index: int, origin: pymupdf.Point, text: str, replace: int | None = None,
+        size: float = TEXT_SIZE, box: QSizeF | None = None,
+    ) -> None:
         """Put ``text`` on page ``index`` with its top left at ``origin`` (as the page is seen),
-        in place of the text annotation ``replace``. Empty text just removes that one."""
+        in ``size`` points, in place of the text annotation ``replace``. ``box`` (points) is a
+        size set by hand, the text wrapping inside; None fits the box to the text. Empty text
+        just removes the old one."""
+        self.text_size = size
         page = self.doc[index]
         old = next((a for a in page.annots(types=[pymupdf.PDF_ANNOT_FREE_TEXT]) if a.xref == replace), None) if replace else None
-        if old is not None and old.info.get("content", "") == text:
-            return
+        if old is not None and old.info.get("content", "") == text and font_size_of(self.doc, old) == size:
+            seen = old.rect * page.rotation_matrix
+            seen.normalize()
+            if box is None and abs(seen.width - text_box(origin, text, size).width) < 1:
+                return  # nothing changed
+            if box is not None and abs(seen.width - box.width()) < 0.5 and abs(seen.height - box.height()) < 0.5:
+                return
         if not text.strip() and old is None:
             return
         if old is not None:
             page.delete_annot(old)
         if text.strip():
-            box = text_box(origin, text)
+            if box is None:
+                box = text_box(origin, text, size)
+            else:
+                height = max(box.height(), lines_height(wrapped_lines(text, box.width(), size), size))
+                box = pymupdf.Rect(origin.x, origin.y, origin.x + box.width(), origin.y + height)
             bounds = page.rect  # as seen: rotated
             dx, dy = min(0, bounds.x1 - box.x1), min(0, bounds.y1 - box.y1)  # pushed back onto the page
             box = pymupdf.Rect(box.x0 + dx, box.y0 + dy, box.x1 + dx, box.y1 + dy)
             rect = box * page.derotation_matrix
             rect.normalize()
             page.add_freetext_annot(
-                rect, text, fontsize=TEXT_SIZE, fontname=TEXT_FONT, text_color=TEXT_COLOR, rotate=page.rotation
+                rect, text, fontsize=size, fontname=TEXT_FONT, text_color=TEXT_COLOR, rotate=page.rotation
             )
         self._save_and_refresh(index)
 

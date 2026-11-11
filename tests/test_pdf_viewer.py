@@ -269,6 +269,78 @@ class WritingTests(unittest.TestCase):
         self.viewer._begin_drag(0, QPointF(57, 97))  # and off again
         self.assertEqual([m.text for m in self.saved(path)], ["Name: Müller"])
 
+    def written_annot(self, path: Path):
+        from universe.ui.pdf_viewer import font_size_of
+
+        with pymupdf.open(path) as doc:
+            page = doc[0]
+            annot = next(page.annots())
+            return font_size_of(doc, annot), pymupdf.Rect(annot.rect)
+
+    def test_font_size_steps_up_and_down_and_is_kept(self):
+        path = make_pdf(self.folder)
+        self.open(path)
+        self.viewer.write_at(0, pymupdf.Point(300, 250))
+        editor = self.viewer._editor
+        editor.step_size(1)
+        editor.step_size(1)
+        self.assertEqual(editor.bar.label.text(), "14 pt")
+        self.type_and_close("big")
+        self.assertEqual(self.written_annot(path)[0], 14)
+        self.viewer.write_at(0, pymupdf.Point(300, 120))  # the next text starts at the last size
+        self.assertEqual(self.viewer._editor.size_pt, 14)
+        self.viewer._editor.finish(save=False)
+        self.viewer.write_at(0, pymupdf.Point(305, 245))  # reopening shows the size it was written in
+        editor = self.viewer._editor
+        self.assertEqual(editor.toPlainText(), "big")
+        self.assertEqual(editor.size_pt, 14)
+        editor.step_size(-1)
+        editor.finish()
+        self.assertEqual(self.written_annot(path)[0], 12)
+
+    def test_a_box_sized_by_hand_wraps_its_text_and_keeps_its_size(self):
+        from PySide6.QtCore import QSizeF
+
+        path = make_pdf(self.folder)
+        self.open(path)
+        self.viewer.write_at(0, pymupdf.Point(50, 250))
+        editor = self.viewer._editor
+        editor.setPlainText("a rather long answer that will not fit on one line of a narrow box")
+        editor.set_box(QSizeF(120, 30))
+        self.assertTrue(editor.bar.fit.isVisible() or not editor.bar.isVisible())
+        self.assertGreater(editor.height(), 30)  # grown to the wrapped lines
+        editor.finish()
+        size, rect = self.written_annot(path)
+        self.assertAlmostEqual(rect.width, 120, delta=0.5)
+        self.assertGreater(rect.height, 3 * 11)
+        self.assertEqual([m.text for m in self.saved(path)], ["a rather long answer that will not fit on one line of a narrow box"])
+        self.viewer.write_at(0, pymupdf.Point(rect.x0 + 5, rect.y0 + 5))
+        self.assertIsNotNone(self.viewer._editor.box)  # still sized by hand
+        self.viewer._editor.set_box(None)  # "Fit": one line again
+        self.viewer._editor.finish()
+        self.assertGreater(self.written_annot(path)[1].width, 200)
+
+    def test_wrapped_lines(self):
+        from universe.ui.pdf_viewer import wrapped_lines
+
+        self.assertEqual(wrapped_lines("one", 200), 1)
+        self.assertEqual(wrapped_lines("one\ntwo", 200), 2)
+        self.assertGreater(wrapped_lines("word " * 40, 100), 5)
+
+    def test_form_field_font_size(self):
+        path = make_form(self.folder)
+        self.open(path)
+        self.viewer._begin_drag(0, QPointF(100, 60))
+        editor = self.viewer._editor
+        self.assertIsNone(editor.grip)  # a field keeps its own size
+        editor.step_size(1)
+        new = editor.size_pt
+        self.type_and_close("Müller")
+        with pymupdf.open(path) as doc:
+            page = doc[0]
+            field = next(w for w in page.widgets() if w.field_name == "Name")
+            self.assertEqual((field.field_value, field.text_fontsize), ("Müller", new))
+
     def test_export_says_what_was_written(self):
         from universe.services import claude_export, pdf_tools
 
