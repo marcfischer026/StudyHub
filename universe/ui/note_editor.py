@@ -7,7 +7,10 @@ right-click it) to get back to both. Anchors live in ``notes.anchors.json``.
 
 Markdown typed at the start of a line becomes formatting right away (``# `` →
 heading, ``- `` → bullets, ``1. `` → numbered list, ``[ ] `` → checkbox), as do
-``**bold**`` and ``*italic*``. Tab / ⇧Tab nest list items; ⌘F finds text.
+``**bold**`` and ``*italic*``.
+Figures (clipped from a PDF, or images dropped or pasted in) resize by dragging
+their lower-right corner or from the right-click menu; the width is kept in the
+figure's JSON next to the PNG, since Markdown has no place for it. Tab / ⇧Tab nest list items; ⌘F finds text.
 The marker pen (⇧⌘H) colours the selection, or what is typed next; it is saved
 as ``<mark class="yellow">`` (see ``services/markers.py``).
 ⌘L links the PDF page in view; clicking such a link opens that page again.
@@ -20,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QRect, QRegularExpression, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRect, QRegularExpression, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -53,7 +56,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..services import markers, slide_links, timestamps
-from ..storage import DOC_TYPES, Lecture
+from ..storage import DOC_TYPES, Lecture, write_json
 from . import icons, style
 
 
@@ -80,7 +83,11 @@ class _StampHighlighter(QSyntaxHighlighter):
 
 
 ANCHOR_SEARCH = 50  # paragraphs to look ahead when re-attaching saved anchors
-FIGURE_MAX_WIDTH = 560  # display width of clipped figures; the PNG itself stays full size
+FIGURE_MAX_WIDTH = 560  # default display width of clipped figures; the PNG itself stays full size
+FIGURE_MIN_WIDTH = 60  # smallest a figure can be dragged to
+FIGURE_GRIP = 14  # pixels around a figure's right/bottom edge that resize it when dragged
+FIGURE_SIZES = (("Small", 0.33), ("Medium", 0.5), ("Large", 0.75), ("Full width", 1.0))  # of the text column
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".heic"}
 BULLET_STYLES = (QTextListFormat.Style.ListDisc, QTextListFormat.Style.ListCircle, QTextListFormat.Style.ListSquare)
 NUMBERED = (QTextListFormat.Style.ListDecimal, QTextListFormat.Style.ListLowerAlpha, QTextListFormat.Style.ListLowerRoman)
 FOUND_BG = QColor(255, 214, 0, 110)
@@ -184,6 +191,14 @@ def spaced(block_fmt: QTextBlockFormat, level: int, first: bool = False) -> QTex
     block_fmt.setTopMargin(HEADING_ABOVE if level and not first else 0)
     block_fmt.setBottomMargin(BLOCK_GAP)
     return block_fmt
+def _png_bytes(image: QImage) -> bytes:
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")
+    return bytes(data)
+
+
 LINE_CHARS = 75  # longest line in characters; wider panes get side margins instead
 
 
@@ -197,6 +212,71 @@ class _StampTextEdit(QTextEdit):
         # Set by NoteEditor: before_key(event) -> True if it handled the key; after_key(event).
         self.before_key = lambda _event: False
         self.after_key = lambda _event: None
+        # Set by NoteEditor: insert_images(mime, cursor) -> True if it took images from ``mime``;
+        # resize_figure(position, width) while a figure's corner is dragged; figure_resized(position) after.
+        self.insert_images = lambda _mime, _cursor: False
+        self.resize_figure = lambda _position, _width: None
+        self.figure_resized = lambda _position: None
+        self._resizing: tuple[int, float, float] | None = None  # figure position, start x, start width
+
+    # --- figures: find, resize, drop in --------------------------------------
+
+    def figure_at(self, pos) -> tuple[int, QRect] | None:
+        """The figure under viewport point ``pos`` (or within its grip): (document position, viewport rect)."""
+        for cursor in (self.cursorForPosition(pos), self.cursorForPosition(pos - QPoint(FIGURE_GRIP, 0))):
+            for position in (cursor.position() - 1, cursor.position()):
+                rect = self._figure_rect(position)
+                if rect is not None and rect.adjusted(0, 0, FIGURE_GRIP, FIGURE_GRIP).contains(pos):
+                    return position, rect
+        return None
+
+    def _figure_rect(self, position: int) -> QRect | None:
+        doc = self.document()
+        if position < 0 or position >= doc.characterCount():
+            return None
+        block = doc.findBlock(position)
+        it = block.begin()
+        while not it.atEnd():
+            fragment = it.fragment()
+            if fragment.position() <= position < fragment.position() + fragment.length() and fragment.charFormat().isImageFormat():
+                fmt = fragment.charFormat().toImageFormat()
+                layout = block.layout()
+                offset = position - block.position()
+                line = layout.lineForTextPosition(offset)
+                if not line.isValid() or fmt.width() <= 0:
+                    return None
+                box = doc.documentLayout().blockBoundingRect(block)
+                x = box.left() + line.cursorToX(offset)[0]
+                bottom = box.top() + line.y() + line.ascent()  # an image sits on the baseline
+                rect = QRect(int(x), int(bottom - fmt.height()), int(fmt.width()), int(fmt.height()))
+                return rect.translated(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+            it += 1
+        return None
+
+    def _in_grip(self, pos) -> tuple[int, QRect] | None:
+        found = self.figure_at(pos)
+        if found is None:
+            return None
+        rect = found[1]
+        near_right = rect.right() - FIGURE_GRIP <= pos.x() <= rect.right() + FIGURE_GRIP
+        near_bottom = rect.bottom() - FIGURE_GRIP <= pos.y() <= rect.bottom() + FIGURE_GRIP
+        return found if near_right and near_bottom else None
+
+    def canInsertFromMimeData(self, source) -> bool:
+        return source.hasImage() or any(Path(u.toLocalFile()).suffix.lower() in IMAGE_SUFFIXES for u in source.urls()) or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:
+        if not self.insert_images(source, self.textCursor()):
+            super().insertFromMimeData(source)
+
+    def dropEvent(self, event) -> None:
+        mime = event.mimeData()
+        if mime.hasImage() or any(Path(u.toLocalFile()).suffix.lower() in IMAGE_SUFFIXES for u in mime.urls()):
+            cursor = self.cursorForPosition(event.position().toPoint())
+            if self.insert_images(mime, cursor):
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
 
     def resizeEvent(self, event) -> None:
         # Cap the line length for reading: lines past ~75 characters are harder to follow.
@@ -223,6 +303,10 @@ class _StampTextEdit(QTextEdit):
                 fmt.setMarker(QTextBlockFormat.MarkerType.Unchecked if checked else QTextBlockFormat.MarkerType.Checked)
                 QTextCursor(block).setBlockFormat(fmt)
                 return
+            grip = self._in_grip(event.position().toPoint())
+            if grip is not None:
+                self._resizing = (grip[0], event.position().x(), float(grip[1].width()))
+                return
         super().mousePressEvent(event)
 
     def _stamp_under(self, pos) -> int | None:
@@ -230,6 +314,10 @@ class _StampTextEdit(QTextEdit):
         return timestamps.stamp_at(cursor.block().text(), cursor.positionInBlock())
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._resizing is not None:
+            position, self._resizing = self._resizing[0], None
+            self.figure_resized(position)
+            return
         super().mouseReleaseEvent(event)
         if event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection():
             target = slide_links.parse_href(self.anchorAt(event.position().toPoint()))
@@ -242,8 +330,15 @@ class _StampTextEdit(QTextEdit):
                 self.blockClicked.emit(self.cursorForPosition(event.position().toPoint()).block())
 
     def mouseMoveEvent(self, event) -> None:
+        if self._resizing is not None:
+            position, start_x, start_width = self._resizing
+            self.resize_figure(position, start_width + event.position().x() - start_x)
+            return
         super().mouseMoveEvent(event)
         pos = event.position().toPoint()
+        if self._in_grip(pos) is not None:
+            self.viewport().setCursor(Qt.CursorShape.SizeFDiagCursor)
+            return
         over = self._stamp_under(pos) is not None or slide_links.parse_href(self.anchorAt(pos)) is not None
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.IBeamCursor)
 
@@ -287,6 +382,9 @@ class NoteEditor(QWidget):
         )
         self.edit.before_key = self._before_key
         self.edit.after_key = self._after_key
+        self.edit.insert_images = self.insert_images
+        self.edit.resize_figure = self.set_figure_width
+        self.edit.figure_resized = self._save_figure_width
         self.edit.textChanged.connect(self._on_changed)
         self.edit.stampClicked.connect(self.seekRequested)
         self.edit.blockClicked.connect(lambda block: self._activate(anchor_of(block)))
@@ -649,7 +747,8 @@ class NoteEditor(QWidget):
                     image_fmt = fmt.toImageFormat()
                     image = QImage(str(self.lecture.path / image_fmt.name()))
                     if not image.isNull() and image_fmt.width() <= 0:
-                        width = min(FIGURE_MAX_WIDTH, image.width() / 2)
+                        stored = self.lecture.figure_source(self.lecture.path / image_fmt.name()).get("width")
+                        width = float(stored) if isinstance(stored, (int, float)) and stored > 0 else min(FIGURE_MAX_WIDTH, image.width() / 2)
                         image_fmt.setWidth(width)
                         image_fmt.setHeight(width * image.height() / image.width())
                         cursor = QTextCursor(self.edit.document())
@@ -658,6 +757,87 @@ class NoteEditor(QWidget):
                         cursor.setCharFormat(image_fmt)
                 it += 1
             block = block.next()
+
+    def _column_width(self) -> float:
+        """Width of the text column, the most a figure can take."""
+        return max(FIGURE_MIN_WIDTH, self.edit.viewport().width() - 2 * self.edit.document().documentMargin())
+
+    def _figure_cursor(self, position: int) -> QTextCursor | None:
+        """A cursor selecting the image character at ``position``, if there is one."""
+        cursor = QTextCursor(self.edit.document())
+        if position < 0 or position + 1 >= self.edit.document().characterCount():
+            return None
+        cursor.setPosition(position)
+        cursor.setPosition(position + 1, QTextCursor.MoveMode.KeepAnchor)
+        return cursor if cursor.charFormat().isImageFormat() else None
+
+    def set_figure_width(self, position: int, width: float) -> None:
+        """Show the figure at ``position`` ``width`` points wide (aspect kept); saved by ``_save_figure_width``."""
+        cursor = self._figure_cursor(position)
+        if cursor is None or self.lecture is None:
+            return
+        fmt = cursor.charFormat().toImageFormat()
+        ratio = fmt.height() / fmt.width() if fmt.width() > 0 else 0
+        if ratio <= 0:
+            image = QImage(str(self.lecture.path / fmt.name()))
+            if image.isNull():
+                return
+            ratio = image.height() / image.width()
+        width = round(min(max(width, FIGURE_MIN_WIDTH), self._column_width()))
+        if abs(fmt.width() - width) < 1:
+            return
+        fmt.setWidth(width)
+        fmt.setHeight(width * ratio)
+        cursor.setCharFormat(fmt)  # changes the text, so autosave runs too
+
+    def _save_figure_width(self, position: int) -> None:
+        """Keep the figure's width in its JSON, so it shows at that size next time."""
+        cursor = self._figure_cursor(position)
+        if cursor is None or self.lecture is None:
+            return
+        fmt = cursor.charFormat().toImageFormat()
+        png = self.lecture.path / fmt.name()
+        if png.exists():
+            write_json(png.with_suffix(".json"), self.lecture.figure_source(png) | {"width": round(fmt.width())})
+        self.status.setText(f"Figure {round(fmt.width())} pt wide")
+
+    def _resize_figure_to(self, position: int, share: float) -> None:
+        self.set_figure_width(position, self._column_width() * share)
+        self._save_figure_width(position)
+
+    def insert_images(self, mime, cursor: QTextCursor | None = None) -> bool:
+        """Images dropped or pasted in (files from Finder, or a copied picture): stored with the
+        lecture like a clipped figure and put in at ``cursor``. False when ``mime`` holds none."""
+        if self.lecture is None:
+            return False
+        images: list[tuple[bytes, str]] = []
+        for url in mime.urls():
+            path = Path(url.toLocalFile())
+            if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file():
+                image = QImage(str(path))
+                if not image.isNull():
+                    images.append((_png_bytes(image), path.stem))
+        if not images and mime.hasImage():
+            image = QImage(mime.imageData())
+            if not image.isNull():
+                images.append((_png_bytes(image), "Pasted image"))
+        if not images:
+            return False
+        cursor = QTextCursor(cursor) if cursor is not None else self.edit.textCursor()
+        if cursor.block().text().strip():
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+            cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
+        for png, name in images:
+            path = self.lecture.add_figure(png, {"name": name, "caption": name, "added": True})
+            relative = path.relative_to(self.lecture.path).as_posix()
+            alt = re.sub(r"[\[\]]", "", name)
+            cursor.insertMarkdown(f"![{alt}]({relative})\n\n")
+        cursor.insertBlock(QTextBlockFormat(), QTextCharFormat())
+        self.edit.setTextCursor(cursor)
+        self._fit_images()
+        self.edit.setFocus()
+        self.status.setText(f"Added {len(images)} image(s) — drag a corner to resize")
+        return True
 
     # --- hidden anchors -----------------------------------------------------
 
@@ -724,6 +904,16 @@ class NoteEditor(QWidget):
 
     def _context_menu(self, pos) -> None:
         menu = self.edit.createStandardContextMenu(pos)
+        figure = self.edit.figure_at(pos)
+        if figure is not None:
+            first = menu.actions()[0] if menu.actions() else None
+            sizes = QMenu("Figure size", menu)
+            for label, share in FIGURE_SIZES:
+                sizes.addAction(label, lambda share=share, at=figure[0]: self._resize_figure_to(at, share))
+            sizes.addSeparator()
+            sizes.addAction("Original size", lambda at=figure[0]: self._original_size(at))
+            menu.insertMenu(first, sizes)
+            menu.insertSeparator(first)
         context = anchor_of(self.edit.cursorForPosition(pos).block())
         if context:
             audio, pdf = describe(context)
@@ -739,6 +929,15 @@ class NoteEditor(QWidget):
             menu.insertSeparator(first)
         menu.exec(self.edit.viewport().mapToGlobal(pos))
         menu.deleteLater()
+
+    def _original_size(self, position: int) -> None:
+        cursor = self._figure_cursor(position)
+        if cursor is None or self.lecture is None:
+            return
+        image = QImage(str(self.lecture.path / cursor.charFormat().toImageFormat().name()))
+        if not image.isNull():
+            self.set_figure_width(position, image.width() / 2)  # PNGs are stored at Retina resolution
+            self._save_figure_width(position)
 
     # --- formatting ---------------------------------------------------------
 

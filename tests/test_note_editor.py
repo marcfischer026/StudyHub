@@ -354,3 +354,88 @@ class MarkerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FigureSizeAndDropTests(unittest.TestCase):
+    """Figures resize by their corner or the right-click menu; images drop or paste in."""
+
+    def setUp(self):
+        from PySide6.QtGui import QImage
+
+        self.lecture = Workspace(Path(tempfile.mkdtemp())).create_subject("Finance").create_lecture("Week 1")
+        self.lecture.write_notes("")
+        self.notes = NoteEditor(time_source=lambda: None)
+        self.notes.resize(900, 700)
+        self.notes.show()
+        self.notes.set_lecture(self.lecture)
+        self.edit = self.notes.edit
+        image = QImage(800, 400, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.darkCyan)
+        self.picture = Path(tempfile.mkdtemp()) / "Chart 1.2.png"
+        image.save(str(self.picture))
+
+    def reload(self) -> None:
+        self.notes.save()
+        self.notes.set_lecture(None)
+        self.notes.set_lecture(self.lecture)
+
+    def figure(self) -> tuple[int, float]:
+        """(position, width) of the first image in the notes."""
+        block = self.edit.document().begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                fmt = it.fragment().charFormat()
+                if fmt.isImageFormat():
+                    return it.fragment().position(), fmt.toImageFormat().width()
+                it += 1
+            block = block.next()
+        self.fail("no figure in the notes")
+
+    def drop_picture(self) -> None:
+        from PySide6.QtCore import QMimeData, QUrl
+
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(self.picture))])
+        self.assertTrue(self.edit.canInsertFromMimeData(mime))
+        self.assertTrue(self.notes.insert_images(mime))
+
+    def test_dropped_image_is_stored_and_shown(self):
+        self.drop_picture()
+        stored = list(self.lecture.dir("figures").glob("*.png"))
+        self.assertEqual([p.name for p in stored], ["Chart-1.2.png"])
+        self.assertIn("](figures/Chart-1.2.png)", self.notes.to_markdown())
+        self.assertEqual(self.figure()[1], 400)  # half the pixels, like a clipped figure
+
+    def test_pasted_picture_goes_in_too(self):
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QImage
+
+        mime = QMimeData()
+        mime.setImageData(QImage(str(self.picture)))
+        self.edit.insertFromMimeData(mime)
+        self.assertEqual(len(list(self.lecture.dir("figures").glob("*.png"))), 1)
+
+    def test_size_menu_width_survives_reload(self):
+        self.drop_picture()
+        position, _ = self.figure()
+        self.notes._resize_figure_to(position, 0.33)
+        width = self.figure()[1]
+        self.assertLess(width, 400)
+        self.reload()
+        self.assertEqual(self.figure()[1], width)
+
+    def test_dragging_the_corner_resizes(self):
+        self.drop_picture()
+        QApplication.processEvents()
+        position, width = self.figure()
+        rect = self.edit._figure_rect(position)
+        self.assertIsNotNone(rect)
+        corner = rect.bottomRight() - QPoint(2, 2)
+        viewport = self.edit.viewport()
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, corner)
+        QTest.mouseMove(viewport, corner - QPoint(150, 0))
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, corner - QPoint(150, 0))
+        self.assertAlmostEqual(self.figure()[1], width - 150, delta=2)
+        self.reload()
+        self.assertAlmostEqual(self.figure()[1], width - 150, delta=2)

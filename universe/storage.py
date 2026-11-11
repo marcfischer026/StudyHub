@@ -324,7 +324,8 @@ class Lecture:
         """Store a graphic clipped from a PDF. ``source`` (pdf, page, text, tables, …)
         is kept next to it as JSON. Returns the PNG path."""
         folder = self.dir("figures")
-        stem = re.sub(r"[^\w.-]+", "-", f"{Path(source.get('pdf', 'figure')).stem}-p{source.get('page', 0)}").strip("-")
+        name = Path(source["pdf"]).stem if source.get("pdf") else source.get("name") or "figure"
+        stem = re.sub(r"[^\w.-]+", "-", f"{name}-p{source['page']}" if source.get("page") else name).strip("-") or "figure"
         path, n = folder / f"{stem}.png", 2  # no spaces: Markdown image links break on them
         while path.exists():
             path, n = folder / f"{stem}-{n}.png", n + 1
