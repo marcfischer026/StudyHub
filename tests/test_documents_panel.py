@@ -517,13 +517,26 @@ class DropTests(unittest.TestCase):
         QApplication.processEvents()  # the import runs once the drop is over
         return accepted
 
-    def test_pdfs_are_sorted_by_name(self):
+    def test_dropped_pdfs_are_shown_with_the_type_their_name_suggests(self):
         files = [
-            make_pdf(self.source / "VL03 Kapitalkosten.pdf"),
-            make_pdf(self.source / "Altklausur WS23.pdf"),
-            make_pdf(self.source / "Übungsblatt 4.pdf"),
+            make_pdf(self.source / "VL03 Kapitalkosten.pdf", "Deck"),
+            make_pdf(self.source / "Altklausur WS23.pdf", "Exam"),
+            make_pdf(self.source / "Übungsblatt 4.pdf", "Sheet"),
         ]
-        self.assertTrue(self.drop_on(self.window.notes.edit, files))
+        shown = []
+
+        def accept_suggestions(dialog):  # the user clicks "Next" on each file
+            while dialog.result() != ImportDialog.DialogCode.Accepted:
+                shown.append((dialog.name.text(), dialog.chosen_kind(), dialog.page_layout.count() > 0))
+                dialog.next_btn.click()
+            return dialog.result()
+
+        with mock.patch.object(ImportDialog, "exec", accept_suggestions):
+            self.assertTrue(self.drop_on(self.window.notes.edit, files))
+        self.assertEqual(
+            shown,
+            [("VL03 Kapitalkosten.pdf", "slides", True), ("Altklausur WS23.pdf", "exams", True), ("Übungsblatt 4.pdf", "exercises", True)],
+        )
         self.assertEqual([p.name for p in pdf_tools_list(self.lecture.dir("slides"))], ["VL03 Kapitalkosten.pdf"])
         self.assertEqual([p.name for p in pdf_tools_list(self.subject.dir("exams"))], ["Altklausur WS23.pdf"])
         self.assertEqual([p.name for p in pdf_tools_list(self.subject.dir("exercises"))], ["Übungsblatt 4.pdf"])

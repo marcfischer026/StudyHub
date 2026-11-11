@@ -34,7 +34,6 @@ from .. import __version__
 from ..config import Settings
 from ..professors import ProfessorStore
 from ..services import backlog, local_llm, moodle_ical, relevance, transcriber, updater
-from ..services.pdf_tools import guess_kind
 from ..services.subject_model import load_subject, locate
 from ..services.vector_index import SubjectIndex, get_embedder
 from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Lecture, Subject, Workspace, clock_time
@@ -654,41 +653,38 @@ class MainWindow(QMainWindow):
         event.accept()
         if event.type() == QEvent.Type.DragEnter:
             where = f"“{self.lecture.name}”" if self.lecture else "a new lecture"
-            self.statusBar().showMessage(f"Drop to add to {where} — PDFs are sorted into slides, past exams or tasks.", 3000)
+            self.statusBar().showMessage(f"Drop to add to {where} — for each PDF you pick slides, past exam or task.", 3000)
         elif event.type() == QEvent.Type.Drop:
             # Not inside the drop: dialogs would block Finder, which the file came from.
             QTimer.singleShot(0, lambda: self.import_dropped(paths))
         return True
 
     def import_dropped(self, paths: list[Path]) -> None:
-        """Sort dropped files into the open lecture (a new one if none is open):
-        audio to its recordings, PDFs as slides, past exams or tasks by their name."""
+        """Sort dropped files into the open lecture (a new one if none is open): audio to
+        its recordings; PDFs as slides, past exams or tasks, picked while seeing each one."""
         audio = [p for p in paths if p.suffix.lower() in AUDIO_SUFFIXES]
-        pdfs: dict[str, list[Path]] = {}
-        for path in paths:
-            if path.suffix.lower() == ".pdf":
-                pdfs.setdefault(guess_kind(path), []).append(path)
-        lecture = self.ensure_lecture(paths[0].stem) if audio or "slides" in pdfs else self.lecture
-        if (audio or "slides" in pdfs) and lecture is None:
+        pdfs = [p for p in paths if p.suffix.lower() == ".pdf"]
+        lecture = self.ensure_lecture(paths[0].stem) if audio else self.lecture
+        if audio and lecture is None:
             return
         added = []  # (what, where)
         if audio:
             self.audio.import_files(audio)
             self.workbench.set_shown("inspector", True)
             added.append((f"{len(audio)} recording{'s' * (len(audio) != 1)}", f"{lecture.subject.name} › {lecture.name}"))
-        for kind, files in pdfs.items():
-            files = self.documents.import_paths(files, kind)  # without copies the user chose to skip
-            if not files:
-                continue
-            if kind == "slides":
-                where = f"{lecture.subject.name} › {lecture.name}"
+        # Asks what each PDF is while showing it, and before importing one that is there already.
+        imported = self.documents.import_paths(pdfs) if pdfs else []
+        counts: dict[str, int] = {}
+        for target in imported:  # the folder says the type: slides/, exams/, exercises/
+            counts[target.parent.name] = counts.get(target.parent.name, 0) + 1
+        for kind, count in counts.items():
+            if kind == "slides" and self.lecture is not None:  # a new lecture may have been made for them
+                where = f"{self.lecture.subject.name} › {self.lecture.name}"
             else:  # past exams and tasks belong to the whole subject
                 subject = self.subject or self.sidebar.current_subject()
-                if subject is None:
-                    continue  # import_paths has said to pick a subject
-                where = subject.name
-            added.append((f"{len(files)} × {DOC_TYPES[kind]}", where))
-        if pdfs:
+                where = subject.name if subject else ""
+            added.append((f"{count} × {DOC_TYPES.get(kind, 'Document')}", where))
+        if imported:
             self.workbench.set_shown("documents", True)
         elif audio:
             self.workbench.show_pane("recordings")
