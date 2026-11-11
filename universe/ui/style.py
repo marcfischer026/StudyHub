@@ -320,6 +320,8 @@ def stylesheet(t: Tokens | None = None) -> str:
     QWidget#playerBar {{ border-top: 1px solid {t.border}; }}
     QToolButton#playButton {{ min-width: 26px; }}
     QLabel#practiceHeader, QLabel#planLabel {{ font-weight: 600; }}
+    QLabel#practiceToday {{ font-size: 17px; font-weight: 700; }}
+    QLabel#statValue {{ font-size: 20px; font-weight: 700; }}
     QLabel#practiceStem {{ font-size: 15px; font-weight: 600; }}
     """
 

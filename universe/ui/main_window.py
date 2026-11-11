@@ -173,7 +173,7 @@ class MainWindow(QMainWindow):
         for key, title, widget, icon in (
             ("transcript", "Transcript", self.transcript, "file-text"),
             ("recordings", "Recordings", self.recordings, "mic"),
-            ("ai", "AI Tutor", self.ai, "graduation-cap"),
+            ("ai", "Study", self.ai, "graduation-cap"),
         ):
             self.workbench.inspector.add_pane(key, title, widget, icon)
         self.setCentralWidget(self.workbench)
@@ -345,6 +345,12 @@ class MainWindow(QMainWindow):
         if fresh and key == "exam":  # straight to practising; later visits keep the tab you left
             self.ai.tabs.setCurrentWidget(self.ai.practice)
 
+    def _practise_today(self) -> None:
+        """From the subject page straight into today's questions: Exam mode, Practice in front."""
+        self._set_mode("exam")
+        self.workbench.show_pane("ai")
+        self.ai.practise_today()
+
     def _reset_mode(self) -> None:
         ready, self._ready = self._ready, False
         self.workbench.reset_mode()
@@ -512,6 +518,7 @@ class MainWindow(QMainWindow):
         self.welcome.createSubject.connect(self.sidebar.new_subject)
         self.welcome.createLecture.connect(self.sidebar.new_lecture)
         self.welcome.quickRecord.connect(self.toggle_recording)
+        self.welcome.practiseRequested.connect(self._practise_today)
         self.welcome.openLecture.connect(lambda lecture: self.sidebar.refresh(select=lecture))
         self.lecture_view.closeRequested.connect(lambda: self.notes_action.setChecked(False))
         self.lecture_view.assignProfessor.connect(lambda: self.lecture and self._assign_professor(self.lecture))
@@ -545,6 +552,7 @@ class MainWindow(QMainWindow):
         self.ai.sourceActivated.connect(self._jump_to_source)
         self.ai.status.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.ai.replyImported.connect(self._on_reply_imported)
+        self.ai.practice.answered.connect(self._refresh_welcome)  # "N today" on the subject page
         self.ai.conversionsImported.connect(self._reindex_subject)
 
     # --- lecture switching --------------------------------------------------

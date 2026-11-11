@@ -481,9 +481,24 @@ class PracticeTabTests(Base):
         self.panel.refresh()
         self.assertEqual(self.panel.header.text(), "Exam in 34 days · 0 weak · 2 new")
 
+    def test_start_page_says_how_much_waits_today(self):
+        self.seed()
+        self.panel.refresh()
+        self.assertRegex(self.panel.today.text(), r"^2 questions today · about \d+ min$")
+        self.assertTrue(self.panel.setup_btn.isHidden())
+        self.panel.start()
+        self.assertTrue(self.panel.today.isHidden())  # in a session only the question is on screen
+
     def test_nothing_imported_says_where_to_go(self):
         self.panel.refresh()
         self.assertIn("Claude tab", self.panel.idle.text())
+        self.assertEqual(self.panel.today.text(), "Nothing to practise yet")
+        self.assertFalse(self.panel.setup_btn.isHidden())
+        self.assertTrue(self.panel.start_btn.isHidden())
+        asked = []
+        self.panel.setupRequested.connect(lambda: asked.append(True))
+        self.panel.setup_btn.click()
+        self.assertEqual(asked, [True])
         self.panel.start()
         self.assertTrue(self.panel.question_view.isHidden())
 
@@ -904,6 +919,15 @@ class ProgressTabTests(Base):
         self.assertIn("not enough data yet", self.panel.mock.text())
         self.assertIn("no data yet", self.panel.calibration.text())
         self.assertEqual(self.panel.unprocessed.text(), "Every lecture has been processed by Claude.")
+        self.assertEqual({key: value.text() for key, value in self.panel.stat_values.items()}, {"coverage": "0%", "recall": "–", "mock": "–"})
+
+    def test_exam_form_leads_only_until_the_date_is_set(self):
+        self.seed()
+        self.panel.refresh()
+        self.assertEqual(self.panel.column.indexOf(self.panel.exam_card), 0)
+        self.subject.set_exam(date=(date.today() + timedelta(days=34)).isoformat())
+        self.panel.refresh()
+        self.assertEqual(self.panel.column.indexOf(self.panel.exam_card), self.panel.column.count() - 2)
 
     def test_nothing_imported(self):
         self.panel.refresh()
@@ -1215,6 +1239,22 @@ class MainWindowTests(Base):
         self.assertFalse(self.window.welcome.readiness.isHidden())
         self.assertIn("0% practised", self.window.welcome.readiness.text())
         self.assertIn("1 new", self.window.welcome.readiness.text())
+
+    def test_welcome_leads_with_practice_when_questions_wait(self):
+        welcome = self.window.welcome
+        self.window.sidebar.refresh(select=self.subject)
+        self.assertTrue(welcome.practise.isHidden())
+        self.assertEqual(welcome.primary.objectName(), "primaryButton")
+        view = subject_model.load_subject(self.subject, self.professors)
+        reply = jsonl(TOPIC, OBJECTIVE, MC)
+        self.store.merge(check_reply(parse_reply(reply), view, self.store.known_ids()), reply, view)
+        welcome.show_subject(self.subject)
+        self.assertEqual(welcome.practise.text(), "Practise · 1 today")
+        self.assertEqual(welcome.primary.objectName(), "")  # one filled button per page
+        welcome.practise.click()
+        self.assertEqual(self.window.workbench.mode, "exam")
+        self.assertIs(self.window.ai.tabs.currentWidget(), self.window.ai.practice)
+        self.assertTrue(self.window.ai.practice.in_session)
 
 
 class TranscriptSaveTests(Base):

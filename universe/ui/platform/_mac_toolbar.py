@@ -150,8 +150,9 @@ class NativeToolbar:
         item = NSToolbarItemGroup.groupWithItemIdentifier_images_selectionMode_labels_target_action_(
             spec.key, images, SELECT_ONE, labels, self.delegate, "clicked:"
         )
-        for sub, (_, action) in zip(item.subitems(), spec.choices):
+        for sub, label, (_, action) in zip(item.subitems(), labels, spec.choices):
             sub.setToolTip_(action.toolTip() or action.text())
+            sub.setTitle_(label)  # symbol and word: four bare symbols had to be learnt by heart
         self.delegate.items[spec.key] = item
         self.delegate.order.append(spec.key)
 

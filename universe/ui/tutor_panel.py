@@ -11,7 +11,7 @@ import html
 from datetime import datetime
 
 from PySide6.QtCore import QUrl, Signal
-from PySide6.QtWidgets import QComboBox, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout
 from shiboken6 import isValid
 
 from ..config import Settings
@@ -40,6 +40,7 @@ class TutorPanel(ScopedPanel):
         self._workers: set[Worker] = set()
 
         self.mode = QComboBox()
+        self.mode.setToolTip("How the tutor teaches: explain, quiz as it goes, or start from zero")
         for key, label in tutor.MODES.items():
             self.mode.addItem(label, key)
         self.topic = QComboBox(editable=True)
@@ -69,12 +70,18 @@ class TutorPanel(ScopedPanel):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
-        layout.addWidget(self.mode)
-        layout.addWidget(self.topic)
+        # Setup in one row above the chat, the question and Send in one row below it: the
+        # conversation keeps the height, and what belongs together sits together.
+        setup = QHBoxLayout()
+        setup.addWidget(self.mode)
+        setup.addWidget(self.topic, 1)
+        ask = QHBoxLayout()
+        ask.addWidget(self.input, 1)
+        ask.addWidget(self.send_btn)
+        layout.addLayout(setup)
         layout.addWidget(button_row(self.start_btn, self.new_btn, self.podcast_btn))
         layout.addWidget(self.browser, 1)
-        layout.addWidget(self.input)
-        layout.addWidget(button_row(self.send_btn))
+        layout.addLayout(ask)
         layout.addWidget(self.hint)
         self.new_chat()
 
@@ -182,11 +189,11 @@ class TutorPanel(ScopedPanel):
     def _render(self) -> None:
         if not self.history:
             self.browser.setHtml(
-                "<p><b>Learn with the tutor.</b></p>"
+                "<p><b>Ask a question below, or pick a way to learn and press Start.</b></p>"
                 "<p><i>Explain</i>: ask anything about the course.<br>"
                 "<i>Quiz me as we go</i>: short explanations, each followed by a question.<br>"
                 "<i>Start from zero</i>: step by step from the very basics.</p>"
-                "<p>Pick a way and a topic, then press Start, or just type a question.</p>"
+                "<p>Explaining it back in your own words is what makes it stick.</p>"
             )
             return
         parts = []

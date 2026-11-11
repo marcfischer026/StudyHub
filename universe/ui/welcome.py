@@ -51,6 +51,7 @@ class WelcomePage(QWidget):
     createSubject = Signal()
     createLecture = Signal()
     quickRecord = Signal()
+    practiseRequested = Signal()  # start today's questions for the subject on the page
     openLecture = Signal(object)  # Lecture
 
     def __init__(self, workspace: Workspace, parent=None):
@@ -82,6 +83,12 @@ class WelcomePage(QWidget):
         self.lectures.setObjectName("lectureList")
         self.lectures.itemClicked.connect(lambda item: self.openLecture.emit(item.data(ROLE)))
 
+        # With questions waiting, practising is the step that helps most, so it leads and
+        # "New lecture" steps back: one filled button per page.
+        self.practise = QPushButton(objectName="primaryButton")
+        self.practise.setToolTip("Answer today's questions for this subject")
+        self.practise.clicked.connect(self.practiseRequested)
+        self.practise.hide()
         self.primary = QPushButton(icon=icons.icon("plus", "white"))
         self.primary.setObjectName("primaryButton")
         self.primary.clicked.connect(self._primary_clicked)
@@ -91,6 +98,7 @@ class WelcomePage(QWidget):
         self.record.clicked.connect(self.quickRecord)
 
         buttons = self._buttons = QBoxLayout(QBoxLayout.Direction.LeftToRight)  # stacked when very narrow
+        buttons.addWidget(self.practise, 0, Qt.AlignmentFlag.AlignLeft)
         buttons.addWidget(self.primary, 0, Qt.AlignmentFlag.AlignLeft)  # natural width, never a full-width bar
         buttons.addWidget(self.record, 0, Qt.AlignmentFlag.AlignLeft)
         buttons.addStretch()
@@ -193,18 +201,32 @@ class WelcomePage(QWidget):
 
     def _show_readiness(self) -> None:
         """One line, only once Claude's reply is in: "Exam in 34 days · 62% practised · 12 weak · 42 new"."""
-        line = ""
+        line, waiting = "", 0
         if self.subject is not None:
             store = StudyStore(self.subject)
             knowledge = store.knowledge()
             if knowledge.objectives:
                 when = exam_date(self.subject)
                 events = store.events()
-                ready = practice.readiness(knowledge, events, practice.replay(knowledge, events, when), datetime.now(), when)
+                now = datetime.now()
+                cards = practice.replay(knowledge, events, when)
+                ready = practice.readiness(knowledge, events, cards, now, when)
                 days = [f"Exam in {ready.days_left} days"] if ready.days_left is not None else []
                 line = " · ".join([*days, f"{ready.coverage:.0%} practised", f"{ready.weak} weak", f"{ready.new} new"])
+                waiting = len(practice.plan_session(knowledge, cards, now, when))
         self.readiness.setText(line)
         self.readiness.setVisible(bool(line))
+        self.practise.setText(f"Practise · {waiting} today")
+        self.practise.setVisible(waiting > 0)
+        self._lead_with_practice(waiting > 0)
+
+    def _lead_with_practice(self, on: bool) -> None:
+        name = "" if on else "primaryButton"
+        if self.primary.objectName() != name:
+            self.primary.setObjectName(name)
+            self.primary.setIcon(icons.icon("plus") if on else icons.icon("plus", "white"))
+            self.primary.style().unpolish(self.primary)
+            self.primary.style().polish(self.primary)
 
     def _primary_clicked(self) -> None:
         (self.createLecture if self.subject else self.createSubject).emit()

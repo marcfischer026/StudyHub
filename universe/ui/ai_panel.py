@@ -1,4 +1,8 @@
-"""AI Tutor pane: hosts the Tutor chat, the Claude, Practice, Guide and Progress tabs, and Search.
+"""Study pane: Practice, Guide, Tutor, Progress, Search and the Claude round trip.
+
+The tabs follow the learning loop: recall first (Practice), then read up on what was missed
+(Guide), ask about what is still unclear (Tutor), see where you stand (Progress). Claude, the
+chore that feeds all of them, comes last.
 
 It binds to the subject, not to a lecture: everything here works with no lecture open.
 """
@@ -57,12 +61,15 @@ class AIPanel(QWidget):
         self.progress = ProgressPanel(professors)
         self.tutor = TutorPanel(settings=settings)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.tutor, "Tutor")
-        self.tabs.addTab(self.claude, "Claude")
-        self.tabs.addTab(self.practice, "Practice")
-        self.tabs.addTab(self.guide, "Guide")
-        self.tabs.addTab(self.progress, "Progress")
-        self.tabs.addTab(self._build_search_tab(), "Search")
+        for widget, title, tip in (
+            (self.practice, "Practice", "Answer questions picked for today: recalling beats rereading"),
+            (self.guide, "Guide", "Read up: what each topic and lecture asks of you, with sources"),
+            (self.tutor, "Tutor", "Ask the local AI about anything still unclear"),
+            (self.progress, "Progress", "Where you stand, topic by topic"),
+            (self._build_search_tab(), "Search", "Find a passage in transcripts, slides and notes"),
+            (self.claude, "Claude", "Send the subject to Claude and bring its reply back in"),
+        ):
+            self.tabs.setTabToolTip(self.tabs.addTab(widget, title), tip)
 
         for panel in (self.tutor, self.claude, self.practice, self.guide, self.progress):
             panel.status.connect(self.status)
@@ -72,6 +79,7 @@ class AIPanel(QWidget):
         self.claude.replyImported.connect(self._on_reply_imported)
         self.claude.conversionsImported.connect(self.conversionsImported)
         self.practice.answered.connect(self._on_answered)
+        self.practice.setupRequested.connect(self.show_export)
         self.guide.changed.connect(self.refresh)
         self.progress.examChanged.connect(self.refresh_except_progress)
         self.progress.practiseTopic.connect(self.practise_topic)
@@ -137,6 +145,11 @@ class AIPanel(QWidget):
     def _on_answered(self) -> None:
         for panel in (self.guide, self.progress):
             panel.mark_changed()
+
+    def practise_today(self) -> None:
+        self.tabs.setCurrentWidget(self.practice)
+        if not self.practice.in_session:
+            self.practice.start("today")
 
     def practise_topic(self, topic: str) -> None:
         self.tabs.setCurrentWidget(self.practice)

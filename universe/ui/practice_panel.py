@@ -52,6 +52,14 @@ class Result:
     ungraded: bool = False  # a free answer in a mock, waiting for the student's own grade
 
 
+def today_line(session: list[dict]) -> str:
+    """How much is waiting today and about how long it takes: a start is easier when the end is in sight."""
+    if not session:
+        return "Done for today"
+    minutes = sum(practice.MINUTES.get(question.get("type"), 2) for question in session)
+    return f"{len(session)} question{'s' * (len(session) != 1)} today · about {minutes} min"
+
+
 def right_answer(question: dict) -> str:
     if question.get("type") == "mc":
         return next((str(o.get("text", "")) for o in question.get("options") or [] if o.get("correct")), "")
@@ -65,6 +73,7 @@ class PracticePanel(ScopedPanel):
     status = Signal(str)
     sourceActivated = Signal(dict)  # a durable source
     answered = Signal()  # the history grew
+    setupRequested = Signal()  # nothing to practise yet: show the way to Claude
 
     def __init__(self, parent=None, settings: Settings | None = None):
         super().__init__(parent)
@@ -88,8 +97,11 @@ class PracticePanel(ScopedPanel):
         self._recheck: tuple[Result, answer_check.Recheck] | None = None
         self._workers: set[Worker] = set()
 
-        self.header = text_label()
-        self.header.setObjectName("practiceHeader")
+        # The start page answers one question: what do I do now? One line says how much is
+        # waiting and how long it takes, one button starts it. Everything else is quieter.
+        self.today = text_label()
+        self.today.setObjectName("practiceToday")
+        self.header = text_label(muted=True)
         self.mode_choice = QComboBox()
         for text, value in MODES:
             self.mode_choice.addItem(text, value)
@@ -101,7 +113,11 @@ class PracticePanel(ScopedPanel):
         self.start_btn = QPushButton("Start", objectName="primaryButton")
         self.start_btn.clicked.connect(self.start_chosen)
         self.mock_btn = QPushButton("Mock exam")
+        self.mock_btn.setToolTip("A timed run on questions you have never seen, graded at the end")
         self.mock_btn.clicked.connect(self.start_mock)
+        self.setup_btn = QPushButton("Get questions from Claude", objectName="primaryButton")
+        self.setup_btn.clicked.connect(self.setupRequested)
+        self.setup_btn.hide()
         self.controls = QWidget()
         controls = QVBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
@@ -109,7 +125,7 @@ class PracticePanel(ScopedPanel):
         row.addWidget(self.mode_choice)
         row.addWidget(self.target, 1)
         controls.addLayout(row)
-        controls.addWidget(button_row(self.start_btn, self.mock_btn))
+        controls.addWidget(button_row(self.start_btn, self.mock_btn, self.setup_btn))
 
         self.idle = text_label(rich=True, selectable=True)
         self.idle.linkActivated.connect(self._open_link)
@@ -193,6 +209,7 @@ class PracticePanel(ScopedPanel):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 0)
+        layout.addWidget(self.today)
         layout.addWidget(self.header)
         layout.addWidget(self.controls)
         layout.addWidget(self.scroll, 1)
@@ -214,6 +231,7 @@ class PracticePanel(ScopedPanel):
     def refresh(self) -> None:
         super().refresh()
         if self.store is None:
+            self.today.hide()
             self.header.setText("Pick a subject first.")
             return
         self.controls.setVisible(not self.in_session)
@@ -230,12 +248,21 @@ class PracticePanel(ScopedPanel):
         else:
             days = f"Exam in {ready.days_left} days"
         self.header.setText(f"{days} · {ready.weak} weak · {ready.new} new")
+        has_questions = bool(knowledge.questions)
+        waiting = practice.plan_session(knowledge, self.cards, now, when) if has_questions else []
+        self.today.setText(today_line(waiting) if has_questions else "Nothing to practise yet")
+        self.today.setVisible(not self.in_session)
+        self.header.setVisible(not self.in_session)
+        for button in (self.start_btn, self.mock_btn):
+            button.setVisible(has_questions)
+        self.mode_choice.setVisible(has_questions)
+        self.setup_btn.setVisible(not has_questions)
         self._fill_targets()
         if not self.in_session and not self.idle.text():
             self.idle.setText(
                 "Today picks what helps most for exam day. Your answers are saved as you go, so you can stop at any time."
                 if knowledge.questions
-                else "Nothing to practise yet. Export for Claude and import its reply on the Claude tab."
+                else "Questions come from Claude: export the subject, paste its reply back on the Claude tab, and practise here."
             )
 
     def _fill_targets(self) -> None:
@@ -302,7 +329,8 @@ class PracticePanel(ScopedPanel):
         self.idle.clear()
         self.idle.hide()
         self.question_view.show()
-        self.controls.hide()
+        for widget in (self.controls, self.today, self.header):  # in a session only the question is on screen
+            widget.hide()
         self.end_btn.setText("Finish mock" if mode == "mock" else "End session")
         self._show_question()
 

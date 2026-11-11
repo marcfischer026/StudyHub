@@ -17,7 +17,9 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
     QHeaderView,
+    QLabel,
     QLineEdit,
     QProgressBar,
     QPushButton,
@@ -171,6 +173,21 @@ class ProgressPanel(ScopedPanel):
         self.exam = ExamForm()
         self.exam.changed.connect(self._exam_saved)
 
+        # Three numbers first, large: where you stand is read at a glance, the sentences
+        # under them say what each number means.
+        self.tiles = QWidget()
+        tiles = QHBoxLayout(self.tiles)
+        tiles.setContentsMargins(0, 0, 0, 0)
+        self.stat_values: dict[str, QLabel] = {}
+        for key, caption in (("coverage", "practised"), ("recall", "recall on exam day"), ("mock", "last mock")):
+            value = QLabel("–", objectName="statValue")
+            label = text_label(caption, muted=True)
+            cell = QVBoxLayout()
+            cell.setSpacing(0)
+            cell.addWidget(value)
+            cell.addWidget(label)
+            tiles.addLayout(cell, 1)
+            self.stat_values[key] = value
         self.coverage = text_label()
         self.recall = text_label()
         self.mock = text_label()
@@ -198,8 +215,10 @@ class ProgressPanel(ScopedPanel):
         column = QVBoxLayout(body)
         column.setContentsMargins(8, 8, 8, 8)
         column.setSpacing(8)
-        column.addWidget(card("Exam", self.exam))
-        column.addWidget(card("Where you stand", self.coverage, self.recall, self.mock, self.calibration, self.unprocessed))
+        self.exam_card = card("Exam", self.exam)
+        self.column = column
+        column.addWidget(self.exam_card)
+        column.addWidget(card("Where you stand", self.tiles, self.coverage, self.recall, self.mock, self.calibration, self.unprocessed))
         column.addWidget(card("Topics", self.table, self.table_hint))
         column.addWidget(card("Last 30 days", self.chart, self.chart_caption))
         column.addStretch(1)
@@ -227,14 +246,25 @@ class ProgressPanel(ScopedPanel):
         if self.store is None:
             for label in (self.coverage, self.recall, self.mock, self.calibration, self.unprocessed, self.chart_caption):
                 label.clear()
+            for value in self.stat_values.values():
+                value.setText("–")
             self.table.setRowCount(0)
             self.chart.set_days([])
             return
         self._show_study()
+        self._place_exam_card()
         knowledge = self.store.knowledge()
         view = load_subject(self.subject, self.professors, pages=False)
         waiting = [v.ref for v in view.lectures if not self._is_processed(knowledge, v)]
         self.unprocessed.setText(f"Lectures not processed yet: {', '.join(waiting)}" if waiting else "Every lecture has been processed by Claude." if view.lectures else "")
+
+    def _place_exam_card(self) -> None:
+        """The exam form leads only until the date is in: the plan needs it. After that it is
+        settings, and where you stand comes first."""
+        index = self.column.count() - 2 if exam_date(self.subject) else 0  # before the stretch, or on top
+        if self.column.indexOf(self.exam_card) != index:
+            self.column.removeWidget(self.exam_card)
+            self.column.insertWidget(index, self.exam_card)
 
     def _show_study(self) -> None:
         knowledge = self.store.knowledge()
@@ -258,6 +288,10 @@ class ProgressPanel(ScopedPanel):
         return bool(record and record.get("processed") and record.get("hash") == lecture.content_hash)
 
     def _show_numbers(self, ready: practice.Readiness, when=None) -> None:
+        passed = when is not None and when < date.today()
+        recall = None if passed else ready.recall_at_exam
+        for key, number in (("coverage", ready.coverage if ready.objectives else None), ("recall", recall), ("mock", ready.last_mock.score if ready.last_mock else None)):
+            self.stat_values[key].setText("–" if number is None else f"{number:.0%}")
         if ready.objectives:
             self.coverage.setText(f"Coverage: {ready.coverage:.0%}. Share of what matters you have practised ({ready.practised} of {ready.objectives} objectives).")
         else:

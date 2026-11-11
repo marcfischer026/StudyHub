@@ -20,10 +20,10 @@ Three columns in a `QSplitter` (`universe/ui/workbench.py`) replace the floating
 |---|---|---|
 | Sidebar | Subjects → lectures (⌥⌘S) | Solid |
 | Center | Notes (⌥⌘N) beside Documents: list + slide viewer (⌥⌘P) | Solid |
-| Inspector | Segmented control: Transcript · Recordings · AI Tutor (⌥⌘I) | Solid |
+| Inspector | Segmented control: Transcript · Recordings · Study (⌥⌘I) | Solid |
 
 - Documents sit in the centre, not the inspector: slides are read next to the notes, so they
-  get centre space. Practice stays a tab inside AI Tutor for now.
+  get centre space. Practice is the first tab inside Study.
 - Toolbar: on macOS a native `NSToolbar` (Liquid Glass on macOS 26), elsewhere a Qt
   toolbar. From left: sidebar toggle, Record, Timestamp, mode switcher, Export / Import,
   inspector toggle. With the native toolbar, how well the lecturer is heard shows in a small field beside Record
@@ -33,7 +33,7 @@ Three columns in a `QSplitter` (`universe/ui/workbench.py`) replace the floating
 - Status bar: holds the activity indicator and transient messages. Its panel shows CPU, GPU and memory in the app's own colours (usage_chart.py), quiet on purpose. Each readout is the value (memory in GB of the total) with the window's high, low and average under it. Below is a two-minute chart: three smooth lines (saturated blue for CPU, teal for GPU, orange for memory, each at least 4.8:1 on the chart background, which is white in light mode) on a three-level grid, a dot where each line is now with its value beside it, and the values at any moment on hover. Secondary text is a step darker than the muted token, for contrast on the tinted panel. The chart runs one reading behind the clock, so lines grow in continuously instead of jumping a segment every two seconds. The numbers glide to each reading. Nothing flashes, and Reduce motion stops the movement. The popup is a panel inside the main window, not a window of its own: in a full-screen window on macOS a separate popup window can switch Spaces and flickers when it resizes. It closes on Esc or a click outside, and it resizes only when its content needs it, growing upwards from the status bar.
 - **Narrow windows:** when the window is too narrow for every part you want (half a laptop
   screen), parts step aside, the inspector first, then the sidebar, and come back when
-  there is room. The part you asked for last (e.g. AI Tutor via Export) always gets its
+  there is room. The part you asked for last (e.g. Study via Export) always gets its
   place. Parts you hid yourself stay hidden.
 - **Customisation, kept low-key:** divider positions, hidden parts and the inspector pane
   are remembered per mode (`settings.layout`). Two options in View: "Inspector on the Left"
@@ -50,11 +50,34 @@ own splitter sizes and inspector tab.
 | Lecture (⌘1) | Notes + slides 3:2 | Transcript | Shown |
 | Read (⌘2) | Notes + slides 1:2 | Hidden | Hidden |
 | Review (⌘3) | Notes | Transcript, wider (480) | Shown |
-| Exam (⌘4) | Notes | AI Tutor on Practice, wider (520) | Shown |
+| Exam (⌘4) | Notes | Study on Practice, wider (520) | Shown |
 
 The switcher sits in the toolbar (icons only below 1200 px window width, where Timestamp
 and Import reply also drop their labels) and in View. "Reset This Mode" puts back the preset; "Reset All Modes" starts over. The Panels menu and ⌘0–⌘5 dock shortcuts are gone since step 2; showing and hiding
 parts lives in View, with the ⌥⌘ shortcuts above.
+
+## Learning first (2026-11-11)
+
+What the layout does for learning, and why. The scheduling itself (spacing, interleaving,
+confidence, mocks) lives in `services/practice.py`; this is only about making the best next
+step the easiest one.
+
+- **Study pane, tabs in the order of the learning loop:** Practice · Guide · Tutor · Progress ·
+  Search · Claude. Recall first, because answering beats rereading; then read up, ask, and look
+  at where you stand. Claude, the chore that feeds the others, is last. The pane is called
+  Study, not AI Tutor: Tutor is one tab of six.
+- **One obvious start.** Practice opens on "12 questions today · about 15 min" and one filled
+  button. A task with a visible end is easier to begin. During a session only the question is
+  on screen. Without questions the page says so and offers "Get questions from Claude".
+- **Subject page leads with practice** when questions wait: "Practise · 12 today" is the filled
+  button and "New lecture" steps back. One filled button per page.
+- **Progress shows three numbers first** (practised, recall on exam day, last mock), with the
+  sentences that explain them below. The exam form is on top only until the date is set; the
+  plan needs the date, afterwards it is settings.
+- **Tutor:** way of learning and topic in one row, question and Send in one row; the chat gets
+  the height.
+- **Toolbar modes carry their names** beside the symbols (native toolbar): four bare symbols
+  had to be learnt by heart.
 
 ## Glass
 
