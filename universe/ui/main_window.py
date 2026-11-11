@@ -677,7 +677,9 @@ class MainWindow(QMainWindow):
             self.workbench.set_shown("inspector", True)
             added.append((f"{len(audio)} recording{'s' * (len(audio) != 1)}", f"{lecture.subject.name} › {lecture.name}"))
         for kind, files in pdfs.items():
-            self.documents.import_paths(files, kind)
+            files = self.documents.import_paths(files, kind)  # without copies the user chose to skip
+            if not files:
+                continue
             if kind == "slides":
                 where = f"{lecture.subject.name} › {lecture.name}"
             else:  # past exams and tasks belong to the whole subject

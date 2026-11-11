@@ -24,11 +24,13 @@ Layout::
 
 Every PDF folder may hold a ``tags.json``: {"file.pdf": ["Past exam", "Important"]}. A file
 without an entry has just the type tag of its folder, so older data needs no migration.
-Tag colours are in ``subject.json`` ("document_tags").
+Tag colours are in ``subject.json`` ("document_tags"). An ``imported.json`` next to it keeps each
+PDF's SHA-256 as imported, so importing the same file again is noticed after notes were written on it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -46,6 +48,7 @@ SUBJECT_SUBDIRS = ("exams", "exercises")
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".ogg", ".flac"}
 DOC_TYPES = {"slides": "Slides", "exams": "Past exam", "exercises": "Task"}  # PDF folder -> its type tag
 TAGS_FILE = "tags.json"
+IMPORTS_FILE = "imported.json"  # PDF name -> SHA-256 of the file as imported: writing on a page changes its bytes
 TAG_PALETTE = {
     "Red": "#e5484d",
     "Orange": "#f76b15",
@@ -255,6 +258,15 @@ def _documents(folder: Path, kind: str, lecture: str = "") -> list[Document]:
     return [Document(pdf, kind, lecture) for pdf in _pdfs(folder)]
 
 
+def file_digest(path: Path) -> str:
+    """SHA-256 of the file's bytes: same digest, same file, whatever it is called."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _pdfs(folder: Path) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.suffix.lower() == ".pdf" and p.is_file())
 
@@ -453,6 +465,8 @@ def import_file(source: Path, folder: Path) -> Path:
         target = target.with_name(f"{stem} ({n}){suffix}")
         n += 1
     shutil.copy2(source, target)
+    if target.suffix.lower() == ".pdf":  # so a second import is recognised even after notes were written onto it
+        write_json(folder / IMPORTS_FILE, read_json(folder / IMPORTS_FILE) | {target.name: file_digest(target)})
     return target
 
 
@@ -542,6 +556,24 @@ class Subject:
     def documents(self) -> list[Document]:
         """The documents of the whole subject, not of one lecture."""
         return [doc for kind in SUBJECT_SUBDIRS for doc in _documents(self.dir(kind), kind)]
+
+    def copies_of(self, source: Path) -> list[Document]:
+        """Documents of this subject (any lecture) with the same content as ``source``:
+        as they were imported, or as they are now. Files of another size are not read."""
+        size, digest, imported = source.stat().st_size, "", {}
+        found = []
+        for doc in [d for lec in self.lectures() for d in lec.documents()] + self.documents():
+            folder = doc.path.parent
+            if folder not in imported:
+                imported[folder] = read_json(folder / IMPORTS_FILE)
+            recorded = imported[folder].get(doc.path.name)
+            same_size = doc.path.stat().st_size == size
+            if not recorded and not same_size:
+                continue
+            digest = digest or file_digest(source)
+            if recorded == digest or (same_size and file_digest(doc.path) == digest):
+                found.append(doc)
+        return found
 
     def tag_colors(self) -> dict[str, str]:
         """Every tag of this subject with its colour; the type tags are always there."""

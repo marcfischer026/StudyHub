@@ -19,7 +19,7 @@ from universe.config import Settings  # noqa: E402
 from universe.ui.main_window import MainWindow  # noqa: E402  (before PySide6: lancedb fails to import after it on Python 3.15)
 
 import pymupdf  # noqa: E402
-from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl  # noqa: E402
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QDragEnterEvent, QDropEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget  # noqa: E402
@@ -29,6 +29,7 @@ from universe.services.vector_index import lecture_chunks  # noqa: E402
 from universe.storage import TAG_PALETTE, Workspace  # noqa: E402
 from universe.ui.ai_panel import hit_target  # noqa: E402
 from universe.ui.documents_panel import DocumentsPanel, _FlowLayout  # noqa: E402
+from universe.ui.import_dialog import ImportDialog  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -196,19 +197,81 @@ class PanelTests(Fixture):
         self.assertEqual(self.panel.viewer.path.name, "Neu.pdf")
         self.assertEqual(self.panel.current_document().tags, ["Past exam"])
         self.assertEqual(self.panel.active_tags, set())  # the new one is not filtered away
-        self.panel.import_paths([source], "slides")
+        with mock.patch.object(self.panel, "_ask_import_copy", return_value=(True, False)) as asked:
+            self.panel.import_paths([source], "slides")  # the same file again: asked first
+        asked.assert_called_once()
         self.assertTrue((self.lecture.dir("slides") / "Neu.pdf").exists())
         self.assertEqual(self.panel.current_document().tags, ["Slides"])
         self.assertTrue(source.exists())
 
-    def test_import_asks_for_the_type_and_can_be_cancelled(self):
-        source = make_pdf(Path(tempfile.mkdtemp()) / "Neu.pdf")
-        with mock.patch("universe.ui.documents_panel.QInputDialog.getItem", return_value=("Task (whole subject)", True)):
-            self.panel.import_paths([source])
-        self.assertTrue((self.subject.dir("exercises") / "Neu.pdf").exists())
-        with mock.patch("universe.ui.documents_panel.QInputDialog.getItem", return_value=("", False)):
-            self.panel.import_paths([make_pdf(source.with_name("Noch eins.pdf"))])
+    def test_import_asks_for_each_type_and_can_be_cancelled(self):
+        folder = Path(tempfile.mkdtemp())
+        deck, sheet = make_pdf(folder / "Neu.pdf", "Deck"), make_pdf(folder / "Blatt 9.pdf", "Sheet")
+        with mock.patch.object(self.panel, "_ask_kinds", return_value={deck: "slides", sheet: "exercises"}):
+            imported = self.panel.import_paths([deck, sheet])
+        self.assertEqual(imported, [self.lecture.dir("slides") / "Neu.pdf", self.subject.dir("exercises") / "Blatt 9.pdf"])
+        with mock.patch.object(self.panel, "_ask_kinds", return_value=None):
+            self.assertEqual(self.panel.import_paths([make_pdf(folder / "Noch eins.pdf", "Other")]), [])
         self.assertNotIn("Noch eins.pdf", self.listed())
+
+    def test_the_same_file_again_is_asked_about_and_skipped_by_default(self):
+        folder = Path(tempfile.mkdtemp())
+        copy = folder / "Renamed download.pdf"
+        copy.write_bytes(self.exam.read_bytes())  # another name, same content
+        with mock.patch.object(self.panel, "_ask_import_copy", return_value=(False, False)) as asked:
+            self.assertEqual(self.panel.import_paths([copy], "exams"), [])
+        path, copies, twin = asked.call_args.args
+        self.assertEqual((path, [d.path for d in copies], twin), (copy, [self.exam], None))
+        with mock.patch.object(self.panel, "_ask_import_copy", return_value=(True, False)):
+            self.assertEqual(len(self.panel.import_paths([copy], "exams")), 1)
+
+    def test_a_copy_is_recognised_after_notes_were_written_onto_the_imported_file(self):
+        source = make_pdf(Path(tempfile.mkdtemp()) / "Skript.pdf", "Original")
+        (target,) = self.panel.import_paths([source], "slides")
+        with pymupdf.open(source) as doc:
+            doc[0].insert_text((50, 200), "my answer")
+            target.write_bytes(doc.tobytes())  # as the Text tool does: the file changes
+        self.assertNotEqual(target.read_bytes(), source.read_bytes())
+        self.assertEqual([d.path for d in self.subject.copies_of(source)], [target])
+
+    def test_a_file_picked_twice_is_asked_about_and_one_answer_can_cover_the_rest(self):
+        folder = Path(tempfile.mkdtemp())
+        first = make_pdf(folder / "A.pdf", "Twin")
+        second = folder / "B.pdf"
+        second.write_bytes(first.read_bytes())
+        third = folder / "C.pdf"
+        third.write_bytes(first.read_bytes())
+        with mock.patch.object(self.panel, "_ask_import_copy", return_value=(False, True)) as asked:
+            imported = self.panel.import_paths([first, second, third], "exams")
+        self.assertEqual([p.name for p in imported], ["A.pdf"])
+        asked.assert_called_once()  # "do the same for the other copies"
+        self.assertEqual(asked.call_args.args[2], first)
+
+    def test_the_real_question_opens_and_skip_all_covers_the_rest(self):
+        folder = Path(tempfile.mkdtemp())
+        copies = []
+        for name in ("A.pdf", "B.pdf"):
+            copies.append(folder / name)
+            copies[-1].write_bytes(self.exam.read_bytes())
+        seen = []
+
+        def answer():
+            box = QApplication.activeModalWidget()
+            if box is None:  # not open yet
+                QTimer.singleShot(50, answer)
+                return
+            seen.append(box.text())
+            button = next((b for b in box.buttons() if b.text() == "Skip All Copies"), None)
+            button.click() if button else box.reject()  # never leave the test hanging
+
+        QTimer.singleShot(50, answer)
+        self.assertEqual(self.panel.import_paths(copies, "exams"), [])
+        self.assertEqual(seen, ["“A.pdf” is already in Finance (Past exam) as “Klausur WS24.pdf”."])
+
+    def test_different_files_are_not_asked_about(self):
+        with mock.patch.object(self.panel, "_ask_import_copy") as asked:
+            self.panel.import_paths([make_pdf(Path(tempfile.mkdtemp()) / "Fresh.pdf", "Fresh")], "exams")
+        asked.assert_not_called()
 
     def test_tag_menu_offers_every_tag_with_the_current_ones_checked(self):
         actions = {a.text(): a for a in self.panel._tag_menu(self.by_name("VL1.pdf")).actions()}
@@ -229,6 +292,56 @@ class PanelTests(Fixture):
         self.assertEqual(self.panel.active_tags, set())
         self.assertFalse(self.panel.open_page("exams", "gone.pdf", 1))
         QTest.qWait(1)
+
+
+class ImportDialogTests(unittest.TestCase):
+    """The type is picked while the document is on screen."""
+
+    def setUp(self):
+        folder = Path(tempfile.mkdtemp())
+        self.files = [
+            make_pdf(folder / "Vorlesung 3.pdf", pages=12),
+            make_pdf(folder / "Altklausur WS23.pdf"),
+            make_pdf(folder / "scan.pdf"),
+        ]
+        self.dialog = ImportDialog(self.files)
+        self.addCleanup(self.dialog.deleteLater)
+
+    def pages_shown(self) -> int:
+        layout = self.dialog.page_layout
+        return sum(1 for i in range(layout.count()) if layout.itemAt(i).widget().pixmap() and not layout.itemAt(i).widget().pixmap().isNull())
+
+    def test_shows_the_pages_and_suggests_the_type(self):
+        self.assertEqual(self.dialog.name.text(), "Vorlesung 3.pdf")
+        self.assertEqual(self.pages_shown(), 8)  # the first pages; the rest is a note
+        self.assertIn("12 pages", self.dialog.info.text())
+        self.assertEqual(self.dialog.chosen_kind(), "slides")
+        self.assertEqual(self.dialog.next_btn.text(), "Next")
+
+    def test_walks_through_each_file(self):
+        self.dialog.next_btn.click()
+        self.assertEqual(self.dialog.name.text(), "Altklausur WS23.pdf")
+        self.assertEqual(self.dialog.chosen_kind(), "exams")
+        self.dialog.skip_btn.click()
+        self.dialog.choose("exercises")
+        self.assertEqual(self.dialog.next_btn.text(), "Import")
+        self.dialog.next_btn.click()
+        self.assertEqual(self.dialog.result(), ImportDialog.DialogCode.Accepted)
+        self.assertEqual(self.dialog.kinds, {self.files[0]: "slides", self.files[2]: "exercises"})
+
+    def test_one_choice_can_cover_the_remaining_files(self):
+        self.dialog.choose("exercises")
+        self.dialog.same_for_rest.setChecked(True)
+        self.assertEqual(self.dialog.next_btn.text(), "Import All")
+        self.dialog.next_btn.click()
+        self.assertEqual(self.dialog.kinds, dict.fromkeys(self.files, "exercises"))
+
+    def test_a_single_file_has_no_skip_or_rest(self):
+        dialog = ImportDialog(self.files[:1])
+        self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.skip_btn.isHidden())
+        self.assertTrue(dialog.same_for_rest.isHidden())
+        self.assertEqual(dialog.next_btn.text(), "Import")
 
 
 class LockedPdfTests(Fixture):

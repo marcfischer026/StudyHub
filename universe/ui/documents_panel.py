@@ -37,19 +37,15 @@ from PySide6.QtWidgets import (
 )
 
 from ..services.pdf_tools import needs_password, unlock
-from ..storage import DOC_TYPES, TAG_PALETTE, Document, Lecture, Subject, import_file
+from ..storage import DOC_TYPES, TAG_PALETTE, Document, Lecture, Subject, file_digest, import_file
 from . import icons, style
+from .import_dialog import ImportDialog
 from .pdf_viewer import PdfViewer
 
 LIST_ROOM = 190  # px the document list takes at most by itself; drag the divider for more
 EMPTY_TEXT = "No documents yet.\n\nClick “Import PDF…” or drag a PDF file here."
 FILTERED_TEXT = "No document has all the selected tags."
 UNKNOWN_TAG_COLOR = TAG_PALETTE["Grey"]
-IMPORT_CHOICES = {
-    "Slides (this lecture)": "slides",
-    "Past exam (whole subject)": "exams",
-    "Task (whole subject)": "exercises",
-}
 
 
 class _Elided(QLabel):
@@ -450,33 +446,102 @@ class DocumentsPanel(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(self, "Import documents", str(Path.home()), "PDF files (*.pdf)")
         self.import_paths([Path(p) for p in paths])
 
-    def _ask_kind(self) -> str | None:
-        """What is being imported, offering the type being filtered by first."""
-        choices = sorted(IMPORT_CHOICES, key=lambda c: DOC_TYPES[IMPORT_CHOICES[c]] not in self.active_tags)
-        choice, ok = QInputDialog.getItem(self, "Import documents", "What is this?", choices, 0, False)
-        return IMPORT_CHOICES[choice] if ok else None
+    def _ask_kinds(self, pdfs: list[Path]) -> dict[Path, str] | None:
+        """What each file is, asked while showing it. ``None``: cancelled."""
+        dialog = ImportDialog(pdfs, self)
+        return dialog.kinds if dialog.exec() == QDialog.DialogCode.Accepted else None
 
-    def import_paths(self, paths: list[Path], kind: str | None = None) -> None:
-        pdfs = [p for p in paths if p.suffix.lower() == ".pdf" and p.is_file()]
-        if not pdfs:
-            return
-        kind = kind or self._ask_kind()
-        folder = self.ensure_folder(kind, pdfs[0].stem) if kind else None
-        if folder is None:
-            return
-        last = None
-        for path in pdfs:
+    def _where(self, doc: Document) -> str:
+        place = f"{self.subject.name} › {doc.lecture}" if doc.lecture else self.subject.name
+        return f"{place} ({doc.type_label})"
+
+    def _ask_import_copy(self, path: Path, copies: list[Document], twin: Path | None, more: bool) -> tuple[bool, bool]:
+        """Whether to import ``path`` although it is there already, and whether that goes
+        for the other copies in this batch too ("Skip All Copies"). No check box: with
+        PySide6 on Python 3.15, ``QMessageBox.setCheckBox`` crashes the app."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Already imported")
+        if copies:
+            doc = copies[0]
+            named = "" if doc.path.name == path.name else f" as “{doc.path.name}”"
+            box.setText(f"“{path.name}” is already in {self._where(doc)}{named}.")
+            others = f"\nIt is there {len(copies)} times." if len(copies) > 1 else ""
+        else:
+            box.setText(f"“{path.name}” is the same file as “{twin.name}”, which you are importing too.")
+            others = ""
+        box.setInformativeText(f"Importing it again adds a second copy with its own notes and marks.{others}\n\nImport it anyway?")
+        skip = box.addButton("Skip", QMessageBox.ButtonRole.RejectRole)
+        skip_all = box.addButton("Skip All Copies", QMessageBox.ButtonRole.DestructiveRole) if more else None
+        again = box.addButton("Import Anyway", QMessageBox.ButtonRole.AcceptRole)
+        if skip_all is not None:
+            skip_all.setToolTip("Skip this file and every other file in this import that is already there")
+        box.setDefaultButton(skip)
+        box.setEscapeButton(skip)
+        box.exec()
+        clicked = box.clickedButton()
+        return clicked is again, clicked is skip_all
+
+    def _skip_copies(self, pdfs: list[Path]) -> list[Path]:
+        """``pdfs`` without those the user does not want twice: files already in this
+        subject, or picked twice. Same content counts, whatever the file is called."""
+        kept, digests, answer = [], {}, None  # answer: the "for all" decision, once given
+        for i, path in enumerate(pdfs):
             try:
-                last = import_file(path, folder)
-            except OSError as exc:
-                QMessageBox.warning(self, "Import documents", f"Could not import {path.name}:\n{exc}")
+                copies = self.subject.copies_of(path) if self.subject else []
+                digest = file_digest(path)
+            except OSError:
+                kept.append(path)  # import_paths says what is wrong with it
                 continue
-            if needs_password(last) and not self._unlock(last):
-                self.declined.add(last)
-            self.pdfImported.emit(last)
-        if last:
+            twin = digests.get(digest)
+            if copies or twin:
+                if answer is None:
+                    keep, for_all = self._ask_import_copy(path, copies, twin, more=i < len(pdfs) - 1)
+                    if for_all:
+                        answer = keep
+                else:
+                    keep = answer
+                if not keep:
+                    continue
+            digests.setdefault(digest, path)
+            kept.append(path)
+        return kept
+
+    def import_paths(self, paths: list[Path], kind: str | None = None) -> list[Path]:
+        """Import PDFs as ``kind`` — or, when it is not given, as what the user picks
+        while seeing each one. Asks before importing a file that is there already.
+        Returns the imported files."""
+        pdfs = [p for p in paths if p.suffix.lower() == ".pdf" and p.is_file()]
+        checked = self.subject is not None  # else: once importing has opened one
+        if checked:
+            pdfs = self._skip_copies(pdfs)
+        if not pdfs:
+            return []
+        kinds = dict.fromkeys(pdfs, kind) if kind else self._ask_kinds(pdfs)
+        if not kinds:
+            return []
+        imported = []
+        for each in dict.fromkeys(kinds.values()):  # slides, exams, tasks: each to its own folder
+            files = [p for p in pdfs if kinds.get(p) == each]
+            folder = self.ensure_folder(each, files[0].stem)
+            if folder is None:
+                continue
+            if not checked and self.subject is not None:
+                files = self._skip_copies(files)
+            for path in files:
+                try:
+                    target = import_file(path, folder)
+                except OSError as exc:
+                    QMessageBox.warning(self, "Import documents", f"Could not import {path.name}:\n{exc}")
+                    continue
+                if needs_password(target) and not self._unlock(target):
+                    self.declined.add(target)
+                imported.append(target)
+                self.pdfImported.emit(target)
+        if imported:
             self.active_tags.clear()  # the new document must show up
-            self.refresh(select=last)
+            self.refresh(select=imported[-1])
+        return imported
 
     def dragEnterEvent(self, event) -> None:
         if any(url.toLocalFile().lower().endswith(".pdf") for url in event.mimeData().urls()):
