@@ -183,5 +183,99 @@ class LastPageTests(unittest.TestCase):
         self.assertEqual(self.viewer.page.value(), 1)
 
 
+def make_form(folder: Path) -> Path:
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=400)
+    name = pymupdf.Widget()
+    name.field_type, name.field_name, name.rect = pymupdf.PDF_WIDGET_TYPE_TEXT, "Name", pymupdf.Rect(50, 50, 250, 70)
+    page.add_widget(name)
+    box = pymupdf.Widget()
+    box.field_type, box.field_name, box.rect = pymupdf.PDF_WIDGET_TYPE_CHECKBOX, "Done", pymupdf.Rect(50, 90, 64, 104)
+    page.add_widget(box)
+    path = folder / "form.pdf"
+    doc.save(path)
+    return path
+
+
+class WritingTests(unittest.TestCase):
+    """The text tool and form fields: what is written lands in the PDF and in the export's marks."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.viewer = PdfViewer()
+        self.viewer.resize(700, 600)
+
+    def open(self, path: Path) -> None:
+        self.viewer.open_file(path)
+        self.viewer._set_zoom(1.0)
+
+    def type_and_close(self, text: str) -> None:
+        editor = self.viewer._editor
+        self.assertIsNotNone(editor)
+        editor.setPlainText(text)
+        editor.finish()
+
+    def saved(self, path: Path):
+        from universe.services import pdf_tools
+
+        return [m for m in pdf_tools.page_marks(path).get(1, ()) if m.kind == "written"]
+
+    def test_text_tool_writes_a_text_box_into_the_pdf(self):
+        path = make_pdf(self.folder)
+        self.open(path)
+        self.viewer.writer.setChecked(True)
+        self.viewer._begin_drag(0, QPointF(300, 250))
+        self.type_and_close("Lösung: x = 4\nweil 2x = 8")
+        self.assertEqual([m.text for m in self.saved(path)], ["Lösung: x = 4\nweil 2x = 8"])
+        with pymupdf.open(path) as doc:
+            page = doc[0]  # kept: an annot is only valid while its page lives
+            annot = next(page.annots())
+            self.assertGreaterEqual(annot.rect.width, pymupdf.get_text_length("weil 2x = 8", "helv", 11))
+
+    def test_clicking_written_text_edits_it_and_unmark_removes_it(self):
+        path = make_pdf(self.folder)
+        self.open(path)
+        self.viewer.writer.setChecked(True)
+        self.viewer._begin_drag(0, QPointF(300, 250))
+        self.type_and_close("first")
+        self.viewer._begin_drag(0, QPointF(305, 247))
+        self.assertEqual(self.viewer._editor.toPlainText(), "first")
+        self.type_and_close("second")
+        self.assertEqual([m.text for m in self.saved(path)], ["second"])
+        self.viewer.eraser.setChecked(True)
+        self.viewer._begin_drag(0, QPointF(305, 247))
+        self.viewer._end_drag(0)
+        self.assertEqual(self.saved(path), [])
+
+    def test_escape_keeps_the_page_as_it_was(self):
+        path = make_pdf(self.folder)
+        self.open(path)
+        self.viewer.write_at(0, pymupdf.Point(300, 250))
+        self.viewer._editor.setPlainText("not this")
+        self.viewer._editor.finish(save=False)
+        self.assertEqual(self.saved(path), [])
+
+    def test_form_fields_fill_in_with_a_click_without_a_tool(self):
+        path = make_form(self.folder)
+        self.open(path)
+        self.viewer._begin_drag(0, QPointF(100, 60))
+        self.type_and_close("Müller")
+        self.viewer._begin_drag(0, QPointF(57, 97))  # the checkbox
+        with pymupdf.open(path) as doc:
+            values = {w.field_name: w.field_value for w in doc[0].widgets()}
+        self.assertEqual(values["Name"], "Müller")
+        self.assertNotEqual(values["Done"], "Off")
+        self.assertEqual(sorted(m.text for m in self.saved(path)), ["Done: ☑", "Name: Müller"])
+        self.viewer._begin_drag(0, QPointF(57, 97))  # and off again
+        self.assertEqual([m.text for m in self.saved(path)], ["Name: Müller"])
+
+    def test_export_says_what_was_written(self):
+        from universe.services import claude_export, pdf_tools
+
+        line = claude_export._mark_line(pdf_tools.Mark("x = 4", kind="written"), "page")
+        self.assertEqual(line, '✎ wrote on this page: "x = 4"')
+        self.assertEqual(pdf_tools.highlights(make_form(self.folder)), {})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,10 @@ and the highlighter marks text — or any area, e.g. a diagram — in a colour.
 Highlights are saved into the PDF as standard annotations, so Preview and other
 readers show them too.
 
+The text tool writes onto a page: a click puts a text box there (a standard
+FreeText annotation), a click on one edits it. Form fields — a name line, a
+checkbox, a drop-down — fill in with a click whatever tool is on.
+
 The snip tool clips any area — a chart, a table, a diagram — into the notes,
 with the text and tables found in it, so the Claude export can read them.
 """
@@ -18,8 +22,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pymupdf
+import shiboken6
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QActionGroup, QColor, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -27,6 +32,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QScrollArea,
     QSpinBox,
     QToolButton,
@@ -53,6 +59,17 @@ SELECTION_COLOR = QColor(ACCENT)
 SELECTION_COLOR.setAlpha(70)
 AREA_OPACITY = 0.35
 MARK_TYPES = [pymupdf.PDF_ANNOT_HIGHLIGHT, pymupdf.PDF_ANNOT_SQUARE]  # what "Remove highlight" removes
+ERASE_TYPES = MARK_TYPES + [pymupdf.PDF_ANNOT_FREE_TEXT]  # what the Unmark tool removes: written text too
+TEXT_SIZE = 11  # points: text written onto a page
+TEXT_FONT = "helv"  # a PDF base font: every reader shows it, umlauts included
+TEXT_COLOR = (0.0, 0.0, 0.0)
+FIELD_TYPES = {  # form fields a click fills in
+    pymupdf.PDF_WIDGET_TYPE_TEXT,
+    pymupdf.PDF_WIDGET_TYPE_CHECKBOX,
+    pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON,
+    pymupdf.PDF_WIDGET_TYPE_COMBOBOX,
+    pymupdf.PDF_WIDGET_TYPE_LISTBOX,
+}
 FIGURE_WIDTH = 1600  # pixels a clipped figure is rendered at (sharp on Retina and for Claude)
 
 
@@ -92,6 +109,88 @@ def line_rects(words: list[tuple]) -> list[pymupdf.Rect]:
         key = (w[5], w[6])
         lines[key] = lines[key] | rect if key in lines else rect
     return list(lines.values())
+
+
+def text_box(origin: pymupdf.Point, text: str, size: float = TEXT_SIZE) -> pymupdf.Rect:
+    """The box ``text`` needs with its top left at ``origin``, as seen on the page."""
+    lines = text.split("\n") or [""]
+    # The annotation draws with inner margins: a tighter box wraps the longest line.
+    width = max(pymupdf.get_text_length(line, TEXT_FONT, size) for line in lines) + size * 1.6 + 4
+    height = len(lines) * size * 1.35 + 6
+    return pymupdf.Rect(origin.x, origin.y, origin.x + width, origin.y + height)
+
+
+def is_on(value) -> bool:
+    """A checkbox's or radio button's value: PyMuPDF gives a state name ("Off", "Yes") or a bool."""
+    return value not in (None, False, "", "Off")
+
+
+class PageTextEditor(QPlainTextEdit):
+    """Typing straight onto the page: a text box or a form field. It saves when it loses focus
+    (or on Return in a one-line field, ⌘Return in any), Esc drops the change."""
+
+    def __init__(self, parent: QWidget, text: str, font_px: float, single_line: bool, on_done):
+        super().__init__(parent)
+        self._on_done = on_done
+        self._single_line = single_line
+        self._done = False
+        self.setObjectName("pageTextEditor")
+        self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.document().setDocumentMargin(1)
+        font = QFont("Helvetica")
+        font.setPixelSize(max(6, round(font_px)))
+        self.setFont(font)
+        # The page is paper whatever the theme: dark ink on white, framed in the accent.
+        self.setStyleSheet(
+            f"#pageTextEditor {{ background: rgba(255, 255, 255, 235); color: #111; border: 1px solid {ACCENT}; border-radius: 2px; }}"
+        )
+        self.setPlainText(text)
+        self.moveCursor(self.textCursor().MoveOperation.End)
+        self.textChanged.connect(self._grow)
+
+    def place(self, rect: QRect) -> None:
+        self._min_size = rect.size()
+        self.setGeometry(rect)
+        self._grow()
+
+    def _grow(self) -> None:
+        metrics = self.fontMetrics()
+        lines = self.toPlainText().split("\n")
+        width = max(metrics.horizontalAdvance(line) for line in lines) + metrics.averageCharWidth() * 2 + 6
+        height = metrics.lineSpacing() * len(lines) + 6
+        size = self._min_size.expandedTo(QRect(0, 0, width, height).size())
+        if self.parentWidget() is not None:  # stay on the page
+            room = self.parentWidget().width() - self.x()
+            size.setWidth(min(size.width(), max(room, self._min_size.width())))
+        self.resize(size)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.finish(save=False)
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (
+            self._single_line or event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            self.finish()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        if event.reason() != Qt.FocusReason.PopupFocusReason:  # the right-click menu is not leaving
+            self.finish()
+
+    def finish(self, save: bool = True) -> None:
+        if self._done:
+            return
+        self._done = True
+        text = self.toPlainText().rstrip()
+        self.hide()
+        self.deleteLater()
+        self._on_done(text if save else None)
 
 
 class SlidePage(QLabel):
@@ -166,6 +265,8 @@ class PdfViewer(QWidget):
         self._sel_area: pymupdf.Rect | None = None  # unrotated PDF coordinates
         self._drag_start: pymupdf.Point | None = None
         self._drag_word: int | None = None  # index of the word the drag started on
+        self._fields: dict[int, list[tuple[pymupdf.Rect, int, int]]] = {}  # page -> (rect, xref, type) of its form fields
+        self._editor: PageTextEditor | None = None
 
         self.prev_btn = QToolButton()
         self.prev_btn.setIcon(icons.icon("chevron-left"))
@@ -214,21 +315,31 @@ class PdfViewer(QWidget):
             "Snip: drag a box around a chart, table or diagram to put it into your notes.\n"
             "Text and tables inside it go along, so Claude can read them in the export."
         )
+        self.writer = QToolButton(text="Text", checkable=True)
+        self.writer.setIcon(icons.icon("type"))
+        self.writer.setToolTip(
+            "Text: click anywhere on a page to write there, e.g. an answer on an exercise sheet.\n"
+            "Click your text again to change it; Unmark removes it. Form fields fill in with a click anyway."
+        )
         self.eraser = QToolButton(text="Unmark", checkable=True)
         self.eraser.setIcon(icons.icon("eraser"))
-        self.eraser.setToolTip("Unmark: click a highlight to remove it, or drag a box to remove every highlight it touches.")
-        tools = (self.snipper, self.highlighter, self.eraser)  # at most one is on
+        self.eraser.setToolTip(
+            "Unmark: click a highlight or a text you wrote to remove it, or drag a box to remove everything it touches."
+        )
+        tools = (self.snipper, self.highlighter, self.writer, self.eraser)  # at most one is on
         for tool in tools:
             tool.toggled.connect(
                 lambda on, tool=tool: (
                     [other.setChecked(False) for other in tools if on and other is not tool],
                     self.clear_selection(),
+                    self._close_editor(),
                 )
             )
 
         # Full and short labels: the short ones keep every tool reachable in a narrow panel.
         self._labels = ((self.snipper, "Snip", ""), (self.highlighter, "Mark", ""), (self.eraser, "Unmark", ""), (fit, "Fit", ""))
         self._compact = False
+        self.writer.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)  # its label would crowd out the others at half a screen
         for button in (self.snipper, self.eraser, fit):
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
 
@@ -239,6 +350,7 @@ class PdfViewer(QWidget):
         nav.addStretch()
         nav.addWidget(self.snipper)
         nav.addWidget(self.highlighter)
+        nav.addWidget(self.writer)
         nav.addWidget(self.eraser)
         for w in (zoom_out, zoom_in, fit):
             nav.addWidget(w)
@@ -295,6 +407,7 @@ class PdfViewer(QWidget):
                     F.Button("scissors", self.snipper),
                     F.Button("highlighter", self.highlighter),
                     F.Menu("paintpalette", "Highlight colour", self.highlighter.menu, color=lambda: QColor.fromRgbF(*HIGHLIGHT_COLORS[self.highlight_color]).name()),
+                    F.Button("textformat", self.writer),
                     F.Button("eraser", self.eraser),
                 ],
                 visible=lambda: self.doc is not None,
@@ -363,6 +476,7 @@ class PdfViewer(QWidget):
         self.page_labels = []
         self._rendered.clear()
         self._words.clear()
+        self._fields.clear()
         self._sel_page = None
         self._sel_words, self._sel_area = [], None
 
@@ -382,6 +496,7 @@ class PdfViewer(QWidget):
         """Show ``path``, or ``message`` when there is nothing to show."""
         self._settle.stop()
         self._pending = None
+        self._close_editor()
         self._remember_position()
         if self.doc is not None:
             self.doc.close()
@@ -435,6 +550,7 @@ class PdfViewer(QWidget):
         """Size every page placeholder for the current zoom, then re-render what's visible."""
         if self.doc is None:
             return
+        self._close_editor()  # it would stay where the text was at the old zoom
         for i, label in enumerate(self.page_labels):
             rect = self.doc[i].rect
             label.clear()
@@ -581,8 +697,17 @@ class PdfViewer(QWidget):
             return
         self.scroll.setFocus()  # so ⌘C / Esc reach this viewer
         self.clear_selection()
+        point = self._to_pdf(index, pos)
+        if not (self.snipper.isChecked() or self.highlighter.isChecked() or self.eraser.isChecked()):
+            field = self._field_at(index, point)
+            if field is not None:
+                self.fill_field(index, field[1])
+                return
+            if self.writer.isChecked():
+                self.write_at(index, point)
+                return
         self._sel_page = index
-        self._drag_start = self._to_pdf(index, pos)
+        self._drag_start = point
         area_tool = self.snipper.isChecked() or self.eraser.isChecked()
         self._drag_word = None if area_tool else self._word_at(index, self._drag_start)
 
@@ -614,9 +739,9 @@ class PdfViewer(QWidget):
             area = self._sel_area
             self.clear_selection()
             if area is None or area.width < 4 or area.height < 4:  # a click: the highlight under it
-                self._remove_highlight(index, start)
+                self._remove_highlight(index, start, ERASE_TYPES)
             else:
-                self.remove_highlights(index, area)
+                self.remove_highlights(index, area, ERASE_TYPES)
 
     def _select_line_at(self, index: int, pos: QPointF) -> None:
         """Double-click: select the whole text line under the cursor."""
@@ -653,10 +778,17 @@ class PdfViewer(QWidget):
     def _update_cursor(self, label: SlidePage, pos: QPointF) -> None:
         if self.doc is None:
             return
-        on_text = self._word_at(label.index, self._to_pdf(label.index, pos)) is not None
+        point = self._to_pdf(label.index, pos)
+        on_text = self._word_at(label.index, point) is not None
+        field = None if self.snipper.isChecked() or self.highlighter.isChecked() or self.eraser.isChecked() else self._field_at(label.index, point)
         if self.eraser.isChecked():
-            over = self._highlight_at(self.doc[label.index], self._to_pdf(label.index, pos)) is not None
+            over = self._highlight_at(self.doc[label.index], point, ERASE_TYPES) is not None
             label.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.CrossCursor)
+        elif field is not None:
+            typing = field[2] == pymupdf.PDF_WIDGET_TYPE_TEXT
+            label.setCursor(Qt.CursorShape.IBeamCursor if typing else Qt.CursorShape.PointingHandCursor)
+        elif self.writer.isChecked():
+            label.setCursor(Qt.CursorShape.IBeamCursor)
         elif self.snipper.isChecked():
             label.setCursor(Qt.CursorShape.CrossCursor)
         elif on_text:
@@ -721,28 +853,143 @@ class PdfViewer(QWidget):
             {"png": png, "pdf": self.path.name, "page": index + 1, "text": text, "tables": tables}
         )
 
-    def _highlight_at(self, page: pymupdf.Page, point: pymupdf.Point):
-        for annot in page.annots(types=MARK_TYPES):
+    def _highlight_at(self, page: pymupdf.Page, point: pymupdf.Point, types: list[int] = MARK_TYPES):
+        for annot in page.annots(types=types):
             if point in annot.rect:
                 return annot
         return None
 
-    def _remove_highlight(self, index: int, point: pymupdf.Point) -> None:
+    def _remove_highlight(self, index: int, point: pymupdf.Point, types: list[int] = MARK_TYPES) -> None:
         page = self.doc[index]  # keep it: an annot is only valid while its page object lives
-        annot = self._highlight_at(page, point)
+        annot = self._highlight_at(page, point, types)
         if annot is not None:
             page.delete_annot(annot)
             self._save_and_refresh(index)
 
-    def remove_highlights(self, index: int, area: pymupdf.Rect) -> int:
-        """Remove every highlight touching ``area`` on page ``index``. Returns how many."""
+    def remove_highlights(self, index: int, area: pymupdf.Rect, types: list[int] = MARK_TYPES) -> int:
+        """Remove every highlight (of ``types``) touching ``area`` on page ``index``. Returns how many."""
         page = self.doc[index]
-        doomed = [annot for annot in page.annots(types=MARK_TYPES) if annot.rect.intersects(area)]
+        doomed = [annot for annot in page.annots(types=types) if annot.rect.intersects(area)]
         for annot in doomed:
             page.delete_annot(annot)
         if doomed:
             self._save_and_refresh(index)
         return len(doomed)
+
+    # --- writing: text boxes and form fields ---------------------------------
+
+    def _field_at(self, index: int, point: pymupdf.Point) -> tuple[pymupdf.Rect, int, int] | None:
+        """The form field under ``point``: (rect, xref, type), else None."""
+        if self.doc is None:
+            return None
+        if index not in self._fields:
+            page = self.doc[index]
+            self._fields[index] = [
+                (pymupdf.Rect(w.rect), w.xref, w.field_type) for w in (page.widgets() or []) if w.field_type in FIELD_TYPES
+            ]
+        return next((field for field in self._fields[index] if point in field[0]), None)
+
+    def _widget(self, page: pymupdf.Page, xref: int):
+        return next((w for w in (page.widgets() or []) if w.xref == xref), None)
+
+    def _close_editor(self) -> None:
+        if self._editor is not None:
+            self._editor.finish()
+
+    def _open_editor(self, index: int, rect: QRect, text: str, font_pt: float, single_line: bool, on_done) -> None:
+        self._close_editor()
+
+        def done(value):
+            if not shiboken6.isValid(self):  # the app is closing
+                return
+            self._editor = None
+            if value is not None and self.doc is not None:
+                on_done(value)
+            self.scroll.setFocus()
+
+        self._editor = PageTextEditor(self.page_labels[index], text, font_pt * self.zoom, single_line, done)
+        self._editor.place(rect)
+        self._editor.show()
+        self._editor.setFocus()
+
+    def fill_field(self, index: int, xref: int) -> None:
+        """Fill in the form field ``xref``: tick a box, pick from a list or type into a text field."""
+        page = self.doc[index]
+        widget = self._widget(page, xref)
+        if widget is None:
+            return
+        kind = widget.field_type
+        if kind == pymupdf.PDF_WIDGET_TYPE_CHECKBOX:
+            self._set_field(index, xref, "Off" if is_on(widget.field_value) else widget.on_state())
+        elif kind == pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON:
+            self._set_field(index, xref, True)
+        elif kind in (pymupdf.PDF_WIDGET_TYPE_COMBOBOX, pymupdf.PDF_WIDGET_TYPE_LISTBOX):
+            menu = QMenu(self)
+            for choice in widget.choice_values or []:
+                value = choice[0] if isinstance(choice, (list, tuple)) else choice
+                label = choice[1] if isinstance(choice, (list, tuple)) else choice
+                action = menu.addAction(str(label), lambda v=value: self._set_field(index, xref, v))
+                action.setCheckable(True)
+                action.setChecked(value == widget.field_value)
+            area = self._to_widget(index, widget.rect)
+            menu.exec(self.page_labels[index].mapToGlobal(area.bottomLeft()))
+        elif kind == pymupdf.PDF_WIDGET_TYPE_TEXT:
+            size = widget.text_fontsize or min(TEXT_SIZE, max(6.0, widget.rect.height * 0.7))  # 0: the field sizes it
+            single = not widget.field_flags & pymupdf.PDF_TX_FIELD_IS_MULTILINE
+            self._open_editor(
+                index, self._to_widget(index, widget.rect), str(widget.field_value or ""), size, single,
+                lambda text: self._set_field(index, xref, text),
+            )
+
+    def _set_field(self, index: int, xref: int, value) -> None:
+        page = self.doc[index]
+        widget = self._widget(page, xref)
+        if widget is None or widget.field_value == value:
+            return
+        widget.field_value = value
+        widget.update()
+        self._save_and_refresh(index)
+
+    def write_at(self, index: int, point: pymupdf.Point) -> None:
+        """Write onto the page at ``point`` (unrotated PDF coordinates); on a text written
+        before, change that text."""
+        if self.doc is None:
+            return
+        page = self.doc[index]
+        existing = self._highlight_at(page, point, [pymupdf.PDF_ANNOT_FREE_TEXT])
+        if existing is not None:
+            seen = existing.rect * page.rotation_matrix
+            seen.normalize()
+            origin, text, replace = seen.tl, existing.info.get("content", ""), existing.xref
+        else:  # the click marks where the first line sits, not the top of the box
+            seen = point * page.rotation_matrix
+            origin, text, replace = pymupdf.Point(seen.x - 2, seen.y - TEXT_SIZE * 0.85), "", None
+        box = text_box(origin, text or " ")
+        widget_rect = QRectF(box.x0 * self.zoom, box.y0 * self.zoom, box.width * self.zoom, box.height * self.zoom).toAlignedRect()
+        self._open_editor(index, widget_rect, text, TEXT_SIZE, False, lambda new: self.place_text(index, origin, new, replace))
+
+    def place_text(self, index: int, origin: pymupdf.Point, text: str, replace: int | None = None) -> None:
+        """Put ``text`` on page ``index`` with its top left at ``origin`` (as the page is seen),
+        in place of the text annotation ``replace``. Empty text just removes that one."""
+        page = self.doc[index]
+        old = next((a for a in page.annots(types=[pymupdf.PDF_ANNOT_FREE_TEXT]) if a.xref == replace), None) if replace else None
+        if old is not None and old.info.get("content", "") == text:
+            return
+        if not text.strip() and old is None:
+            return
+        if old is not None:
+            page.delete_annot(old)
+        if text.strip():
+            box = text_box(origin, text)
+            bounds = page.rect  # as seen: rotated
+            dx, dy = min(0, bounds.x1 - box.x1), min(0, bounds.y1 - box.y1)  # pushed back onto the page
+            box = pymupdf.Rect(box.x0 + dx, box.y0 + dy, box.x1 + dx, box.y1 + dy)
+            rect = box * page.derotation_matrix
+            rect.normalize()
+            page.add_freetext_annot(
+                rect, text, fontsize=TEXT_SIZE, fontname=TEXT_FONT, text_color=TEXT_COLOR, rotate=page.rotation
+            )
+        self._save_and_refresh(index)
 
     def _selection_area(self) -> pymupdf.Rect | None:
         if self._sel_area is not None:
@@ -767,7 +1014,8 @@ class PdfViewer(QWidget):
                 tmp.replace(path)
                 self.doc = pymupdf.open(path)
         except Exception as exc:
-            QMessageBox.warning(self, "Highlight", f"Could not save the highlight:\n{exc}")
+            QMessageBox.warning(self, "Save PDF", f"Could not save the change to {self.path.name if self.path else 'the PDF'}:\n{exc}")
+        self._fields.pop(index, None)
         self._rendered.discard(index)
         self._render(index)
 
@@ -784,6 +1032,11 @@ class PdfViewer(QWidget):
         mark.setEnabled(bool(has_selection))
         if self._highlight_at(self.doc[index], point) is not None:
             menu.addAction("Remove highlight", lambda: self._remove_highlight(index, point))
+        if self._highlight_at(self.doc[index], point, [pymupdf.PDF_ANNOT_FREE_TEXT]) is not None:
+            menu.addAction(icons.icon("type"), "Edit text", lambda: self.write_at(index, point))
+            menu.addAction("Delete text", lambda: self._remove_highlight(index, point, [pymupdf.PDF_ANNOT_FREE_TEXT]))
+        else:
+            menu.addAction(icons.icon("type"), "Write text here", lambda: self.write_at(index, point))
         selected = self._selection_area() if index == self._sel_page else None
         if selected is not None and any(a.rect.intersects(selected) for a in self.doc[index].annots(types=MARK_TYPES)):
             menu.addAction(

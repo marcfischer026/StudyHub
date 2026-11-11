@@ -311,6 +311,8 @@ def _fence(text: str) -> str:
 
 
 def _mark_line(mark, unit: str) -> str:
+    if getattr(mark, "kind", "") == "written":
+        return f'✎ wrote on this {unit}: "{" ".join(mark.text.split())}"'
     color = f" ({mark.color})" if mark.color else ""
     if mark.text.strip():
         return f'✎ highlighted{color}: "{" ".join(mark.text.split())}"'

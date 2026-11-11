@@ -97,10 +97,12 @@ def page_texts(path: Path) -> list[str]:
 
 @dataclass(frozen=True)
 class Mark:
-    """What the student marked on a page; ``text`` is empty for a box around a chart."""
+    """What the student marked on a page; ``text`` is empty for a box around a chart.
+    ``kind`` "written": text the student wrote onto the page or into a form field."""
 
     text: str
     color: str = ""
+    kind: str = "marked"
 
 
 @dataclass(frozen=True)
@@ -128,11 +130,29 @@ def _marked_text(page: pymupdf.Page, annot) -> str:
     return " ".join(page.get_text("text", clip=annot.rect).split())
 
 
+def _written(page: pymupdf.Page) -> list[Mark]:
+    """Text boxes the student put on the page and form fields they filled in."""
+    written = []
+    for annot in page.annots(types=[pymupdf.PDF_ANNOT_FREE_TEXT]):
+        text = clean_text(annot.info.get("content", "")).strip()
+        if text:
+            written.append(Mark(text, kind="written"))
+    for widget in page.widgets() or []:
+        value = widget.field_value
+        if widget.field_type in (pymupdf.PDF_WIDGET_TYPE_CHECKBOX, pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON):
+            value = "☑" if value not in (None, False, "", "Off") else ""
+        value = clean_text(str(value or "")).strip()
+        if value:
+            label = (widget.field_label or widget.field_name or "").strip()
+            written.append(Mark(f"{label}: {value}" if label else value, kind="written"))
+    return written
+
+
 def _page_marks(page: pymupdf.Page) -> tuple[Mark, ...]:
     marks = []
     for annot in page.annots(types=[pymupdf.PDF_ANNOT_HIGHLIGHT, pymupdf.PDF_ANNOT_SQUARE]):
         marks.append(Mark(clean_text(_marked_text(page, annot)), _color_name(annot.colors.get("stroke"))))
-    return tuple(marks)
+    return tuple(marks + _written(page))
 
 
 def _is_visual(page: pymupdf.Page, template: set[int]) -> bool:
@@ -196,7 +216,7 @@ def highlights(path: Path) -> dict[int, list[str]]:
     with pymupdf.open(path) as doc:
         for number, page in enumerate(doc, start=1):
             for mark in _page_marks(page):
-                if mark.text:
+                if mark.text and mark.kind == "marked":
                     found.setdefault(number, []).append(mark.text)
     return found
 
