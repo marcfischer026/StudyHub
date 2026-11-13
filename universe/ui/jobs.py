@@ -44,7 +44,7 @@ _ids = itertools.count(1)
 
 @dataclass
 class Job:
-    kind: str  # "transcribe" | "classify"
+    kind: str  # "transcribe" | "classify" | "convert"
     title: str
     fn: Callable[[Callable[[int], None], JobControl], Any]
     on_done: Callable[[Any], None] | None = None

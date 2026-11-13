@@ -10,20 +10,25 @@ replies may be pasted in any order, cover part of a deck or several decks at onc
 compares each page with the PDF's own text; a page that fails keeps the raw text beside it
 in the export, so nothing a tool dropped is lost.
 
+One export may cover every subject: then each stamp starts with a short subject code,
+``[[FIN SL04 p.12]]``, and an import sends each page to its own subject, wherever it was pasted.
+
 Conversions are plain files, ``<Subject>/converted/<pdf name>.<document key>.md``, and may
 be edited by hand. The originals are never touched.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Iterable
 
 import pymupdf
 
+from .. import config
 from ..storage import Subject, atomic_write_text
 from . import pdf_tools
 
@@ -33,6 +38,7 @@ if TYPE_CHECKING:
 PART_PAGES = 30  # a chat tool answers a part this long in one go; a whole 108-page deck gets cut off
 EXPORT_FOLDER = "PDFs to convert"
 PROMPT_FILE = "PROMPT for Gemini or Copilot.md"
+CODES_FILE = "subject codes.json"  # code -> subject folder, so a reply finds its subjects after a rename or a new subject
 
 PROMPT = """Convert the attached PDF into Markdown for a student's study archive. It is lecture material \
 from their professor. An AI tutor will later treat your Markdown as the exact content of these pages, \
@@ -58,7 +64,7 @@ with the next page's stamp: [[CONTINUE AT SL04 p.31]]. I will ask you to go on.
 
 FIX_PROMPT = "Please also convert the missing pages, following the same rules, starting each page with its stamp:\n"
 
-_REF = r"(SL|EX|TK|DO)\s*0*(\d+)\s*[,·:\-–—]?\s*(?:p|s|page|seite|folie|slide)\s*\.?\s*(\d+)"
+_REF = r"(?:([A-Za-z][A-Za-z0-9]{1,5})\s+)?(SL|EX|TK|DO)\s*0*(\d+)\s*[,·:\-–—]?\s*(?:p|s|page|seite|folie|slide)\s*\.?\s*(\d+)"
 _MARKER = re.compile(
     rf"<!--\s*{_REF}\s*-->|\\?\[(?:\\?\[)?\s*{_REF}\s*\\?\](?:\\?\])?",
     re.IGNORECASE,
@@ -81,8 +87,33 @@ MAX_ADDED = 0.3  # above this share of words the PDF does not have, the tool mad
 PREAMBLE_NOTICE = 200  # text before the first stamp longer than this is worth mentioning
 
 
-def stamp(ref: str, page: int) -> str:
-    return f"[[{ref} p.{page}]]"
+def stamp(ref: str, page: int, code: str = "") -> str:
+    return f"[[{code} {ref} p.{page}]]" if code else f"[[{ref} p.{page}]]"
+
+
+def _ascii(text: str) -> str:
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+
+
+def subject_codes(names: Iterable[str]) -> dict[str, str]:
+    """``{subject name: code}``: the initials (``Rechnungswesen 2`` → ``R2``) or, for one word,
+    its first three letters; a second subject with the same code gets a number on it."""
+    codes: dict[str, str] = {}
+    taken: set[str] = set()
+    for name in sorted(dict.fromkeys(names), key=str.casefold):
+        words = re.findall(r"[A-Za-z]+|[0-9]+", _ascii(name))
+        letters = [w for w in words if w[0].isalpha()]
+        if letters and len(words) > 1:
+            base = "".join(w[0] for w in words)[:4]
+        else:
+            base = letters[0][:3] if letters else "SUB"
+        base = (base if len(base) > 1 else base + "SUB")[:4].upper()  # a stamp's code has two letters at least
+        code, n = base, 2
+        while code in taken:
+            code, n = f"{base[:4]}{n}", n + 1
+        taken.add(code)
+        codes[name] = code
+    return codes
 
 
 # --- checking a page against the PDF -----------------------------------------
@@ -175,13 +206,19 @@ def _unfence(text: str) -> str:
 def parse_converted(text: str) -> tuple[list[tuple[int, int, str]], str]:
     """``([(document number, page, markdown), …], text before the first stamp)``. A page
     stamped twice is kept twice, in order; the last one wins when saved."""
+    pages, preamble = parse_coded(text)
+    return [(number, page, body) for _code, number, page, body in pages], preamble
+
+
+def parse_coded(text: str) -> tuple[list[tuple[str, int, int, str]], str]:
+    """As :func:`parse_converted`, with each page's subject code first (``""``: none)."""
     text = _CONTINUE.sub("", _FENCE_JOIN.sub("", _unfence(text)))
     # At the start of a line, after decoration: "see [[SL01 p.2]]" in running text is no page boundary.
     matches = [m for m in _MARKER.finditer(text) if not text[text.rfind("\n", 0, m.start()) + 1 : m.start()].strip(_DECORATION + "\\")]
     pages = []
     for i, match in enumerate(matches):
-        groups = match.groups()
-        number, page = (groups[1], groups[2]) if groups[0] else (groups[4], groups[5])
+        groups = match.groups()  # (code, kind, number, page) for <!-- … -->, then the same for [[…]]
+        code, _kind, number, page = groups[:4] if groups[1] else groups[4:]
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         head, sep, tail = text[match.end() : end].partition("\n")
         # On its own line the stamp takes its closing ** along; text after it keeps its opening **.
@@ -190,7 +227,7 @@ def parse_converted(text: str) -> tuple[list[tuple[int, int, str]], str]:
             lines = body.split("\n")
             lines[-1] = lines[-1].rstrip(_DECORATION)
             body = "\n".join(lines).rstrip()
-        pages.append((int(number), int(page), body.strip("\n")))
+        pages.append(((code or "").upper(), int(number), int(page), body.strip("\n")))
     preamble = text[: matches[0].start()].strip(_DECORATION + "\n") if matches else text.strip()
     return pages, preamble
 
@@ -261,38 +298,38 @@ def _ranges(pages: list[int], limit: int) -> list[tuple[int, int]]:
     return runs
 
 
-def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part_pages: int) -> list[Path]:
+def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part_pages: int, code: str = "") -> list[Path]:
     files = []
     runs = _ranges(pages, part_pages)
     stem = _file_stem(document.path.stem)
+    name = f"{code} {document.ref}" if code else document.ref
     with pymupdf.open(document.path) as source:
         for first, last in runs:
             whole = (first, last) == (1, source.page_count)
-            target = folder / (f"{document.ref} {stem}.pdf" if whole else f"{document.ref} {stem} (p{first}-{last}).pdf")
+            target = folder / (f"{name} {stem}.pdf" if whole else f"{name} {stem} (p{first}-{last}).pdf")
             copy = pymupdf.open()
             copy.insert_pdf(source, from_page=first - 1, to_page=last - 1, annots=False)
             for offset, page in enumerate(copy):
-                _stamp_page(page, stamp(document.ref, first + offset))
+                _stamp_page(page, stamp(document.ref, first + offset, code))
             copy.save(target, garbage=3, deflate=True)
             copy.close()
             files.append(target)
     return files
 
 
-def export_pdfs(view: "SubjectView", only_missing: bool = True, part_pages: int = PART_PAGES) -> PdfExport:
-    """Stamped copies of every document of the subject, in a folder of their own, with the prompt
-    next to them. By default only the pages that still need converting; big decks go out in parts."""
-    folder = view.subject.claude_dir / EXPORT_FOLDER
-    folder.mkdir(exist_ok=True)
+def _fresh_folder(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
     for old in folder.iterdir():  # this folder belongs to the hub: last time's copies are stale
-        if old.is_file() and old.suffix.lower() in (".pdf", ".md"):
+        if old.is_file() and old.suffix.lower() in (".pdf", ".md", ".json"):
             old.unlink()
-    result = PdfExport(folder)
+
+
+def _export_documents(view: "SubjectView", result: PdfExport, only_missing: bool, part_pages: int, code: str = "") -> None:
     for document in view.documents:
         if document.excluded:
             continue
         if not document.page_count:
-            result.problems.append(f"{document.path.name} could not be read.")
+            result.problems.append(f"{f'{view.name}: ' if code else ''}{document.path.name} could not be read.")
             continue
         done = load_pages(view.subject, document.key) if only_missing else {}
         pages = [n for n in range(1, document.page_count + 1) if n not in done]
@@ -300,11 +337,47 @@ def export_pdfs(view: "SubjectView", only_missing: bool = True, part_pages: int 
             result.already_converted += 1
             continue
         try:
-            result.files += _write_copies(document, pages, folder, part_pages)
+            result.files += _write_copies(document, pages, result.folder, part_pages, code)
         except Exception as exc:  # one bad file must not stop the others
             result.problems.append(f"{document.path.name} could not be written: {exc}")
-    atomic_write_text(folder / PROMPT_FILE, PROMPT)
+
+
+def export_pdfs(view: "SubjectView", only_missing: bool = True, part_pages: int = PART_PAGES) -> PdfExport:
+    """Stamped copies of every document of the subject, in a folder of their own, with the prompt
+    next to them. By default only the pages that still need converting; big decks go out in parts."""
+    result = PdfExport(view.subject.claude_dir / EXPORT_FOLDER)
+    _fresh_folder(result.folder)
+    _export_documents(view, result, only_missing, part_pages)
+    atomic_write_text(result.folder / PROMPT_FILE, PROMPT)
     return result
+
+
+def shared_export_folder() -> Path:
+    """Where the export of every subject goes: one folder for all, beside the subjects."""
+    return config.data_root() / EXPORT_FOLDER
+
+
+def export_all_pdfs(views: list["SubjectView"], only_missing: bool = True, part_pages: int = PART_PAGES, folder: Path | None = None) -> PdfExport:
+    """Stamped copies from every subject at once, the first view's first, so one chat converts
+    as much as it can. Each stamp carries its subject's code; :func:`import_anywhere` sends every
+    page back to its own subject."""
+    result = PdfExport(folder or shared_export_folder())
+    _fresh_folder(result.folder)
+    codes = subject_codes(v.name for v in views)
+    for view in views:
+        _export_documents(view, result, only_missing, part_pages, codes[view.name])
+    atomic_write_text(result.folder / CODES_FILE, json.dumps({codes[v.name]: v.subject.path.name for v in views}, ensure_ascii=False, indent=1))
+    atomic_write_text(result.folder / PROMPT_FILE, PROMPT)
+    return result
+
+
+def saved_codes(folder: Path | None = None) -> dict[str, str]:
+    """``{code: subject folder name}`` from the last export of every subject."""
+    try:
+        data = json.loads(((folder or shared_export_folder()) / CODES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(code).upper(): str(name) for code, name in data.items()} if isinstance(data, dict) else {}
 
 
 # --- in: importing what came back --------------------------------------------
@@ -317,6 +390,8 @@ class DocumentReport:
     imported: list[int] = field(default_factory=list)
     missing: list[int] = field(default_factory=list)  # pages still without Markdown
     weak: list[tuple[int, str]] = field(default_factory=list)  # (page, what the check found)
+    subject: str = ""  # set when the reply covered several subjects
+    code: str = ""  # the subject's code in the stamps
 
 
 @dataclass
@@ -332,7 +407,7 @@ class ConversionReport:
         """Adds a later import; a page imported again counts once, with its latest check."""
         self.problems += [problem for problem in report.problems if problem not in self.problems]
         for new in report.documents:
-            known = next((d for d in self.documents if d.ref == new.ref), None)
+            known = next((d for d in self.documents if (d.code, d.ref) == (new.code, new.ref)), None)
             if known is None:
                 self.documents.append(new)
                 continue
@@ -346,7 +421,7 @@ class ConversionReport:
             return "Nothing to import."
         lines = list(self.problems)
         for doc in self.documents:
-            line = f"{doc.ref} {doc.title}: {len(doc.imported)} page(s) imported"
+            line = f"{f'{doc.subject} · ' if doc.subject else ''}{doc.ref} {doc.title}: {len(doc.imported)} page(s) imported"
             line += f", {page_list(doc.missing)} still missing" if doc.missing else ", complete"
             lines.append(line)
             lines += [f"   page {page}: {what}" for page, what in doc.weak[:8]]
@@ -356,7 +431,7 @@ class ConversionReport:
 
     def fix_request(self) -> str:
         """What to ask the tool next, for the pages still missing."""
-        wanted = [f"{doc.ref} pages {page_list(doc.missing)}" for doc in self.documents if doc.missing]
+        wanted = [f"{f'{doc.code} ' if doc.code else ''}{doc.ref} pages {page_list(doc.missing)}" for doc in self.documents if doc.missing]
         return FIX_PROMPT + "\n".join(wanted) if wanted else ""
 
 
@@ -365,18 +440,65 @@ def page_list(pages: list[int]) -> str:
     return "p." + ", ".join(f"{a}-{b}" if a != b else str(a) for a, b in _ranges(sorted(pages), 0))
 
 
-def import_converted(view: "SubjectView", text: str) -> ConversionReport:
-    """Merge one tool reply into the stored conversions, page by page."""
-    report = ConversionReport()
-    pages, preamble = parse_converted(text)
+def _parsed(text: str, report: ConversionReport) -> list[tuple[str, int, int, str]]:
+    pages, preamble = parse_coded(text)
     if not pages:
         report.problems.append(
             "No page stamps found, so the hub cannot tell which pages this is. "
             "Ask the tool to start each page with the stamp from its corner, like [[SL04 p.12]]."
         )
-        return report
-    if len(preamble) > PREAMBLE_NOTICE:
+    elif len(preamble) > PREAMBLE_NOTICE:
         report.problems.append(f"Ignored {len(preamble):,} characters before the first page stamp.")
+    return pages
+
+
+def import_converted(view: "SubjectView", text: str) -> ConversionReport:
+    """Merge one tool reply into the stored conversions, page by page. Subject codes in the
+    stamps are not looked at: everything goes to ``view`` (see :func:`import_anywhere`)."""
+    report = ConversionReport()
+    _import_pages(view, [(number, page, body) for _code, number, page, body in _parsed(text, report)], report)
+    return report
+
+
+def import_anywhere(
+    text: str,
+    here: "SubjectView",
+    subjects: Iterable[Subject],
+    load: Callable[[Subject], "SubjectView"],
+    codes_folder: Path | None = None,
+) -> ConversionReport:
+    """Merge a reply that may cover several subjects: a stamp with a subject code goes to that
+    subject (``subjects`` are all of them, ``load`` reads one), a stamp without one to ``here``."""
+    report = ConversionReport()
+    pages = _parsed(text, report)
+    by_folder = {s.path.name: s for s in subjects}
+    by_folder.setdefault(here.subject.path.name, here.subject)
+    known = {code: by_folder[folder] for code, folder in saved_codes(codes_folder).items() if folder in by_folder}
+    for subject_name, code in subject_codes(s.name for s in by_folder.values()).items():
+        subject = next(s for s in by_folder.values() if s.name == subject_name)
+        known.setdefault(code, subject)
+    grouped: dict[str, list[tuple[int, int, str]]] = {}
+    for code, number, page, body in pages:
+        if code and code not in known:
+            problem = f"No subject has the code {code} (stamp [[{code} … p.{page}]]): left out."
+            if problem not in report.problems:
+                report.problems.append(problem)
+            continue
+        if code and known[code].path == here.subject.path:
+            code = ""  # this subject's own pages, with or without the code
+        grouped.setdefault(code, []).append((number, page, body))
+    several = len(grouped) > 1 or "" not in grouped
+    for code, items in grouped.items():
+        view = here if not code else load(known[code])
+        done = len(report.documents)
+        _import_pages(view, items, report)
+        for doc in report.documents[done:]:
+            doc.subject = view.name if several else ""
+            doc.code = code
+    return report
+
+
+def _import_pages(view: "SubjectView", pages: list[tuple[int, int, str]], report: ConversionReport) -> None:
     by_number = {d.number: d for d in view.documents}
     received: dict[int, dict[int, str]] = {}
     for number, page, body in pages:
@@ -402,11 +524,12 @@ def import_converted(view: "SubjectView", text: str) -> ConversionReport:
             if not result.ok:
                 doc_report.weak.append((page, result.describe()))
         report.documents.append(doc_report)
-    return report
 
 
-def import_files(view: "SubjectView", paths: list[Path]) -> ConversionReport:
-    """Import Markdown files; the stamps inside say what they are, not their names."""
+def import_files(view: "SubjectView | None", paths: list[Path], into: Callable[[str], ConversionReport] | None = None) -> ConversionReport:
+    """Import Markdown files; the stamps inside say what they are, not their names. ``into``
+    imports one file's text instead of :func:`import_converted` into ``view``, e.g. :func:`import_anywhere`."""
+    into = into or (lambda text: import_converted(view, text))
     combined = ConversionReport()
     for path in paths:
         try:
@@ -414,7 +537,7 @@ def import_files(view: "SubjectView", paths: list[Path]) -> ConversionReport:
         except (OSError, UnicodeDecodeError) as exc:
             combined.problems.append(f"{path.name}: could not read it ({exc}).")
             continue
-        report = import_converted(view, text)
+        report = into(text)
         combined.documents += report.documents
         combined.problems += [f"{path.name}: {problem}" for problem in report.problems]
     return combined

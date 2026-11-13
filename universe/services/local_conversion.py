@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -57,6 +58,7 @@ CHUNK_PAGES = 40  # one converter run: loading the models costs a minute, a stop
 MINERU_MARGIN = 0.02  # MinerU must beat Marker by this much; small differences are noise
 LOG_TAIL = 1500
 POLL_SECONDS = 3  # how often a running converter's log is read for progress
+_ONE_RUN = threading.Lock()  # the background catch-up and the panel's button never run the converters side by side
 
 _MATH_FONT = re.compile(r"math|cmmi|cmsy|cmex|symbol|stix|mt ?extra|euler|msbm|msam", re.IGNORECASE)
 _MATH_CHAR = re.compile(r"[∑∏∫√∞≤≥≠≈∂∇∈∉⊂⊆∪∩⇒⇔±÷αβγδεθμσφωΔΣΩ²³ⁿ₀-₉]")
@@ -438,17 +440,37 @@ class _Tracker:
         self.report(Status(f"{head}\n{step}", fraction))
 
 
-def convert_subject(view: "SubjectView", control: JobControl | None = None, progress: Progress = lambda _t: None, redo: str = MISSING) -> pdf_conversion.ConversionReport:
+def convert_subject(
+    view: "SubjectView",
+    control: JobControl | None = None,
+    progress: Progress = lambda _t: None,
+    redo: str = MISSING,
+    only: frozenset[str] = frozenset(),
+) -> pdf_conversion.ConversionReport:
     """Every page still without Markdown, except from excluded documents; with ``redo`` WEAK also
-    the pages that do not match the PDF, with EVERY all pages. A page converted before keeps its
-    version unless the new one matches the PDF better. Saved run by run, so a stop or an error
-    keeps what was finished."""
+    the pages that do not match the PDF, with EVERY all pages. ``only``: just the documents with
+    these keys. A page converted before keeps its version unless the new one matches the PDF
+    better. Saved run by run, so a stop or an error keeps what was finished. Waits while another
+    conversion runs."""
     if not installed():
         raise ConverterError("The local converters are not installed. See README → Local PDF conversion.")
+    _wait_for_turn(control, progress)
     try:
-        return _convert_documents(view, control, progress, redo)
+        return _convert_documents(view, control, progress, redo, only)
     finally:
-        stop_helpers()
+        try:
+            stop_helpers()
+        finally:
+            _ONE_RUN.release()
+
+
+def _wait_for_turn(control: JobControl | None, progress: Progress) -> None:
+    if _ONE_RUN.acquire(blocking=False):
+        return
+    progress(Status("Waiting for the conversion already running…", 0.0))
+    while not _ONE_RUN.acquire(timeout=1):
+        if control is not None:
+            control.checkpoint()
 
 
 def pages_to_convert(document: "DocumentView", done: dict[int, str], redo: str = MISSING) -> list[int]:
@@ -458,12 +480,12 @@ def pages_to_convert(document: "DocumentView", done: dict[int, str], redo: str =
     return [n for n in range(1, document.page_count + 1) if n not in done or n in weak]
 
 
-def _convert_documents(view: "SubjectView", control: JobControl | None, progress: Progress, redo: str = MISSING) -> pdf_conversion.ConversionReport:
+def _convert_documents(view: "SubjectView", control: JobControl | None, progress: Progress, redo: str = MISSING, only: frozenset[str] = frozenset()) -> pdf_conversion.ConversionReport:
     total = pdf_conversion.ConversionReport()
     figures = view.subject.converted_dir / "figures"
     items: list[tuple[_Document, int]] = []
     for document in view.documents:
-        if document.excluded or not document.page_count:
+        if document.excluded or not document.page_count or only and document.key not in only:
             continue
         done = pdf_conversion.load_pages(view.subject, document.key)
         todo = pages_to_convert(document, done, redo)

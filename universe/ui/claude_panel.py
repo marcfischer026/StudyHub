@@ -46,7 +46,7 @@ from ..services.jobcontrol import JobControl
 from ..services.claude_reply import CheckedReply, check_reply, follow_up_prompt, parse_reply, repair_prompt
 from ..services.study_store import MergeSummary, StudyStore
 from ..services.subject_model import SubjectView, load_subject
-from ..storage import Lecture, Subject
+from ..storage import Lecture, Subject, Workspace
 from . import workers
 from .documents_panel import _FlowLayout
 from .workers import Worker
@@ -403,7 +403,10 @@ class ClaudePanel(ScopedPanel):
     def _build_pdf_step(self) -> QFrame:
         self.pdf_status = text_label()
         self.export_pdfs_btn = self._button("Export PDFs", self.export_pdfs, primary=True)
-        self.export_pdfs_btn.setToolTip("Writes stamped copies, copies the converter prompt and shows the folder")
+        self.export_pdfs_btn.setToolTip(
+            "Writes stamped copies of every subject's unconverted pages, this one's first, copies the converter "
+            "prompt and shows the folder. What comes back lands in the right subject."
+        )
         self.localProgress.connect(self._show_local_status)
         self.convert_local_btn = self._button("Convert on this Mac", self.convert_local)
         self.convert_local_btn.setToolTip(
@@ -634,7 +637,7 @@ class ClaudePanel(ScopedPanel):
     def _show_state(self, view: SubjectView, plan: ExportPlan) -> None:
         self.view, self.plan = view, plan
         self.pdf_status.setText(conversion_status(view))
-        self.export_pdfs_btn.setEnabled(bool(view.documents_for_export))
+        self.export_pdfs_btn.setEnabled(True)  # other subjects' PDFs go out too
         self.convert_local_btn.setEnabled(bool(view.documents_for_export) and local_conversion.installed() and self._local_control is None)
         self._update_redo(view)
         count = plan.side_talk_lines
@@ -663,17 +666,40 @@ class ClaudePanel(ScopedPanel):
         if subject is None:
             return
 
+        def job() -> pdf_conversion.PdfExport:
+            others = [s for s in self._subjects(subject) if s.path != subject.path]
+            views = [self._load(subject)] + [load_subject(s, self.professors, pages=False, recordings=False) for s in others]
+            return pdf_conversion.export_all_pdfs(views)
+
         def done(export: pdf_conversion.PdfExport) -> None:
             self._copy(pdf_conversion.PROMPT, "The converter prompt")
             reveal(export.folder)
             self.pdf_folder.show_folder(export.folder)
-            parts = [f"Wrote {len(export.files)} PDF file{'s' * (len(export.files) != 1)}. Attach them to Gemini or Copilot and paste the prompt from the clipboard."]
+            parts = [
+                f"Wrote {len(export.files)} PDF file{'s' * (len(export.files) != 1)} from all subjects, {subject.name} first. "
+                "Attach as many as the tool takes to Gemini or Copilot and paste the prompt from the clipboard; "
+                "paste the reply here, whichever subject it is from."
+            ]
             if export.already_converted:
                 parts.append(f"{export.already_converted} already converted, left out.")
             parts += export.problems
             self._show_conversion_text("\n".join(parts))
 
-        self._run("Writing stamped PDFs…", lambda: pdf_conversion.export_pdfs(self._load(subject)), done)
+        self._run("Writing stamped PDFs…", job, done)
+
+    @staticmethod
+    def _subjects(subject: Subject) -> list[Subject]:
+        """Every subject beside ``subject``, itself included."""
+        try:
+            return Workspace(subject.path.parent).subjects()
+        except OSError:
+            return [subject]
+
+    def _import_anywhere(self, subject: Subject, text: str) -> pdf_conversion.ConversionReport:
+        """Pages stamped with another subject's code go there; unstamped ones to ``subject``."""
+        return pdf_conversion.import_anywhere(
+            text, self._load(subject), self._subjects(subject), lambda other: load_subject(other, self.professors, recordings=False)
+        )
 
     def _update_redo(self, view: SubjectView | None) -> None:
         documents = view.documents_for_export if view is not None else ()
@@ -744,7 +770,7 @@ class ClaudePanel(ScopedPanel):
         if not text.strip():
             self._show_conversion_text("The clipboard is empty. Copy the tool's Markdown first.")
             return
-        self._run("Importing the conversion…", lambda: pdf_conversion.import_converted(self._load(subject), text), self._conversion_done)
+        self._run("Importing the conversion…", lambda: self._import_anywhere(subject, text), self._conversion_done)
 
     def choose_conversion_files(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(self, "Import converted Markdown", "", "Markdown (*.md *.markdown *.txt);;All files (*)")
@@ -754,7 +780,11 @@ class ClaudePanel(ScopedPanel):
     def import_conversion_files(self, paths: list[Path]) -> None:
         subject = self.subject
         if subject is not None:
-            self._run("Importing the conversion…", lambda: pdf_conversion.import_files(self._load(subject), paths), self._conversion_done)
+            self._run(
+                "Importing the conversion…",
+                lambda: pdf_conversion.import_files(None, paths, lambda text: self._import_anywhere(subject, text)),
+                self._conversion_done,
+            )
 
     def _conversion_done(self, report: pdf_conversion.ConversionReport) -> None:
         self.conversion = report

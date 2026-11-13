@@ -239,5 +239,65 @@ class ImportTests(Fixture):
         self.assertEqual(report.imported_pages, 1)
 
 
+class EverySubjectTests(Fixture):
+    """One export for every subject; each page finds its way home on import."""
+
+    def setUp(self):
+        super().setUp()
+        self.workspace = Workspace(self.subject.path.parent)
+        make_pdf(self.lecture.dir("slides") / "Bilanz.pdf", ["Aktiva Passiva Bilanz", "Eigenkapital"])
+        self.other = self.workspace.create_subject("Mathematik")
+        make_pdf(self.other.create_lecture("Woche 1").dir("slides") / "Analysis.pdf", ["Ableitung Integral", "Grenzwert"])
+        self.folder = Path(tempfile.mkdtemp())
+
+    def load(self, subject, **options):
+        return subject_model.load_subject(subject, self.store, **options)
+
+    def export(self):
+        return pdf_conversion.export_all_pdfs([self.load(self.subject), self.load(self.other)], folder=self.folder)
+
+    def test_codes_are_short_distinct_and_readable(self):
+        codes = pdf_conversion.subject_codes(["Finanzen", "Fin", "Rechnungswesen 2", "Statistik und Ökonometrie", "X"])
+        self.assertEqual(codes["Rechnungswesen 2"], "R2")
+        self.assertEqual(codes["Statistik und Ökonometrie"], "SUO")
+        self.assertEqual(len(set(codes.values())), 5)
+        self.assertTrue(all(2 <= len(code) <= 6 and code[0].isalpha() for code in codes.values()))
+
+    def test_the_open_subject_goes_first_and_every_stamp_names_its_subject(self):
+        result = self.export()
+        names = [p.name for p in result.files]
+        self.assertEqual([n.split()[0] for n in names], ["FIN", "MAT"])
+        with pymupdf.open(result.files[1]) as copy:
+            self.assertIn("[[MAT SL01 p.2]]", copy[1].get_text())
+        self.assertEqual(pdf_conversion.saved_codes(self.folder), {"FIN": "Finanzen", "MAT": "Mathematik"})
+
+    def test_a_reply_covering_two_subjects_lands_in_both(self):
+        self.export()
+        reply = "[[FIN SL01 p.1]]\nAktiva Passiva Bilanz\n\n[[MAT SL01 p.1]]\nAbleitung Integral\n\n[[SL01 p.2]]\nEigenkapital"
+        report = pdf_conversion.import_anywhere(reply, self.load(self.subject), self.workspace.subjects(), self.load, self.folder)
+        mine = self.load(self.subject, pages=False).documents[0]
+        theirs = self.load(self.other, pages=False).documents[0]
+        self.assertEqual(pdf_conversion.load_pages(self.subject, mine.key), {1: "Aktiva Passiva Bilanz", 2: "Eigenkapital"})
+        self.assertEqual(pdf_conversion.load_pages(self.other, theirs.key), {1: "Ableitung Integral"})
+        self.assertIn("Mathematik · SL01", report.summary())
+        self.assertIn("MAT SL01 pages p.2", report.fix_request())
+        # stored conversions keep plain stamps, as before
+        self.assertIn("[[SL01 p.1]]", pdf_conversion.converted_path(self.other, theirs.key).read_text(encoding="utf-8"))
+
+    def test_pasted_in_another_subject_it_still_goes_home(self):
+        self.export()
+        report = pdf_conversion.import_anywhere("[[FIN SL01 p.2]]\nEigenkapital", self.load(self.other), self.workspace.subjects(), self.load, self.folder)
+        self.assertEqual(report.imported_pages, 1)
+        mine = self.load(self.subject, pages=False).documents[0]
+        self.assertEqual(pdf_conversion.load_pages(self.subject, mine.key), {2: "Eigenkapital"})
+
+    def test_codes_still_work_without_the_saved_list_and_unknown_ones_are_named(self):
+        report = pdf_conversion.import_anywhere(
+            "[[MAT SL01 p.2]]\nGrenzwert\n[[ZZ SL01 p.1]]\nx", self.load(self.subject), self.workspace.subjects(), self.load, self.folder
+        )
+        self.assertEqual(report.imported_pages, 1)
+        self.assertIn("No subject has the code ZZ", report.summary())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -162,9 +162,9 @@ class ClaudeTabTests(Base):
         self.panel.export_pdfs()
         wait_for(self.panel)
         self.assertEqual(self.clipboard(), pdf_conversion.PROMPT)
-        folder = self.subject.claude_dir / pdf_conversion.EXPORT_FOLDER
+        folder = pdf_conversion.shared_export_folder()
         self.reveal.assert_called_with(folder)
-        self.assertTrue(list(folder.glob("SL01*.pdf")))
+        self.assertTrue(list(folder.glob("* SL01*.pdf")))
         self.assertIn("Wrote 2 PDF files", self.panel.pdf_report.text())
         self.assertEqual(self.panel.pdf_folder.where.text(), f"Saved in {claude_panel.shown_path(folder)}")
         self.panel.pdf_folder.copy_path()

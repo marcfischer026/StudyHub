@@ -173,5 +173,63 @@ class CatchUpTests(unittest.TestCase):
         self.assertEqual(self.submitted, [])
 
 
+class PdfCatchUpTests(unittest.TestCase):
+    """PDF pages without Markdown are converted on this Mac by themselves, the open subject first."""
+
+    def setUp(self):
+        import pymupdf
+
+        self.window = MainWindow(Settings())
+        self.addCleanup(self.window.deleteLater)
+        self.window._catch_up_timer.start()
+        self.addCleanup(self.window._catch_up_timer.stop)
+        self.window.workspace = Workspace(Path(tempfile.mkdtemp()))
+        for name in ("Accounting", "Mathe"):
+            lecture = self.window.workspace.create_subject(name).create_lecture("Week 1")
+            doc = pymupdf.open()
+            doc.new_page().insert_text((50, 60), f"{name} slide")
+            doc.save(lecture.dir("slides") / f"{name}.pdf")
+            doc.close()
+        self.window.subject = self.window.workspace.subject("Mathe")
+        self.submitted: list = []
+        self.window.jobs.find = lambda key: None
+        self.window.jobs.submit = lambda kind, title, fn, on_done=None, on_fail=None, key=None: (
+            self.submitted.append((kind, title, key)) or object()
+        )
+        self.window._start = lambda worker, on_done=None, on_fail=None, pool=None: on_done(worker.fn())
+        for target, value in (("transcriber.check_setup", ["off"]), ("local_conversion.installed", True)):
+            patch = mock.patch(f"universe.ui.main_window.{target}", return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.window.settings.local_classify = False
+
+    def test_every_subject_is_queued_the_open_one_first(self):
+        self.window.catch_up()
+        self.assertEqual([kind for kind, _, _ in self.submitted], ["convert", "convert"])
+        self.assertIn("Mathe.pdf", self.submitted[0][1])
+        self.assertIn("Accounting.pdf", self.submitted[1][1])
+
+    def test_one_automatic_try_per_session_the_menu_tries_again(self):
+        self.window.catch_up()
+        self.submitted.clear()
+        self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+        self.window.catch_up(manual=True)
+        self.assertEqual(len(self.submitted), 2)
+
+    def test_nothing_without_the_converters(self):
+        with mock.patch("universe.ui.main_window.local_conversion.installed", return_value=False):
+            self.window.catch_up()
+        self.assertEqual(self.submitted, [])
+
+    def test_backlog_counts_only_unconverted_pages(self):
+        from universe.services import pdf_conversion
+        from universe.services.subject_model import load_subject
+
+        subject = self.window.workspace.subject("Accounting")
+        pdf_conversion.import_converted(load_subject(subject), "[[SL01 p.1]]\nAccounting slide")
+        self.assertEqual([w.subject.name for w in backlog.unconverted_pdfs(self.window.workspace)], ["Mathe"])
+
+
 if __name__ == "__main__":
     unittest.main()

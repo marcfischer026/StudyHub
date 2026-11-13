@@ -1,5 +1,6 @@
-"""What is still waiting for the computer: recordings without a transcript and
-transcripts the local AI has not sorted yet, across every subject and lecture.
+"""What is still waiting for the computer: recordings without a transcript,
+transcripts the local AI has not sorted yet and PDF pages without Markdown, across
+every subject and lecture.
 
 No Qt here. The main window asks for the backlog off the UI thread and queues
 each item as a background job (see ``MainWindow.catch_up``).
@@ -11,7 +12,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..storage import Lecture, Workspace
+from ..storage import Lecture, Subject, Workspace
 
 # Labels a classifier pass has not touched: nothing yet, or only the offline exam-cue rules.
 UNSORTED_SOURCES = ("", "rules")
@@ -67,3 +68,30 @@ def find(workspace: Workspace, transcribe: bool = True, sort: bool = True, skip:
                 elif sort and needs_sorting(done[path.stem]):
                     backlog.unsorted.append((lecture, path.stem))
     return backlog
+
+
+@dataclass(frozen=True)
+class PdfWork:
+    subject: Subject
+    key: str  # the document's key (see subject_model.document_key)
+    title: str
+    missing: int  # pages without Markdown
+
+
+def unconverted_pdfs(workspace: Workspace) -> list[PdfWork]:
+    """Every document, not kept out of exports, with pages still waiting for the local
+    converters; the subject in front of the others is up to the caller."""
+    from .subject_model import load_subject  # heavy, and only needed here
+
+    found = []
+    for subject in workspace.subjects():
+        try:
+            view = load_subject(subject, pages=False, recordings=False)
+        except Exception as exc:  # one broken subject must not stop the sweep
+            print(f"Could not look at the PDFs of {subject.name}: {exc}")
+            continue
+        for document in view.documents_for_export:
+            missing = document.page_count - document.converted_pages
+            if missing > 0:
+                found.append(PdfWork(subject, document.key, document.title, missing))
+    return found

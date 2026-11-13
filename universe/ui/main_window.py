@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import Settings
 from ..professors import ProfessorStore
-from ..services import backlog, local_llm, moodle_ical, relevance, transcriber, updater
+from ..services import backlog, local_conversion, local_llm, moodle_ical, relevance, transcriber, updater
 from ..services.subject_model import load_subject, locate
 from ..services.vector_index import SubjectIndex, get_embedder
 from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Lecture, Subject, Workspace, clock_time
@@ -58,7 +58,7 @@ DRAG_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
 CATCH_UP_AFTER_START_MS = 4000  # the window is up and the last lecture open before the folders are searched
 UPDATE_AFTER_START_MS = 8000  # stable only: look for a released update once the app is up
 CATCH_UP_EVERY_MS = 10 * 60 * 1000
-CATCH_UP_TRIES = {"transcribe": 1, "classify": 3}  # automatic tries per file and session; by hand always works
+CATCH_UP_TRIES = {"transcribe": 1, "classify": 3, "convert": 1}  # automatic tries per file and session; by hand always works
 COMPACT_TOOLBAR_BELOW = 1200  # window width at which the mode switcher drops its labels
 # View menu: (part, title, shortcut). ⌥⌘ keeps ⌘1–⌘4 free for workspace modes.
 PART_ACTIONS = (
@@ -125,6 +125,7 @@ class MainWindow(QMainWindow):
         self._stop_box: QMessageBox | None = None  # "still recording?", while it is up
         self._updating = False  # an update check is on its way
         self._catching_up = False  # a sweep for open work is looking through the folders
+        self._catch_up_again = False  # something came in during a sweep: look once more when it ends
         self._catch_up_failures: dict[tuple, int] = {}  # job key -> failed automatic tries this session
 
         self.setWindowTitle("UniVerse")
@@ -467,7 +468,9 @@ class MainWindow(QMainWindow):
         add(tools, "Check Transcription Setup", self._check_whisper)
         add(tools, "Check for Updates…", lambda: self.check_for_updates(manual=True))
         catch_up = add(tools, "Transcribe and Sort Everything Open", lambda: self.catch_up(manual=True))
-        catch_up.setToolTip("Every recording without a transcript and every unsorted transcript, in all subjects")
+        catch_up.setToolTip(
+            "Every recording without a transcript, every unsorted transcript and every PDF page without Markdown, in all subjects"
+        )
 
         view = bar.addMenu("&View")
         for action in self.part_actions.values():
@@ -1098,12 +1101,14 @@ class MainWindow(QMainWindow):
         elif not self._catch_up_timer.isActive():
             return  # not switched on (see start_catching_up)
         if self._catching_up:
+            self._catch_up_again = True
             return
         settings = self.settings
         ready = not transcriber.check_setup(settings)
         want_transcripts = ready and (manual or settings.auto_transcribe)
         want_sorting = manual or settings.local_classify
-        if not (want_transcripts or want_sorting):
+        want_pdfs = local_conversion.installed()  # Marker and MinerU on this Mac: offline, so always
+        if not (want_transcripts or want_sorting or want_pdfs):
             if manual:
                 self.statusBar().showMessage("Transcription is not set up — see Tools → Check Transcription Setup.", 8000)
             return
@@ -1118,11 +1123,12 @@ class MainWindow(QMainWindow):
                     ai_running = True
                 except local_llm.LocalLLMUnavailable:
                     pass  # sorting waits until the local AI runs; the next sweep asks again
-            return backlog.find(self.workspace, want_transcripts, ai_running, skip), ai_running
+            pdfs = backlog.unconverted_pdfs(self.workspace) if want_pdfs else []
+            return backlog.find(self.workspace, want_transcripts, ai_running, skip), ai_running, pdfs
 
         def found(result) -> None:
             self._catching_up = False
-            open_work, ai_running = result
+            open_work, ai_running, pdfs = result
             tried = self._catch_up_failures
             queued = 0
             for path in open_work.untranscribed:
@@ -1132,18 +1138,61 @@ class MainWindow(QMainWindow):
                 key = ("classify", str(lecture.path), stem)
                 if tried.get(key, 0) < CATCH_UP_TRIES["classify"] and lecture.path.exists():
                     queued += self.classify(lecture, only=stem, automatic=True)
-            if queued:
-                self.statusBar().showMessage(
-                    f"Catching up: {queued} recording{'s' * (queued != 1)} queued to transcribe or sort "
-                    "(progress: bottom right).",
-                    8000,
-                )
+            # The open subject's PDFs first: those are the ones about to be studied.
+            here = self.subject.path if self.subject is not None else None
+            converting = 0
+            for work in sorted(pdfs, key=lambda w: w.subject.path != here):
+                if tried.get(("convert", str(work.subject.path), work.key), 0) < CATCH_UP_TRIES["convert"]:
+                    converting += self.convert_pdf(work)
+            if queued or converting:
+                parts = [f"{queued} recording{'s' * (queued != 1)} to transcribe or sort"] if queued else []
+                parts += [f"{converting} PDF{'s' * (converting != 1)} to convert"] if converting else []
+                self.statusBar().showMessage(f"Catching up: {' and '.join(parts)} queued (progress: bottom right).", 8000)
             elif manual:
                 waiting = "" if ai_running or not want_sorting else " Sorting waits for the local AI (start LM Studio)."
                 self.statusBar().showMessage(f"Nothing left to transcribe.{waiting}", 8000)
+            self._look_again()
+
+        def lost(_message: str) -> None:
+            self._catching_up = False
+            self._look_again()
 
         self._catching_up = True
-        self._start(Worker(look), found, lambda _message: setattr(self, "_catching_up", False))
+        self._start(Worker(look), found, lost)
+
+    def _look_again(self) -> None:
+        if self._catch_up_again:
+            self._catch_up_again = False
+            QTimer.singleShot(0, self.catch_up)
+
+    def convert_pdf(self, work: backlog.PdfWork) -> bool:
+        """Queue Marker and MinerU for one document's pages without Markdown (one try per
+        session; Tools → Transcribe and Sort Everything Open tries again). Returns whether queued."""
+        subject = work.subject
+        key = ("convert", str(subject.path), work.key)
+
+        def job(progress, control):
+            view = load_subject(subject, self.professors, recordings=False)
+            return local_conversion.convert_subject(
+                view, control, lambda status: progress(round(status.fraction * 100)), only=frozenset({work.key})
+            )
+
+        def done(report):
+            pages = report.imported_pages
+            self.statusBar().showMessage(f"Converted {work.title} on this Mac: {pages} page{'s' * (pages != 1)} to Markdown.", 8000)
+            self.ai.refresh()
+            self._run_index(lambda: SubjectIndex(subject, self._embedder()).index_documents())
+
+        def failed(message):
+            self.ai.refresh()  # the pages finished before the error are saved
+            first = message.splitlines()[0] if message else "unknown error"
+            self.statusBar().showMessage(f"Could not convert {work.title}: {first} — try “Convert on this Mac” in Claude.", 12000)
+
+        title = f"Converting {work.title} ({work.missing} page{'s' * (work.missing != 1)})"
+        queued = self.jobs.submit("convert", title, job, done, failed, key=key) is not None
+        if queued:  # counted when queued: a run that fails, is stopped or leaves pages over waits for the menu
+            self._catch_up_failures[key] = self._catch_up_failures.get(key, 0) + 1
+        return queued
 
     # --- relevance: what is lecture content, what is side talk -------------
 
@@ -1225,6 +1274,7 @@ class MainWindow(QMainWindow):
         self._refresh_welcome()
 
     def _on_pdf_imported(self, _path: Path) -> None:
+        self.catch_up()  # converts it to Markdown in the background, if the converters are installed
         if self.lecture is not None:
             self.schedule_index(self.lecture)
         subject = self.subject
