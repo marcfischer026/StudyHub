@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QFile, QRectF, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPainter, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -43,6 +43,7 @@ from .audio import AudioController, PlayerBar, RecordControls, RecordingsPanel
 from .claude_panel import study_pool
 from .documents_panel import DocumentsPanel
 from .note_editor import NoteEditor
+from .platform import floating
 from .platform import toolbar as native_toolbar
 from .professor_dialog import AssignProfessorDialog, ProfessorManager
 from .progress_panel import ExamDialog
@@ -90,7 +91,7 @@ class StatusBar(QStatusBar):
         if text:
             room = self.rect().adjusted(self.INSET, 0, -self.INSET, 0)
             text = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, room.width())
-            painter.setPen(QColor(255, 255, 255, 235))  # on the backdrop, deep down here in light and dark
+            painter.setPen(style.status_text_colour())  # white on the glass backdrop, deep down here
             painter.drawText(room, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine, text)
 
 
@@ -361,7 +362,7 @@ class MainWindow(QMainWindow):
         this wide are slow to draw again for every blink of a cursor."""
         t = style.tokens()
         ratio = self.devicePixelRatioF()
-        key = (self.size(), ratio, t.dark)
+        key = (self.size(), ratio, t.dark, t.heritage)
         if getattr(self, "_backdrop_key", None) != key:
             self._backdrop_key = key
             self._backdrop = QPixmap(self.size() * ratio)
@@ -495,6 +496,16 @@ class MainWindow(QMainWindow):
         header.addAction(self.inspector_left_action)
         view.addSeparator()
         appearance = view.addMenu("Appearance")
+        if updater.channel() == "dev":  # Dev only: the design before glass, to compare side by side
+            appearance.addSection("Design")
+            self.design_group = QActionGroup(self, exclusive=True)
+            for key, title in (("glass", "New"), ("heritage", "Heritage")):
+                choice = appearance.addAction(title)
+                choice.setCheckable(True)
+                choice.setChecked(self.settings.design == key)
+                choice.triggered.connect(lambda _=False, k=key: self._set_design(k))
+                self.design_group.addAction(choice)
+            appearance.addSection("Mode")
         self.appearance_group = QActionGroup(self, exclusive=True)
         for key, title in (("dark", "Dark"), ("light", "Light"), ("system", "Same as macOS")):
             choice = appearance.addAction(title)
@@ -504,6 +515,17 @@ class MainWindow(QMainWindow):
             self.appearance_group.addAction(choice)
         view.addSeparator()
         add(view, "Reset All Modes", self._default_layout)
+
+    def _set_design(self, name: str) -> None:
+        """New (glass) or Heritage: only the look changes, at once, without a restart."""
+        self.settings.design = name
+        self.settings.save()
+        style.set_design(name)
+        style.restyle()
+        for frame in self.workbench.frames.values():
+            frame.restyle()
+        floating.restyle_all()
+        self.update()
 
     def _set_appearance(self, mode: str) -> None:
         self.settings.appearance = mode

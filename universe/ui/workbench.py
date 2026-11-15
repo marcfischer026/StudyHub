@@ -43,9 +43,14 @@ class Panel(QWidget):
         self.content = content
         self.frosted = frosted
         layout = QVBoxLayout(self)
-        inset = style.PANEL_INSET
-        layout.setContentsMargins(self.SIDE + inset, inset, self.SIDE + inset, self.SHADOW + inset)
         layout.addWidget(content)
+        self.restyle()
+
+    def restyle(self) -> None:
+        """Take the current design's inset (style.panel_inset) and repaint."""
+        inset = style.panel_inset()
+        self.layout().setContentsMargins(self.SIDE + inset, inset, self.SIDE + inset, self.SHADOW + inset)
+        self.update()
 
     def paintEvent(self, event) -> None:
         t = style.tokens()
@@ -53,8 +58,17 @@ class Panel(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         card = QRectF(self.rect()).adjusted(self.SIDE + 0.5, 0.5, -self.SIDE - 0.5, -self.SHADOW - 0.5)
         path = QPainterPath()
-        path.addRoundedRect(card, style.RADIUS_PANEL, style.RADIUS_PANEL)
+        radius = style.panel_radius()
+        path.addRoundedRect(card, radius, radius)
         painter.setPen(Qt.PenStyle.NoPen)
+        if t.heritage:  # solid card, grey rim, a lighter shadow: the look before glass
+            for offset, alpha in ((3, 6), (2, 10), (1, 16)):
+                painter.setBrush(QColor(0, 0, 0, alpha * (3 if t.dark else 1)))
+                painter.drawPath(path.translated(0, offset))
+            painter.setBrush(QGuiApplication.palette().color(QPalette.ColorRole.Base))
+            painter.setPen(QColor(t.rim))
+            painter.drawPath(path)
+            return
         for offset, alpha in ((3, 12), (2, 18), (1, 26)):  # soft, short, straight down
             painter.setBrush(QColor(0, 0, 0, alpha * (2 if t.dark else 1)))
             painter.drawPath(path.translated(0, offset))

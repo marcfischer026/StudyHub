@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import weakref
 
 import objc
 from AppKit import (
@@ -26,6 +27,7 @@ from AppKit import (
 from PySide6.QtCore import QEvent, QObject, QPoint
 from PySide6.QtGui import QCursor
 
+from .. import style
 from . import reduce_motion
 from ._mac_toolbar import IMAGE_LEADING, _ns_color, _symbol
 from .floating import DIVIDER, LOW, MUST, Menu, Slider, Text
@@ -38,6 +40,12 @@ TRACKED = {QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.H
 APPEAR, LEAVE, RESIZE = 0.28, 0.14, 0.22
 RISE = 8  # points the capsule comes up from while it fades in
 DISABLED_ALPHA = 0.35
+_BARS: weakref.WeakSet = weakref.WeakSet()  # every capsule, for a design switch
+
+
+def refresh_all() -> None:
+    for bar in list(_BARS):
+        bar.refresh()
 
 
 def _symbol_effects():
@@ -102,6 +110,7 @@ class GlassBar(QObject):
         self.target = _Target.alloc().init()
         self._refreshers = []
         self._layout_key = None  # what the last fitting was for
+        _BARS.add(self)
         widget = host
         while widget is not None:  # a move of any parent (a splitter drag) moves the host on screen
             widget.installEventFilter(self)
@@ -249,6 +258,11 @@ class GlassBar(QObject):
             button.setAccessibilityLabel_(mirror.text() or mirror.toolTip().split("\n")[0].split(":")[0])
             # A tool that is on sits on a filled accent circle, white on blue, like a control that is
             # on in Control Center. So does the capsule's main action.
+            # Heritage: no circle; a tool that is on is drawn in the accent colour instead.
+            if style.heritage():
+                fill.setHidden_(True)
+                picture.setContentTintColor_(_ns_color("accent") if mirror.isChecked() else None)
+                return
             filled = spec.prominent or mirror.isChecked()
             fill.setHidden_(not filled)
             picture.setContentTintColor_(NSColor.whiteColor() if filled else None)

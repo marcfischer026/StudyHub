@@ -53,6 +53,9 @@ def main() -> int:
         app.setWindowIcon(QIcon(str(icon)))  # the Dock icon, however the app was started
     style.apply(app)
     settings = Settings.load()
+    # Settings are shared with the other version: stable keeps to the new design whatever Dev picked.
+    style.set_design(settings.design if updater.channel() == "dev" else "glass")
+    style.restyle(app)
     style.set_appearance(settings.appearance)
     window = MainWindow(settings)
     window.show()

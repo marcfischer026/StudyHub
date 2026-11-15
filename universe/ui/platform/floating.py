@@ -80,3 +80,11 @@ def attach(host: QWidget, items: list, visible: Callable[[], bool] = lambda: Tru
     from . import _mac_floating
 
     return _mac_floating.GlassBar(host, items, visible)
+
+
+def restyle_all() -> None:
+    """Every capsule takes the current design (style.heritage) now, not at its next refresh."""
+    if available():
+        from . import _mac_floating
+
+        _mac_floating.refresh_all()

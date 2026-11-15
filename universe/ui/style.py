@@ -7,7 +7,7 @@ dark mode follow macOS; only the accent and the state colours are fixed.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -36,6 +36,31 @@ SPACE = (4, 8, 12, 16, 24)  # the only spacing values; index with SPACE[n]
 RADIUS_S, RADIUS_M, RADIUS_L = 4, 6, 10  # controls / cards and inputs / popovers
 RADIUS_PANEL, PANEL_INSET = 18, 6  # the floating panels; the inset keeps square content inside the curve
 
+# Two designs. "glass" is the current one: a painted backdrop, frosted panels, filled capsule
+# buttons. "heritage" is the look before Liquid Glass (stable up to 0.1, commit 75ac3c5): a
+# quiet grey window, solid panels with smaller corners, tinted capsule symbols. Only the look
+# differs; every function is the same. Dev offers both (View → Appearance), stable only glass.
+DESIGNS = ("glass", "heritage")
+_design = "glass"
+HERITAGE_RADIUS_PANEL, HERITAGE_PANEL_INSET = 12, 4
+
+
+def set_design(name: str) -> None:
+    global _design
+    _design = name if name in DESIGNS else "glass"
+
+
+def heritage() -> bool:
+    return _design == "heritage"
+
+
+def panel_radius() -> int:
+    return HERITAGE_RADIUS_PANEL if heritage() else RADIUS_PANEL
+
+
+def panel_inset() -> int:
+    return HERITAGE_PANEL_INSET if heritage() else PANEL_INSET
+
 
 @dataclass(frozen=True)
 class Tokens:
@@ -56,6 +81,7 @@ class Tokens:
     frost_rim: str  # the bright edge glass catches
     backdrop: tuple  # (top-left, bottom-right) of the base, then (x, y, radius, colour) glows; fractions of the window
     mono: str  # font family for times and timestamps
+    heritage: bool = False  # the pre-glass design: flat window, solid panels (see DESIGNS)
     leaves: tuple = ()  # (x, y, length, width, degrees, colour): big dark blades over the glows (dark mode)
 
     def accent_tint(self, alpha: int) -> QColor:
@@ -96,6 +122,14 @@ def _is_dark() -> bool:
 def tokens(dark: bool | None = None) -> Tokens:
     """Tokens for the current system appearance (or the one asked for)."""
     dark = _is_dark() if dark is None else dark
+    t = _glass_tokens(dark)
+    if not heritage():
+        return t
+    # Heritage: the same palette, a little softer secondary text, nothing painted behind the panels.
+    return replace(t, heritage=True, muted="rgba(255,255,255,0.55)" if dark else "rgba(0,0,0,0.5)", backdrop=((t.window, t.window),), leaves=())
+
+
+def _glass_tokens(dark: bool) -> Tokens:
     mono = _mono_family()
     if dark:
         return Tokens(
@@ -232,9 +266,7 @@ def stylesheet(t: Tokens | None = None) -> str:
     QTabBar::tab {{ padding: 4px 12px; }}
     /* Floating panels (workbench.Panel) on a quiet window background; inside, no boxes in boxes. */
     QSplitter#workbench, QSplitter#centerSplit {{ background: transparent; }}
-    /* The status bar lies on the backdrop (main_window paints it), which is deep at the bottom in both modes. */
-    QStatusBar {{ background: transparent; border: none; color: rgba(255,255,255,0.92); }}
-    QStatusBar QLabel, QStatusBar QToolButton {{ color: rgba(255,255,255,0.92); }}
+    {_window_rules(t)}
     QStatusBar::item {{ border: none; }}
     Panel QAbstractScrollArea {{ border: none; }}
     /* A scrolling area inside a panel is the panel's own surface, not a second, greyer box in it. */
@@ -326,6 +358,22 @@ def stylesheet(t: Tokens | None = None) -> str:
     """
 
 
+def _window_rules(t: Tokens) -> str:
+    if t.heritage:  # a plain grey window; the status bar in the normal text colour
+        return f"QMainWindow {{ background: {t.window}; }} QStatusBar {{ background: {t.window}; border: none; }}"
+    # The status bar lies on the backdrop (main_window paints it), which is deep at the bottom in both modes.
+    return (
+        "QStatusBar { background: transparent; border: none; color: rgba(255,255,255,0.92); }"
+        " QStatusBar QLabel, QStatusBar QToolButton { color: rgba(255,255,255,0.92); }"
+    )
+
+
+def status_text_colour(t: Tokens | None = None) -> QColor:
+    """Status bar messages: white on the glass backdrop, the window's text colour on heritage grey."""
+    t = t or tokens()
+    return qcolor(t.text) if t.heritage else QColor(255, 255, 255, 235)
+
+
 TOOLTIP_DELAY_MS = 400  # hovering this long over a button explains it (Qt's default is 700)
 
 
@@ -346,6 +394,13 @@ def set_appearance(mode: str) -> None:
     QGuiApplication.styleHints().setColorScheme(APPEARANCES.get(mode, Qt.ColorScheme.Unknown))
 
 
+def restyle(app: QApplication | None = None) -> None:
+    """Rebuild the stylesheet after the design or the appearance changed."""
+    app = app or QApplication.instance()
+    if app is not None:
+        app.setStyleSheet(stylesheet())
+
+
 def apply(app: QApplication) -> None:
     from .platform import quick_tooltips
 
@@ -354,4 +409,4 @@ def apply(app: QApplication) -> None:
     app.setStyleSheet(stylesheet())
     # Switching macOS between light and dark while the app runs: rebuild with the new tokens.
     # Icons look their colour up when painted, so they follow by themselves.
-    app.styleHints().colorSchemeChanged.connect(lambda _scheme: QTimer.singleShot(0, lambda: app.setStyleSheet(stylesheet())))
+    app.styleHints().colorSchemeChanged.connect(lambda _scheme: QTimer.singleShot(0, lambda: restyle(app)))
