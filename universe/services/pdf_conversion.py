@@ -38,13 +38,31 @@ if TYPE_CHECKING:
 PART_PAGES = 30  # a chat tool answers a part this long in one go; a whole 108-page deck gets cut off
 EXPORT_FOLDER = "PDFs to convert"
 PROMPT_FILE = "PROMPT for Gemini or Copilot.md"
+# {tool: (name, files one message takes)}: the defaults; Settings.files_per_chat keeps the student's own numbers
+TOOLS = {"gemini": ("Gemini", 10), "copilot": ("Copilot", 5), "other": ("Other AI", 10)}
+MAX_FILES_PER_CHAT = 50
+
+
+def files_per_chat(tool: str, chosen: dict | None = None) -> int:
+    """How many files go into one chat with ``tool``: the student's number, else the default."""
+    try:
+        value = int((chosen or {}).get(tool, 0))
+    except (TypeError, ValueError):
+        value = 0
+    return min(value, MAX_FILES_PER_CHAT) if value > 0 else TOOLS.get(tool, TOOLS["other"])[1]
+
+
+CHAT_FOLDER = "Chat {n:02d}"  # one chat's files, when an export is split for a tool's file limit
+_CHAT_FOLDER = re.compile(r"Chat \d{2,}")
 CODES_FILE = "subject codes.json"  # code -> subject folder, so a reply finds its subjects after a rename or a new subject
 
 PROMPT = """Convert the attached PDF into Markdown for a student's study archive. It is lecture material \
 from their professor. An AI tutor will later treat your Markdown as the exact content of these pages, \
-so completeness and accuracy matter more than anything else.
+so completeness and accuracy matter more than anything else. Convert every attached file, one after \
+the other, in one reply.
 
-1. Every page has a small stamp in its top right corner, like [[SL04 p.12]]. Start each page's Markdown \
+0. The first page of each file repeats these instructions and has no stamp: do not convert it.
+1. Every other page has a small stamp in its top right corner, like [[SL04 p.12]]. Start each page's Markdown \
 with that stamp, copied exactly, on its own line. Go through the pages in order and skip none; a page \
 with nothing on it is just its stamp.
 2. Copy all text word for word, in its original language. Do not summarise, shorten, translate, correct \
@@ -276,6 +294,7 @@ def save_pages(subject: Subject, key: str, title: str, ref: str, pages: dict[int
 class PdfExport:
     folder: Path
     files: list[Path] = field(default_factory=list)
+    chats: list[Path] = field(default_factory=list)  # one folder per chat, when split by files_per_chat
     already_converted: int = 0  # documents left out because they are complete
     problems: list[str] = field(default_factory=list)  # documents left out because they cannot be read
 
@@ -298,7 +317,20 @@ def _ranges(pages: list[int], limit: int) -> list[tuple[int, int]]:
     return runs
 
 
-def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part_pages: int, code: str = "") -> list[Path]:
+COVER_SIZE = pymupdf.paper_rect("a4")
+
+
+def _cover_page(copy: pymupdf.Document) -> None:
+    """The prompt as the file's first page, so the tool gets it with the file: nothing to paste."""
+    box = COVER_SIZE + (40, 40, -40, -40)
+    for size in (9, 8, 7, 6, 5, 4):
+        page = copy.new_page(0, width=COVER_SIZE.width, height=COVER_SIZE.height)
+        if page.insert_textbox(box, PROMPT, fontname="helv", fontsize=size) >= 0 or size == 4:
+            return
+        copy.delete_page(0)
+
+
+def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part_pages: int, code: str = "", cover: bool = False) -> list[Path]:
     files = []
     runs = _ranges(pages, part_pages)
     stem = _file_stem(document.path.stem)
@@ -311,6 +343,8 @@ def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part
             copy.insert_pdf(source, from_page=first - 1, to_page=last - 1, annots=False)
             for offset, page in enumerate(copy):
                 _stamp_page(page, stamp(document.ref, first + offset, code))
+            if cover:
+                _cover_page(copy)
             copy.save(target, garbage=3, deflate=True)
             copy.close()
             files.append(target)
@@ -320,11 +354,17 @@ def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part
 def _fresh_folder(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     for old in folder.iterdir():  # this folder belongs to the hub: last time's copies are stale
-        if old.is_file() and old.suffix.lower() in (".pdf", ".md", ".json"):
+        if old.is_dir() and _CHAT_FOLDER.fullmatch(old.name):
+            _fresh_folder(old)
+            try:
+                old.rmdir()
+            except OSError:  # the student put something of their own in there
+                pass
+        elif old.is_file() and old.suffix.lower() in (".pdf", ".md", ".json"):
             old.unlink()
 
 
-def _export_documents(view: "SubjectView", result: PdfExport, only_missing: bool, part_pages: int, code: str = "") -> None:
+def _export_documents(view: "SubjectView", result: PdfExport, only_missing: bool, part_pages: int, code: str = "", cover: bool = False) -> None:
     for document in view.documents:
         if document.excluded:
             continue
@@ -337,7 +377,7 @@ def _export_documents(view: "SubjectView", result: PdfExport, only_missing: bool
             result.already_converted += 1
             continue
         try:
-            result.files += _write_copies(document, pages, result.folder, part_pages, code)
+            result.files += _write_copies(document, pages, result.folder, part_pages, code, cover)
         except Exception as exc:  # one bad file must not stop the others
             result.problems.append(f"{document.path.name} could not be written: {exc}")
 
@@ -357,15 +397,38 @@ def shared_export_folder() -> Path:
     return config.data_root() / EXPORT_FOLDER
 
 
-def export_all_pdfs(views: list["SubjectView"], only_missing: bool = True, part_pages: int = PART_PAGES, folder: Path | None = None) -> PdfExport:
+def _split_into_chats(result: PdfExport, files_per_chat: int) -> None:
+    """``Chat 01``, ``Chat 02``, …: as many files each as the tool takes in one message, in export order."""
+    if files_per_chat <= 0 or not result.files:
+        return
+    moved = []
+    for start in range(0, len(result.files), files_per_chat):
+        chat = result.folder / CHAT_FOLDER.format(n=start // files_per_chat + 1)
+        chat.mkdir(exist_ok=True)
+        for path in result.files[start : start + files_per_chat]:
+            moved.append(path.replace(chat / path.name))
+        result.chats.append(chat)
+    result.files = moved
+
+
+def export_all_pdfs(
+    views: list["SubjectView"],
+    only_missing: bool = True,
+    part_pages: int = PART_PAGES,
+    folder: Path | None = None,
+    files_per_chat: int = 0,
+    cover: bool = True,
+) -> PdfExport:
     """Stamped copies from every subject at once, the first view's first, so one chat converts
     as much as it can. Each stamp carries its subject's code; :func:`import_anywhere` sends every
-    page back to its own subject."""
+    page back to its own subject. ``files_per_chat`` (0: no limit) splits the files into one
+    folder per chat; ``cover`` puts the prompt on each file's first page."""
     result = PdfExport(folder or shared_export_folder())
     _fresh_folder(result.folder)
     codes = subject_codes(v.name for v in views)
     for view in views:
-        _export_documents(view, result, only_missing, part_pages, codes[view.name])
+        _export_documents(view, result, only_missing, part_pages, codes[view.name], cover)
+    _split_into_chats(result, files_per_chat)
     atomic_write_text(result.folder / CODES_FILE, json.dumps({codes[v.name]: v.subject.path.name for v in views}, ensure_ascii=False, indent=1))
     atomic_write_text(result.folder / PROMPT_FILE, PROMPT)
     return result

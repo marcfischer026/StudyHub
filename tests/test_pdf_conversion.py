@@ -268,8 +268,32 @@ class EverySubjectTests(Fixture):
         names = [p.name for p in result.files]
         self.assertEqual([n.split()[0] for n in names], ["FIN", "MAT"])
         with pymupdf.open(result.files[1]) as copy:
-            self.assertIn("[[MAT SL01 p.2]]", copy[1].get_text())
+            self.assertIn("[[MAT SL01 p.2]]", copy[2].get_text())  # page 1 of the copy is the prompt
         self.assertEqual(pdf_conversion.saved_codes(self.folder), {"FIN": "Finanzen", "MAT": "Mathematik"})
+
+    def test_every_file_starts_with_the_prompt_and_no_stamp(self):
+        result = self.export()
+        with pymupdf.open(result.files[0]) as copy:
+            cover = copy[0].get_text()
+            self.assertEqual(copy.page_count, 3)
+        self.assertIn("Markdown", cover)
+        self.assertIn("do not convert it", cover)
+        self.assertFalse(pdf_conversion.parse_coded(cover.replace("[[SL04 p.12]]", "").replace("[[CONTINUE AT SL04 p.31]]", ""))[0])
+
+    def test_files_split_into_one_folder_per_chat_and_the_next_export_clears_them(self):
+        result = pdf_conversion.export_all_pdfs([self.load(self.subject), self.load(self.other)], folder=self.folder, files_per_chat=1)
+        self.assertEqual([c.name for c in result.chats], ["Chat 01", "Chat 02"])
+        self.assertEqual([p.parent.name for p in result.files], ["Chat 01", "Chat 02"])
+        self.assertTrue(all(p.exists() for p in result.files))
+        again = self.export()
+        self.assertEqual(again.chats, [])
+        self.assertFalse((self.folder / "Chat 01").exists())
+
+    def test_files_per_chat_falls_back_to_the_tool_default(self):
+        self.assertEqual(pdf_conversion.files_per_chat("gemini"), 10)
+        self.assertEqual(pdf_conversion.files_per_chat("copilot", {"copilot": 3}), 3)
+        self.assertEqual(pdf_conversion.files_per_chat("gemini", {"gemini": "x"}), 10)
+        self.assertEqual(pdf_conversion.files_per_chat("unknown"), 10)
 
     def test_a_reply_covering_two_subjects_lands_in_both(self):
         self.export()

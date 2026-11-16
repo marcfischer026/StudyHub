@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -336,6 +337,7 @@ class ClaudePanel(ScopedPanel):
         super().__init__(parent)
         self.professors = professors
         self.settings = settings or Settings()
+        self._save_settings = settings is not None  # a panel built on its own (tests) writes nothing
         self._api_client: api_mode.ApiClient | None = None
         self._local_control: JobControl | None = None
         self.view: SubjectView | None = None
@@ -404,9 +406,19 @@ class ClaudePanel(ScopedPanel):
         self.pdf_status = text_label()
         self.export_pdfs_btn = self._button("Export PDFs", self.export_pdfs, primary=True)
         self.export_pdfs_btn.setToolTip(
-            "Writes stamped copies of every subject's unconverted pages, this one's first, copies the converter "
-            "prompt and shows the folder. What comes back lands in the right subject."
+            "Writes stamped copies of every subject's unconverted pages, this one's first, in one folder per chat "
+            "with the prompt as each file's first page. What comes back lands in the right subject."
         )
+        self.pdf_tool = QComboBox()
+        self.pdf_tool.setToolTip("Which AI the PDFs are for: each takes a different number of files per message")
+        for key, (name, _files) in pdf_conversion.TOOLS.items():
+            self.pdf_tool.addItem(name, key)
+        self.pdf_tool.setCurrentIndex(max(0, self.pdf_tool.findData(self.settings.pdf_tool)))
+        self.files_per_chat = QSpinBox(minimum=1, maximum=pdf_conversion.MAX_FILES_PER_CHAT, suffix=" files per chat")
+        self.files_per_chat.setToolTip("How many PDFs to attach in one message; the export makes one folder per chat")
+        self._show_files_per_chat()
+        self.pdf_tool.currentIndexChanged.connect(lambda _i: self._choose_pdf_tool())
+        self.files_per_chat.valueChanged.connect(self._choose_files_per_chat)
         self.localProgress.connect(self._show_local_status)
         self.convert_local_btn = self._button("Convert on this Mac", self.convert_local)
         self.convert_local_btn.setToolTip(
@@ -435,6 +447,7 @@ class ClaudePanel(ScopedPanel):
             self.pdf_status,
             button_row(self.convert_local_btn, self.redo_local_btn, self.stop_local_btn),
             self.local_bar,
+            button_row(self.pdf_tool, self.files_per_chat),
             button_row(
                 self.export_pdfs_btn,
                 self._button("Paste result", self.paste_conversion),
@@ -661,24 +674,46 @@ class ClaudePanel(ScopedPanel):
 
     # --- step 1 -------------------------------------------------------------
 
+    def _show_files_per_chat(self) -> None:
+        self.files_per_chat.blockSignals(True)
+        self.files_per_chat.setValue(pdf_conversion.files_per_chat(self.pdf_tool.currentData(), self.settings.files_per_chat))
+        self.files_per_chat.blockSignals(False)
+
+    def _choose_pdf_tool(self) -> None:
+        self.settings.pdf_tool = self.pdf_tool.currentData()
+        self._show_files_per_chat()
+        self._keep_settings()
+
+    def _choose_files_per_chat(self, value: int) -> None:
+        self.settings.files_per_chat = {**self.settings.files_per_chat, self.pdf_tool.currentData(): value}
+        self._keep_settings()
+
+    def _keep_settings(self) -> None:
+        if self._save_settings:
+            self.settings.save()
+
     def export_pdfs(self) -> None:
         subject = self.subject
         if subject is None:
             return
 
+        tool, per_chat = self.pdf_tool.currentText(), self.files_per_chat.value()
+
         def job() -> pdf_conversion.PdfExport:
             others = [s for s in self._subjects(subject) if s.path != subject.path]
             views = [self._load(subject)] + [load_subject(s, self.professors, pages=False, recordings=False) for s in others]
-            return pdf_conversion.export_all_pdfs(views)
+            return pdf_conversion.export_all_pdfs(views, files_per_chat=per_chat)
 
         def done(export: pdf_conversion.PdfExport) -> None:
             self._copy(pdf_conversion.PROMPT, "The converter prompt")
             reveal(export.folder)
             self.pdf_folder.show_folder(export.folder)
+            files, chats = len(export.files), len(export.chats)
             parts = [
-                f"Wrote {len(export.files)} PDF file{'s' * (len(export.files) != 1)} from all subjects, {subject.name} first. "
-                "Attach as many as the tool takes to Gemini or Copilot and paste the prompt from the clipboard; "
-                "paste the reply here, whichever subject it is from."
+                f"Wrote {files} PDF file{'s' * (files != 1)} from all subjects, {subject.name} first"
+                + (f", in {chats} folder{'s' * (chats != 1)} of up to {per_chat} (Chat 01, Chat 02, …)." if chats else ".")
+                + f" Open a new {tool} chat per folder and attach its files: each file starts with the prompt "
+                "(also on the clipboard). Paste every reply here, whichever subject it is from."
             ]
             if export.already_converted:
                 parts.append(f"{export.already_converted} already converted, left out.")
