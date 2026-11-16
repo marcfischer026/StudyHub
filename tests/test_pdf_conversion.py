@@ -289,6 +289,29 @@ class EverySubjectTests(Fixture):
         self.assertEqual(again.chats, [])
         self.assertFalse((self.folder / "Chat 01").exists())
 
+    def test_every_chat_folder_has_the_prompt_to_copy(self):
+        result = pdf_conversion.export_all_pdfs([self.load(self.subject), self.load(self.other)], folder=self.folder, files_per_chat=1)
+        for chat in result.chats:
+            self.assertEqual((chat / pdf_conversion.CHAT_PROMPT_FILE).read_text(encoding="utf-8"), pdf_conversion.PROMPT)
+
+    def test_converted_copies_are_deleted_and_the_rest_stay(self):
+        result = pdf_conversion.export_all_pdfs([self.load(self.subject), self.load(self.other)], folder=self.folder, files_per_chat=1)
+        subjects = [self.subject, self.other]
+        self.assertEqual(pdf_conversion.prune_export(subjects, self.folder), 0)
+        pdf_conversion.import_anywhere(
+            "[[MAT SL01 p.1]]\nAbleitung Integral",
+            self.load(self.subject), subjects, lambda s: self.load(s, recordings=False), self.folder,
+        )  # one page of two: the copy stays
+        self.assertEqual(pdf_conversion.prune_export(subjects, self.folder), 0)
+        pdf_conversion.import_anywhere(
+            "[[MAT SL01 p.2]]\nGrenzwert", self.load(self.subject), subjects, lambda s: self.load(s, recordings=False), self.folder
+        )
+        self.assertEqual(pdf_conversion.prune_export(subjects, self.folder), 1)
+        self.assertTrue(result.files[0].exists())
+        self.assertFalse(result.files[1].exists())
+        self.assertFalse((self.folder / "Chat 02").exists())
+        self.assertTrue((self.folder / "Chat 01" / pdf_conversion.CHAT_PROMPT_FILE).exists())
+
     def test_files_per_chat_falls_back_to_the_tool_default(self):
         self.assertEqual(pdf_conversion.files_per_chat("gemini"), 10)
         self.assertEqual(pdf_conversion.files_per_chat("copilot", {"copilot": 3}), 3)

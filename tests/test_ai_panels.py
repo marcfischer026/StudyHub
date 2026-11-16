@@ -166,7 +166,7 @@ class ClaudeTabTests(Base):
         self.reveal.assert_called_with(folder)
         self.assertTrue(list(folder.glob("Chat 01/* SL01*.pdf")))  # Gemini: up to 10 files per chat folder
         self.assertIn("Wrote 2 PDF files", self.panel.pdf_report.text())
-        self.assertIn("each file starts with the prompt", self.panel.pdf_report.text())
+        self.assertIn("paste the prompt", self.panel.pdf_report.text())
         self.assertEqual(self.panel.pdf_folder.where.text(), f"Saved in {claude_panel.shown_path(folder)}")
         self.panel.pdf_folder.copy_path()
         self.assertEqual(self.clipboard(), str(folder))

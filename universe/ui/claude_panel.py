@@ -419,6 +419,8 @@ class ClaudePanel(ScopedPanel):
         self._show_files_per_chat()
         self.pdf_tool.currentIndexChanged.connect(lambda _i: self._choose_pdf_tool())
         self.files_per_chat.valueChanged.connect(self._choose_files_per_chat)
+        copy_prompt_btn = self._button("Copy prompt", lambda: self._copy(pdf_conversion.PROMPT, "The converter prompt"))
+        copy_prompt_btn.setToolTip("The converter prompt, to paste into the chat with the files; every chat folder has it as a file too")
         self.localProgress.connect(self._show_local_status)
         self.convert_local_btn = self._button("Convert on this Mac", self.convert_local)
         self.convert_local_btn.setToolTip(
@@ -447,7 +449,7 @@ class ClaudePanel(ScopedPanel):
             self.pdf_status,
             button_row(self.convert_local_btn, self.redo_local_btn, self.stop_local_btn),
             self.local_bar,
-            button_row(self.pdf_tool, self.files_per_chat),
+            button_row(self.pdf_tool, self.files_per_chat, copy_prompt_btn),
             button_row(
                 self.export_pdfs_btn,
                 self._button("Paste result", self.paste_conversion),
@@ -712,8 +714,9 @@ class ClaudePanel(ScopedPanel):
             parts = [
                 f"Wrote {files} PDF file{'s' * (files != 1)} from all subjects, {subject.name} first"
                 + (f", in {chats} folder{'s' * (chats != 1)} of up to {per_chat} (Chat 01, Chat 02, …)." if chats else ".")
-                + f" Open a new {tool} chat per folder and attach its files: each file starts with the prompt "
-                "(also on the clipboard). Paste every reply here, whichever subject it is from."
+                + f" Open a new {tool} chat per folder, attach its PDFs and paste the prompt (on the clipboard, "
+                f"and in each folder as “{pdf_conversion.CHAT_PROMPT_FILE}”). Paste every reply here, whichever "
+                "subject it is from: copies whose pages are all converted are deleted."
             ]
             if export.already_converted:
                 parts.append(f"{export.already_converted} already converted, left out.")
@@ -735,6 +738,12 @@ class ClaudePanel(ScopedPanel):
         return pdf_conversion.import_anywhere(
             text, self._load(subject), self._subjects(subject), lambda other: load_subject(other, self.professors, recordings=False)
         )
+
+    def _pruned(self, subject: Subject, report: pdf_conversion.ConversionReport) -> pdf_conversion.ConversionReport:
+        """Deletes the exported copies the import has just finished, so the folder shows what is left."""
+        if report.imported_pages:
+            report.removed_files = pdf_conversion.prune_export(self._subjects(subject))
+        return report
 
     def _update_redo(self, view: SubjectView | None) -> None:
         documents = view.documents_for_export if view is not None else ()
@@ -805,7 +814,7 @@ class ClaudePanel(ScopedPanel):
         if not text.strip():
             self._show_conversion_text("The clipboard is empty. Copy the tool's Markdown first.")
             return
-        self._run("Importing the conversion…", lambda: self._import_anywhere(subject, text), self._conversion_done)
+        self._run("Importing the conversion…", lambda: self._pruned(subject, self._import_anywhere(subject, text)), self._conversion_done)
 
     def choose_conversion_files(self) -> None:
         names, _ = QFileDialog.getOpenFileNames(self, "Import converted Markdown", "", "Markdown (*.md *.markdown *.txt);;All files (*)")
@@ -817,7 +826,7 @@ class ClaudePanel(ScopedPanel):
         if subject is not None:
             self._run(
                 "Importing the conversion…",
-                lambda: pdf_conversion.import_files(None, paths, lambda text: self._import_anywhere(subject, text)),
+                lambda: self._pruned(subject, pdf_conversion.import_files(None, paths, lambda text: self._import_anywhere(subject, text))),
                 self._conversion_done,
             )
 

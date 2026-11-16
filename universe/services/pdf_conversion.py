@@ -52,9 +52,11 @@ def files_per_chat(tool: str, chosen: dict | None = None) -> int:
     return min(value, MAX_FILES_PER_CHAT) if value > 0 else TOOLS.get(tool, TOOLS["other"])[1]
 
 
+CHAT_PROMPT_FILE = "PROMPT - copy and paste.txt"  # in every chat folder, beside its PDFs
 CHAT_FOLDER = "Chat {n:02d}"  # one chat's files, when an export is split for a tool's file limit
 _CHAT_FOLDER = re.compile(r"Chat \d{2,}")
 CODES_FILE = "subject codes.json"  # code -> subject folder, so a reply finds its subjects after a rename or a new subject
+MANIFEST_FILE = "exported pages.json"  # file -> (subject folder, document key, pages), so converted copies can go
 
 PROMPT = """Convert the attached PDF into Markdown for a student's study archive. It is lecture material \
 from their professor. An AI tutor will later treat your Markdown as the exact content of these pages, \
@@ -295,6 +297,7 @@ class PdfExport:
     folder: Path
     files: list[Path] = field(default_factory=list)
     chats: list[Path] = field(default_factory=list)  # one folder per chat, when split by files_per_chat
+    holds: dict[Path, tuple[str, str, list[int]]] = field(default_factory=dict)  # file -> (subject folder, document key, pages)
     already_converted: int = 0  # documents left out because they are complete
     problems: list[str] = field(default_factory=list)  # documents left out because they cannot be read
 
@@ -330,7 +333,9 @@ def _cover_page(copy: pymupdf.Document) -> None:
         copy.delete_page(0)
 
 
-def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part_pages: int, code: str = "", cover: bool = False) -> list[Path]:
+def _write_copies(
+    document: "DocumentView", pages: list[int], folder: Path, part_pages: int, code: str = "", cover: bool = False
+) -> list[tuple[Path, list[int]]]:
     files = []
     runs = _ranges(pages, part_pages)
     stem = _file_stem(document.path.stem)
@@ -347,7 +352,7 @@ def _write_copies(document: "DocumentView", pages: list[int], folder: Path, part
                 _cover_page(copy)
             copy.save(target, garbage=3, deflate=True)
             copy.close()
-            files.append(target)
+            files.append((target, [p for p in pages if first <= p <= last]))
     return files
 
 
@@ -360,7 +365,7 @@ def _fresh_folder(folder: Path) -> None:
                 old.rmdir()
             except OSError:  # the student put something of their own in there
                 pass
-        elif old.is_file() and old.suffix.lower() in (".pdf", ".md", ".json"):
+        elif old.is_file() and old.suffix.lower() in (".pdf", ".md", ".txt", ".json"):
             old.unlink()
 
 
@@ -377,7 +382,9 @@ def _export_documents(view: "SubjectView", result: PdfExport, only_missing: bool
             result.already_converted += 1
             continue
         try:
-            result.files += _write_copies(document, pages, result.folder, part_pages, code, cover)
+            for path, held in _write_copies(document, pages, result.folder, part_pages, code, cover):
+                result.files.append(path)
+                result.holds[path] = (view.subject.path.name, document.key, held)
         except Exception as exc:  # one bad file must not stop the others
             result.problems.append(f"{document.path.name} could not be written: {exc}")
 
@@ -389,6 +396,7 @@ def export_pdfs(view: "SubjectView", only_missing: bool = True, part_pages: int 
     _fresh_folder(result.folder)
     _export_documents(view, result, only_missing, part_pages)
     atomic_write_text(result.folder / PROMPT_FILE, PROMPT)
+    _write_manifest(result)
     return result
 
 
@@ -406,9 +414,65 @@ def _split_into_chats(result: PdfExport, files_per_chat: int) -> None:
         chat = result.folder / CHAT_FOLDER.format(n=start // files_per_chat + 1)
         chat.mkdir(exist_ok=True)
         for path in result.files[start : start + files_per_chat]:
-            moved.append(path.replace(chat / path.name))
+            target = path.replace(chat / path.name)
+            moved.append(target)
+            if path in result.holds:
+                result.holds[target] = result.holds.pop(path)
+        atomic_write_text(chat / CHAT_PROMPT_FILE, PROMPT)  # open it, select all, copy, paste: nothing to look for
         result.chats.append(chat)
     result.files = moved
+
+
+def _write_manifest(result: PdfExport) -> None:
+    held = {str(path.relative_to(result.folder)): list(item) for path, item in result.holds.items()}
+    atomic_write_text(result.folder / MANIFEST_FILE, json.dumps(held, ensure_ascii=False, indent=1))
+
+
+def prune_export(subjects: Iterable[Subject], folder: Path | None = None) -> int:
+    """Deletes the exported copies whose pages all have Markdown now, and a chat folder left with
+    nothing else; returns how many files went. Only files the export wrote are touched."""
+    folder = folder or shared_export_folder()
+    try:
+        held = json.loads((folder / MANIFEST_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(held, dict):
+        return 0
+    by_folder = {s.path.name: s for s in subjects}
+    converted: dict[tuple[str, str], set[int]] = {}
+    removed = 0
+    for name, item in list(held.items()):
+        try:
+            subject_folder, key, pages = item
+        except (TypeError, ValueError):
+            continue
+        path = folder / name
+        if not path.exists():
+            del held[name]
+            continue
+        subject = by_folder.get(subject_folder)
+        if subject is None:
+            continue
+        if (subject_folder, key) not in converted:
+            converted[(subject_folder, key)] = set(load_pages(subject, key))
+        done = converted[(subject_folder, key)]
+        if pages and set(pages) <= done:
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            del held[name]
+            removed += 1
+    for chat in folder.iterdir() if folder.is_dir() else ():
+        if chat.is_dir() and _CHAT_FOLDER.fullmatch(chat.name) and not any(p.suffix.lower() == ".pdf" for p in chat.iterdir()):
+            (chat / CHAT_PROMPT_FILE).unlink(missing_ok=True)
+            try:
+                chat.rmdir()
+            except OSError:  # the student put something of their own in there
+                pass
+    if removed:
+        atomic_write_text(folder / MANIFEST_FILE, json.dumps(held, ensure_ascii=False, indent=1))
+    return removed
 
 
 def export_all_pdfs(
@@ -429,6 +493,7 @@ def export_all_pdfs(
     for view in views:
         _export_documents(view, result, only_missing, part_pages, codes[view.name], cover)
     _split_into_chats(result, files_per_chat)
+    _write_manifest(result)
     atomic_write_text(result.folder / CODES_FILE, json.dumps({codes[v.name]: v.subject.path.name for v in views}, ensure_ascii=False, indent=1))
     atomic_write_text(result.folder / PROMPT_FILE, PROMPT)
     return result
@@ -461,6 +526,7 @@ class DocumentReport:
 class ConversionReport:
     documents: list[DocumentReport] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    removed_files: int = 0  # exported copies deleted because all their pages are converted now
 
     @property
     def imported_pages(self) -> int:
@@ -469,6 +535,7 @@ class ConversionReport:
     def merge(self, report: "ConversionReport") -> None:
         """Adds a later import; a page imported again counts once, with its latest check."""
         self.problems += [problem for problem in report.problems if problem not in self.problems]
+        self.removed_files += report.removed_files
         for new in report.documents:
             known = next((d for d in self.documents if (d.code, d.ref) == (new.code, new.ref)), None)
             if known is None:
@@ -490,6 +557,8 @@ class ConversionReport:
             lines += [f"   page {page}: {what}" for page, what in doc.weak[:8]]
             if len(doc.weak) > 8:
                 lines.append(f"   and {len(doc.weak) - 8} more pages to check")
+        if self.removed_files:
+            lines.append(f"Deleted {self.removed_files} converted PDF{'s' * (self.removed_files != 1)} from the export folder.")
         return "\n".join(lines)
 
     def fix_request(self) -> str:
