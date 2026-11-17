@@ -143,6 +143,25 @@ class ServerTests(unittest.TestCase):
         self.assertIn("Optional", text)
         self.assertIn("tokens", text)
 
+    def test_todos_plan_every_subject_at_once(self):
+        self.subject.set_exam(date="2026-01-01")  # long past, but the nearest: first
+        with mock.patch.object(local_conversion, "installed", return_value=True):
+            text, error = self.call("todos")
+        self.assertFalse(error, text)
+        self.assertTrue(text.startswith(f"## {self.name} (exam 2026-01-01)"))
+        self.assertIn("Recommended model", text)
+
+    def test_autopilot_prompt_uses_the_tools_and_saves_when_tight(self):
+        names = {t["name"] for t in self.rpc("tools/list")["result"]["tools"]}
+        prompt, tight = mcp_server.autopilot_prompt(), mcp_server.autopilot_prompt(tight=True)
+        for tool in ("todos", "pages_to_convert", "start_round", "read_material", "submit_reply", "next_step"):
+            self.assertIn(tool, prompt)
+            self.assertIn(tool, names)
+        self.assertNotIn("tight", prompt)
+        self.assertIn("tight: true", tight)
+        self.assertNotIn("weak_spot_round", tight)
+        self.assertNotIn("{", prompt + tight)
+
     def test_mistakes_are_answers_not_crashes(self):
         for tool, arguments in (
             ("start_round", {"subject": "Nope"}),

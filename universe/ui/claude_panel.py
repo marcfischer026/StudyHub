@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 
 from ..config import Settings
 from ..professors import ProfessorStore
+from .. import mcp_server
 from ..services import api_mode, claude_export, local_conversion, pdf_conversion
 from ..services.claude_export import CHAT_BUDGET, LONG_BUDGET, ExportPlan, ExportResult
 from ..services.jobcontrol import JobControl
@@ -363,6 +364,7 @@ class ClaudePanel(ScopedPanel):
         column.setSpacing(8)
         self.api_card = self._build_api_card()
         column.addWidget(self.api_card)
+        column.addWidget(self._build_autopilot_step())
         column.addWidget(self._build_pdf_step())
         column.addWidget(self._build_export_step())
         self.import_step = self._build_import_step()
@@ -523,6 +525,19 @@ class ClaudePanel(ScopedPanel):
             self.reply_report,
             button_row(self.fix_btn, self.follow_up_btn, self.undo_btn),
         )
+
+    def _build_autopilot_step(self) -> QFrame:
+        """For Claude Desktop with the UniVerse connector: one prompt, and Claude does every to-do."""
+        note = text_label(muted=True)
+        note.setText(
+            "With the UniVerse connector in Claude Desktop, one prompt does every subject's to-dos by itself: "
+            "pages, study rounds and fixes, saved straight into UniVerse. Paste it into a new chat."
+        )
+        full = self._button("Copy: do all to-dos", lambda: self._copy(mcp_server.autopilot_prompt(), "The autopilot prompt"), primary=True)
+        full.setToolTip("Claude works through every subject, nearest exam first, and says which model fits")
+        tight = self._button("Copy: do all to-dos, limit scarce", lambda: self._copy(mcp_server.autopilot_prompt(tight=True), "The sparing autopilot prompt"))
+        tight.setToolTip("Smaller rounds, fewer images, nothing optional: for when your Claude limit is running low")
+        return card("Claude connector · Do everything", note, button_row(full, tight))
 
     def _build_tutor_step(self) -> QFrame:
         self.tutor_note = text_label(muted=True)

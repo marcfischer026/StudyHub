@@ -70,6 +70,16 @@ INSTRUCTIONS = """UniVerse is the student's study app. Keep it simple for them:
 When they say their usage limit is scarce, pass tight: true everywhere."""
 
 
+def autopilot_prompt(tight: bool = False) -> str:
+    """What the student pastes into Claude Desktop to have every to-do done, step by step."""
+    return AUTOPILOT_PROMPT.format(
+        limit=LIMIT_SCARCE if tight else "",
+        tight_arg=" mit tight: true" if tight else "",
+        optional="auslassen." if tight else "nur bei weniger als 30.000 Tokens, sonst auslassen.",
+        tutor="" if tight else "\n   d. Ist alles verarbeitet, einmal weak_spot_round (kind questions) und die Antwort mit submit_reply einreichen.",
+    ).replace(" \n", "\n")
+
+
 class ToolError(Exception):
     """Shown to Claude as the tool's answer, marked as an error."""
 
@@ -381,12 +391,57 @@ def next_step(subject: str, tight: bool = False) -> str:
     return f"Next for {target.name}: nothing to do yet; add slides or recordings in UniVerse first.{local_note}\n{_advice('nothing')}"
 
 
+def todos(tight: bool = False) -> str:
+    """next_step for every subject in one call, the nearest exam first: the autopilot's plan."""
+    subjects = sorted(_workspace().subjects(), key=lambda s: (not s.exam.get("date"), s.exam.get("date") or "", s.name.lower()))
+    if not subjects:
+        return "No subjects yet. Create one in UniVerse first."
+    blocks = []
+    for subject in subjects:
+        exam = f" (exam {subject.exam['date']})" if subject.exam.get("date") else ""
+        try:
+            text = next_step(subject.name, tight)
+        except ToolError as exc:
+            text = str(exc)
+        blocks.append(f"## {subject.name}{exam}\n{text}")
+    return "\n\n".join(blocks)
+
+
+AUTOPILOT_PROMPT = """Arbeite in UniVerse alle offenen To-dos ab, selbstständig und Schritt für Schritt, über den Connector „universe“. {limit}
+
+Ablauf:
+1. Rufe einmal todos auf{tight_arg}. Das ist dein Plan: Fächer mit naher Prüfung zuerst.
+2. Sag mir in einem Satz, welches Modell für den Großteil passt und wie ich wechsle. Warte nicht auf meine Antwort, fang direkt an.
+3. Pro Fach, in dieser Reihenfolge:
+   a. PDF-Seiten mit pages_to_convert / submit_converted, bis keine mehr kommen. Seiten, die todos „Optional“ nennt: {optional}
+   b. Eine Lernrunde: start_round{tight_arg}, lies jede Datei genau einmal mit read_material, schicke die Antwort in Teilen mit submit_reply. Behebe, was submit_reply meldet, höchstens zwei Korrekturrunden, dann weiter.
+   c. Danach next_step für das Fach. Kommt noch eine Lernrunde, mach sie, solange der Platz in diesem Chat reicht (siehe unten).{tutor}
+4. Ein Werkzeugfehler: einmal wiederholen, sonst das Fach überspringen und am Ende nennen.
+
+Sparsam arbeiten:
+- Nach jedem fertigen Schritt nur eine kurze Zeile, z. B. „BWL: 12 Seiten umgewandelt“ oder „Marketing L02: 14 Lernziele, 30 Fragen“. Fasse das Material nicht für mich zusammen und erkläre nichts, was ich nicht gefragt habe.
+- Lies nichts doppelt und rufe todos nicht erneut auf; next_step reicht.
+- Alles wird sofort in UniVerse gespeichert. Wird dieser Chat lang (ungefähr nach 100.000 gelesenen Tokens, also meist nach einer großen Lernrunde), hör nach dem laufenden Schritt auf und schreib: „Weiter in einem neuen Chat mit demselben Prompt.“ Ein neuer Chat ist günstiger als ein voller.
+- Wechselt das passende Modell (z. B. Sonnet für Seiten, Opus für Lernrunden), sag es in einer Zeile und mach weiter.
+
+Zum Schluss eine kurze Tabelle: Fach | erledigt | noch offen."""
+
+LIMIT_SCARCE = "Mein Nutzungslimit ist knapp: so wenig Tokens wie möglich."
+
+
 # --- MCP ---------------------------------------------------------------------
 
 _SUBJECT = {"type": "string", "description": "The subject's name, as list_subjects shows it."}
 
 TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     "list_subjects": (list_subjects, "The student's subjects in UniVerse, with lectures, objectives, questions and exam date.", {}, []),
+    "todos": (
+        todos,
+        "Every subject's next step in one call, the nearest exam first, each with the fitting model and a token estimate. "
+        "The plan for working through everything.",
+        {"tight": {"type": "boolean", "description": "The student's usage limit is scarce."}},
+        [],
+    ),
     "next_step": (
         next_step,
         "Call this first, before any other work on a subject: what to do next and which Claude model fits it. "

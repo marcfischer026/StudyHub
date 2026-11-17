@@ -23,7 +23,7 @@ from universe.ui.main_window import MainWindow  # noqa: E402  (before PySide6: l
 
 from PySide6.QtCore import QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from tests.test_claude_reply import END, HEAD, MC, OBJECTIVE, PASSIV, TOPIC, build_subject, jsonl  # noqa: E402
 from universe.professors import ProfessorProfile, ProfessorStore  # noqa: E402
@@ -121,6 +121,14 @@ class ClaudeTabTests(Base):
 
     def clipboard(self) -> str:
         return QGuiApplication.clipboard().text()
+
+    def test_the_autopilot_prompt_is_one_click_away(self):
+        buttons = {b.text(): b for b in self.panel.findChildren(QPushButton)}
+        buttons["Copy: do all to-dos"].click()
+        self.assertIn("todos", self.clipboard())
+        self.assertNotIn("tight: true", self.clipboard())
+        buttons["Copy: do all to-dos, limit scarce"].click()
+        self.assertIn("tight: true", self.clipboard())
 
     def test_status_and_plan_with_only_a_subject_selected(self):
         panel = AIPanel(self.professors)
