@@ -30,6 +30,8 @@ PAGES_PER_CALL = 5  # pages per pages_to_convert call
 MAX_PAGES_PER_CALL = 10
 IMAGE_DPI = 100  # a 16:9 slide at about 1000x560: roughly 750 tokens, and still sharp enough for formulas
 TIGHT_DPI = 80
+IMAGE_TOKENS = 750  # what one page image costs, about
+PAGE_REPLY_TOKENS = 300  # the Markdown Claude writes for a page
 TIGHT_BUDGET = 60_000  # a round when Claude's limit is scarce: fewer lectures per round
 PENDING_FILE = "mcp reply parts.jsonl"  # parts of a reply with "more":true, until the last one arrives
 
@@ -57,6 +59,15 @@ CONVERT_NOTE = """
 You are connected to UniVerse through tools. Each page above comes as its stamp, then an image of the page
 or, where that is enough, the PDF's own text; the image itself carries no stamp. Send the Markdown, every page starting with its stamp,
 with submit_converted (subject "{subject}"). Then call pages_to_convert again for the next pages."""
+
+
+INSTRUCTIONS = """UniVerse is the student's study app. Keep it simple for them:
+1. Find the subject (list_subjects if they did not name one), then call next_step for it before any other work.
+2. Before you start, tell them in one or two short sentences, in their language: what comes next, which model
+   next_step recommends and why, and how to switch. If you already are that model, say so and start right away.
+   If not, ask whether they want to switch first or go on with you, and wait for their answer.
+3. Do the step, then call next_step again, and give the advice again only when the recommended model changes.
+When they say their usage limit is scarce, pass tight: true everywhere."""
 
 
 class ToolError(Exception):
@@ -238,6 +249,15 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     return [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
 
 
+def _needs_image(view_page, page, tight: bool) -> bool:
+    from .services import local_conversion
+
+    kind = local_conversion.classify(page)
+    raw = view_page.raw_text.strip() if view_page else ""
+    visual = bool(view_page and view_page.visual)
+    return kind == local_conversion.SCAN or not raw or (not tight and (visual or kind in (local_conversion.MATH, local_conversion.TABLE)))
+
+
 def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict]:
     """The cheapest form that is still enough: a page whose PDF text says it all goes as text
     (a few hundred tokens), only scans, formulas, tables and figures as an image (about a
@@ -246,9 +266,7 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
 
     view_page = document.page(number)
     raw = view_page.raw_text.strip() if view_page else ""
-    kind = local_conversion.classify(page)
-    visual = bool(view_page and view_page.visual)
-    as_image = kind == local_conversion.SCAN or not raw or (not tight and (visual or kind in (local_conversion.MATH, local_conversion.TABLE)))
+    as_image = _needs_image(view_page, page, tight)
     stamp = pdf_conversion.stamp(document.ref, number)
     head = stamp
     if why == "weak" and view_page and view_page.check:
@@ -302,12 +320,80 @@ def undo_last_import(subject: str) -> str:
     return "The last import is undone." if StudyStore(_subject(subject)).undo_last_import() else "Nothing to undo."
 
 
+# --- which model for which step ----------------------------------------------
+
+# (model, why): the cheapest Claude that does the step well. Families, not versions, so it stays true.
+MODELS = {
+    "text pages": ("Haiku", "copying page text into Markdown is simple work"),
+    "image pages": ("Sonnet", "reading formulas, tables and figures from images needs a good eye, not the biggest model"),
+    "round": ("Opus", "objectives, questions and sources: a careful first answer saves fix-up rounds that cost more"),
+    "round tight": ("Sonnet", "a smaller round that still holds up when the limit is scarce"),
+    "tutor": ("Sonnet", "questions and tutoring on topics that are already worked out"),
+    "nothing": ("Haiku", "nothing heavy is waiting"),
+}
+
+TIP_HOW = "Switch with the model menu under the message box; a new chat is not needed."
+
+
+def _advice(step: str) -> str:
+    model, why = MODELS[step]
+    return f"Recommended model: {model}, because {why}. {TIP_HOW}"
+
+
+def next_step(subject: str, tight: bool = False) -> str:
+    """What to do next for a subject, and which model fits it: the first call of every chat."""
+    import pymupdf
+
+    from .services import claude_export
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    view = _load(target)
+    todo, local = _for_claude(view)
+    local_note = f" ({local} more pages are being converted on this Mac; nothing to do about them.)" if local else ""
+    if todo:
+        images = tokens = 0
+        for document in dict.fromkeys(d for d, _n, _w in todo):
+            with pymupdf.open(document.path) as pdf:
+                for d, n, _w in todo:
+                    if d is document:
+                        image = _needs_image(document.page(n), pdf[n - 1], tight)
+                        images += image
+                        page = document.page(n)
+                        tokens += (IMAGE_TOKENS if image else 0) + len(page.raw_text if page else "") // 4 * (1 + bool(page and page.markdown)) + PAGE_REPLY_TOKENS
+        step = "image pages" if images else "text pages"
+        round_model = MODELS["round tight" if tight else "round"][0]
+        what = f"{len(todo)} PDF pages for pages_to_convert, {images} of them as images, about {tokens:,} tokens."
+        if all(why == "weak" for _d, _n, why in todo):  # converted already, just not exactly: worth it, not needed
+            what += f" Optional: they are converted already, only not exactly. To save the limit, skip them and go straight to the study round (best with {round_model})."
+        return f"Next for {target.name}: {what}{local_note}\n{_advice(step)}\nAfter that: a study round (start_round), best with {round_model}."
+    store = StudyStore(target)
+    knowledge = store.knowledge()
+    budget = TIGHT_BUDGET if tight else claude_export.CHAT_BUDGET
+    plan = claude_export.plan_export(view, knowledge, "next", "", budget, False, store.events())
+    if plan.lectures:
+        names = ", ".join(l.name for l in plan.lectures)
+        what = f"A study round with start_round{' (tight: true)' if tight else ''}: {names}, about {plan.tokens:,} tokens to read." + local_note
+        return f"Next for {target.name}: {what}\n{_advice('round tight' if tight else 'round')}"
+    if knowledge.objectives:
+        what = "Everything is processed. Practise: new questions for the weak spots (weak_spot_round) or a tutor session (kind session)." + local_note
+        return f"Next for {target.name}: {what}\n{_advice('tutor')}"
+    return f"Next for {target.name}: nothing to do yet; add slides or recordings in UniVerse first.{local_note}\n{_advice('nothing')}"
+
+
 # --- MCP ---------------------------------------------------------------------
 
 _SUBJECT = {"type": "string", "description": "The subject's name, as list_subjects shows it."}
 
 TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     "list_subjects": (list_subjects, "The student's subjects in UniVerse, with lectures, objectives, questions and exam date.", {}, []),
+    "next_step": (
+        next_step,
+        "Call this first, before any other work on a subject: what to do next and which Claude model fits it. "
+        "Tell the student the recommendation before you start.",
+        {"subject": _SUBJECT, "tight": {"type": "boolean", "description": "The student's usage limit is scarce."}},
+        ["subject"],
+    ),
     "start_round": (
         start_round,
         "Starts a study round for a subject, like Export in the Claude tab: writes the Markdown export and returns the full "
@@ -406,9 +492,7 @@ def handle(message: dict) -> dict | None:
             "protocolVersion": params.get("protocolVersion") or PROTOCOL,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "universe", "version": "1.0"},
-            "instructions": "UniVerse is the student's study app. Start with list_subjects. Convert the pages pages_to_convert "
-            "gives you, then start_round, read every file, and send the reply with submit_reply until it is clean. When the "
-            "student says their usage limit is scarce, pass tight: true.",
+            "instructions": INSTRUCTIONS,
         }
     elif method == "tools/list":
         result = {"tools": _tool_list()}

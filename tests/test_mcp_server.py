@@ -119,6 +119,30 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(error, prompt)
         self.assertIn("tokens to read", prompt)
 
+    def test_every_chat_starts_with_a_model_recommendation(self):
+        init = self.rpc("initialize")["result"]
+        self.assertIn("next_step", init["instructions"])
+        with mock.patch.object(local_conversion, "installed", return_value=False):
+            pages, _ = self.call("next_step", subject=self.name)
+        self.assertIn("pages_to_convert", pages)
+        self.assertIn("Recommended model: Sonnet", pages)  # page 3 and 4 go as images
+        self.assertNotIn("Optional", pages)  # missing pages are not optional
+        with mock.patch.object(local_conversion, "installed", return_value=True):  # the Mac converts them
+            normal, _ = self.call("next_step", subject=self.name)
+            tight, _ = self.call("next_step", subject=self.name, tight=True)
+        self.assertIn("start_round", normal)
+        self.assertIn("Recommended model: Opus", normal)
+        self.assertIn("Recommended model: Sonnet", tight)
+        self.assertIn("tight: true", tight)
+
+    def test_fixing_pages_that_are_converted_already_is_optional(self):
+        with mock.patch.object(local_conversion, "installed", return_value=True):
+            self.call("submit_converted", subject=self.name, markdown=f"[[{self.ref()} p.1]]\nGanz etwas anderes 4711\n")
+            text, _ = self.call("next_step", subject=self.name)
+        self.assertIn("1 PDF pages", text)
+        self.assertIn("Optional", text)
+        self.assertIn("tokens", text)
+
     def test_mistakes_are_answers_not_crashes(self):
         for tool, arguments in (
             ("start_round", {"subject": "Nope"}),
