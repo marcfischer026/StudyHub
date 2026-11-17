@@ -35,7 +35,6 @@ from ..services.jobcontrol import JobControl
 from ..services.system_monitor import Snapshot, SystemMonitor
 from . import icons
 from .style import WARNING
-from .usage_chart import UsageChart, UsageHistory
 from .workers import Worker
 
 AUTO_REASONS = ("battery", "unplugged")
@@ -320,12 +319,8 @@ def _fmt_time(seconds: float) -> str:
     return f"{seconds // 60}:{seconds % 60:02d}" if seconds < 3600 else f"{seconds // 3600}h{seconds % 3600 // 60:02d}"
 
 
-def _bar(value: float | None) -> str:
-    return "–" if value is None else f"{value:.0f}%"
-
-
 class ActivityIndicator(QWidget):
-    """Status-bar field: what the local AI is doing, load, battery, pause."""
+    """Status-bar field: what the local AI is doing, battery, pause."""
 
     def __init__(self, jobs: JobManager, settings: Settings, parent=None):
         super().__init__(parent)
@@ -334,7 +329,6 @@ class ActivityIndicator(QWidget):
         self.models.changed.connect(self.refresh)
         self.monitor = SystemMonitor()
         self.snapshot = Snapshot()
-        self.history = UsageHistory()  # for the popup's chart
         self.popup: ActivityPopup | None = None
 
         self.label = QToolButton()
@@ -377,18 +371,14 @@ class ActivityIndicator(QWidget):
         if self.popup is not None:
             self.popup.deleteLater()
         self.popup = ActivityPopup(self)
-        self._sample(detailed=True)  # full readings before it shows, so it opens at its final size
         self.popup.refresh()
         anchor = self.mapTo(self.window(), QPoint(self.width(), 0))
         self.popup.move(anchor.x() - self.popup.width() - 6, anchor.y() - self.popup.height() - 6)
         self.popup.show()
         self.popup.raise_()
 
-    def _sample(self, detailed: bool = False) -> None:
-        busy = self.jobs.busy
-        detailed = detailed or busy or bool(self.popup and self.popup.isVisible())
-        self.snapshot = self.monitor.snapshot(with_gpu=detailed) if detailed else self._battery_only()
-        self.history.add(self.snapshot)
+    def _sample(self) -> None:
+        self.snapshot = self._battery_only()  # only the battery rules need a reading
         self._apply_battery_rules()
         self.refresh()
 
@@ -426,8 +416,6 @@ class ActivityIndicator(QWidget):
                 text += f" (+{len(jobs.queue)})"
         else:
             text = "AI idle"
-        if jobs.busy and snap.cpu is not None:
-            text += f"  ·  CPU {_bar(snap.cpu)}  GPU {_bar(snap.gpu)}"
         if self.models.instances:
             text += f"  ·  {self.models.loaded_gb:.1f} GB loaded"
         if snap.battery is not None:
@@ -443,7 +431,7 @@ class ActivityIndicator(QWidget):
 
 
 class ActivityPopup(QFrame):
-    """Details: current job, queue, resource use, battery rules.
+    """Details: current job with progress and time left, queue, models, battery rules.
 
     A panel inside the main window, not a popup window of its own: in a full-screen
     window on macOS a separate popup window can switch Spaces, and every resize of one
@@ -475,10 +463,6 @@ class ActivityPopup(QFrame):
         job_row.addWidget(self.cancel_btn)
         self.queue_label = QLabel(wordWrap=True)
         self.queue_label.setObjectName("muted")
-        self.chart = UsageChart(indicator.history)
-        self.resources = QLabel()
-        self.resources.setTextFormat(Qt.TextFormat.RichText)
-        self.resources.setObjectName("muted")
         self.history = QLabel(wordWrap=True)
         self.history.setObjectName("muted")
 
@@ -525,9 +509,6 @@ class ActivityPopup(QFrame):
         layout.addLayout(job_row)
         layout.addWidget(self.queue_label)
         layout.addWidget(_rule())
-        layout.addWidget(self.chart)
-        layout.addWidget(self.resources)
-        layout.addWidget(_rule())
         layout.addLayout(lm_head)
         layout.addLayout(self.lm_rows)
         layout.addLayout(unload_row)
@@ -536,9 +517,6 @@ class ActivityPopup(QFrame):
         layout.addWidget(self.only_charging)
         layout.addWidget(_rule())
         layout.addWidget(self.history)
-        # Only once it's in the layout: shown without a parent, the chart would open as a window
-        # of its own for a moment, and in a full-screen window on macOS that switches Spaces.
-        self.chart.setHidden(not SystemMonitor.available())
         self.refresh()
 
     def showEvent(self, event) -> None:
@@ -621,7 +599,7 @@ class ActivityPopup(QFrame):
 
     def refresh(self) -> None:
         self._refresh_models()
-        jobs, job, snap = self.jobs, self.jobs.current, self.indicator.snapshot
+        jobs, job = self.jobs, self.jobs.current
         self.pause_btn.setText("Resume" if jobs.paused else "Pause all")
         self.pause_btn.setIcon(icons.icon("play" if jobs.paused else "pause"))
         if job:
@@ -644,17 +622,6 @@ class ActivityPopup(QFrame):
         self.queue_label.setText(
             "Waiting: " + ", ".join(j.title for j in jobs.queue) if jobs.queue else "Queue is empty."
         )
-
-        self.chart.update_from(snap)
-        rows = []
-        for proc in snap.processes:
-            rows.append(f"{proc.name}: {proc.cpu:.0f}% CPU · {proc.ram_gb:.2f} GB")
-        if not SystemMonitor.available():
-            rows.append("Install <code>psutil</code> to see CPU, GPU and memory use.")
-        if snap.battery is not None:
-            rows.append(f"Battery {snap.battery}% · {'charging / plugged in' if snap.plugged else 'on battery'}")
-        self.resources.setText("<br>".join(rows))
-        self.resources.setVisible(bool(rows))
 
         done = [
             f"{'✓' if j.status == 'done' else '✗' if j.status == 'failed' else '–'} {j.title} ({_fmt_time(j.elapsed())})"

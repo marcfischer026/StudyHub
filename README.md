@@ -67,7 +67,7 @@ Apple Silicon's GPU and unified memory run small models fast enough for everyday
 
 **Privacy:** side talk the local model attributes to other voices (classmates near the microphone) stays on the Mac unless the student opts in, and lines the student marks private never leave it. Lines in the lecturer's own voice that the small model calls off-topic are still sent, because small models misjudge noisy audio.
 
-**Battery:** background AI pauses on battery below 20 %, a local model idle for 5 minutes is unloaded from memory, and the status bar shows CPU, GPU and battery while AI work runs ([`system_monitor.py`](universe/services/system_monitor.py), [`lmstudio.py`](universe/services/lmstudio.py)).
+**Battery:** background AI pauses on battery below 20 %, a local model idle for 5 minutes is unloaded from memory, and the status bar shows the running job's progress, time left and battery ([`system_monitor.py`](universe/services/system_monitor.py), [`lmstudio.py`](universe/services/lmstudio.py)).
 
 ## Claude as a connector (no copy & paste)
 
