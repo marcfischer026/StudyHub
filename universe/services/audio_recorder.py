@@ -19,6 +19,9 @@ except (ImportError, OSError):  # OSError: PortAudio library missing
     sd = None
 
 
+STALL_AFTER_S = 3.0  # no audio block for this long: the input device stopped delivering
+
+
 class RecorderUnavailable(RuntimeError):
     pass
 
@@ -40,6 +43,11 @@ class AudioRecorder:
         self.monitor = None  # optional live_check.LiveMonitor fed with every block
         self._stopping = False  # tells the callback to end the stream from the audio side
         self._closing: threading.Thread | None = None  # stream shutdown of the previous recording
+        self._reopening: threading.Thread | None = None  # see reopen()
+        self._device_name = ""
+        self._generation = 0  # bumped per opened stream; an abandoned stream's late blocks are dropped
+        self._last_block = 0.0  # monotonic time the last audio block arrived
+        self.frames_written = 0
 
     @staticmethod
     def available() -> bool:
@@ -97,7 +105,7 @@ class AudioRecorder:
         if self._closing is not None:
             self._closing.join(timeout=3)  # PortAudio calls must not overlap
         self._stopping = False
-        device = self._device_index(device_name)
+        self._device_name = device_name
         path.parent.mkdir(parents=True, exist_ok=True)
         wav = wave.open(str(path), "wb")
         wav.setnchannels(self.channels)
@@ -107,23 +115,76 @@ class AudioRecorder:
         self._paused_total, self._paused_at = 0.0, None
         self.peak_level = 0.0
         self._peak_sample = 0
+        self.frames_written = 0
         try:
-            self._stream = sd.InputStream(
-                samplerate=self.sample_rate,
-                channels=self.channels,
-                dtype="int16",
-                device=device,
-                callback=self._callback,
-            )
-            self._stream.start()
+            self._stream = self._open_stream()
         except Exception:
             self._stream = None
             wav.close()
             path.unlink(missing_ok=True)
             raise
-        self._started_at = time.monotonic()
+        self._started_at = self._last_block = time.monotonic()
+
+    def _open_stream(self):
+        """A started input stream whose blocks reach :meth:`_callback` until a newer one is opened."""
+        self._generation += 1
+        generation = self._generation
+
+        def callback(indata, frames, time_info, status):
+            if generation != self._generation:
+                raise sd.CallbackStop
+            self._callback(indata, frames, time_info, status)
+
+        stream = sd.InputStream(
+            samplerate=self.sample_rate,
+            channels=self.channels,
+            dtype="int16",
+            device=self._device_index(self._device_name),
+            callback=callback,
+        )
+        stream.start()
+        return stream
+
+    def stalled(self, after: float = STALL_AFTER_S) -> bool:
+        """Recording, but no audio block has arrived for ``after`` seconds: the device went
+        quiet at the driver level (not merely a silent room), so nothing reaches the file."""
+        if not self.recording or (self._reopening is not None and self._reopening.is_alive()):
+            return False
+        return time.monotonic() - self._last_block > after
+
+    def reopen(self) -> None:
+        """Replace a stalled stream with a fresh one, in the background so the UI never waits on
+        CoreAudio. Keeps writing to the same file; the recording's clock is not touched."""
+        if not self.recording or (self._reopening is not None and self._reopening.is_alive()):
+            return
+        self._last_block = time.monotonic()  # give the new stream time before calling it stalled
+        self._reopening = threading.Thread(target=self._reopen, args=(self._stream,), name="audio-stream-reopen", daemon=True)
+        self._reopening.start()
+
+    def _reopen(self, old) -> None:
+        self._generation += 1  # the old stream's callback stops writing, should it wake up again
+        closing = threading.Thread(target=_shutdown, args=(old,), daemon=True)
+        closing.start()
+        closing.join(2.0)
+        if not closing.is_alive():
+            try:  # nothing open any more: re-scan, so a mic that vanished is no longer the default
+                sd._terminate()
+                sd._initialize()
+            except Exception:
+                pass
+        try:
+            new = self._open_stream()
+        except Exception:
+            return  # still stalled: the next check reports it
+        with self._lock:
+            if self._stream is old and not self._stopping:
+                self._stream = new
+                self._last_block = time.monotonic()
+                return
+        _shutdown(new)  # stopped meanwhile
 
     def _callback(self, indata, frames, time_info, status) -> None:
+        self._last_block = time.monotonic()
         if self._stopping:
             raise sd.CallbackStop
         if self._paused_at is not None:
@@ -138,6 +199,7 @@ class AudioRecorder:
         with self._lock:
             if self._wav is not None:
                 self._wav.writeframes(indata.tobytes())
+                self.frames_written += len(indata)
         if self.monitor is not None:
             self.monitor.feed(indata)
 
@@ -157,8 +219,11 @@ class AudioRecorder:
         finalised here, and the stream is shut down on a background thread."""
         if self._stream is None:
             return None
-        stream, self._stream = self._stream, None
         self._stopping = True
+        if self._reopening is not None:
+            self._reopening.join(3.0)
+        with self._lock:
+            stream, self._stream = self._stream, None
         deadline = time.monotonic() + 1.0
         while stream.active and time.monotonic() < deadline:
             time.sleep(0.01)

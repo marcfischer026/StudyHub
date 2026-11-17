@@ -48,6 +48,7 @@ from .workers import Worker
 
 MIC_PRIVACY_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
 SILENCE_AFTER_S = 4.0
+MAX_REOPENS = 2  # fresh streams tried when the microphone stops delivering, before telling the student
 ROLE = Qt.ItemDataRole.UserRole
 
 
@@ -84,6 +85,9 @@ class AudioController(QObject):
         self._slide_marks: list[dict] = []  # page turns of the running recording
         self.live: LiveMonitor | None = None
         self._silence_warned = False
+        self._reopens = 0  # fresh streams opened for the running recording since audio last flowed
+        self._frames_at_reopen = 0
+        self._stall_warned = False
         self._stop_reminder = StopReminder(settings.stop_reminder_minutes * 60)
         self._preparing: dict[Path, Worker] = {}  # playback copies being made in the background
         self._play_when_ready: float | None = None  # play was pressed before the copy was ready
@@ -204,6 +208,7 @@ class AudioController(QObject):
         self._slide_marks = []
         write_timeline(path, self._timeline)
         self._silence_warned = False
+        self._reopens, self._frames_at_reopen, self._stall_warned = 0, 0, False
         self._stop_reminder.restart()
         language = lecture.subject.meta.get("language") or self.settings.whisper_language
         self.live = LiveMonitor(self.settings, language=language)
@@ -229,6 +234,12 @@ class AudioController(QObject):
             self.filesChanged.emit()
             self.select(path)
         self.recordingFinished.emit(path)
+        if self.recorder.frames_written == 0:
+            self.error.emit(
+                f"Nothing was recorded in {path.name}: the microphone delivered no audio. "
+                "Pick another microphone under Audio → Microphone and record again."
+            )
+            return
         if self.settings.auto_transcribe:
             self.transcribeRequested.emit(path)
 
@@ -313,7 +324,29 @@ class AudioController(QObject):
         except PlaybackUnavailable as exc:
             self.error.emit(f"Cannot play {self.player.path.name}: {exc}")
 
+    def _check_stall(self) -> None:
+        """A microphone that stops delivering blocks (Bluetooth/Continuity hiccup, default input
+        switched) would leave an empty file: reopen it, and say so if that does not help."""
+        recorder = self.recorder
+        if recorder.frames_written > self._frames_at_reopen:  # audio flowed since: start counting afresh
+            self._reopens, self._frames_at_reopen = 0, recorder.frames_written
+        if not recorder.stalled():
+            return
+        if self._reopens < MAX_REOPENS:
+            self._reopens += 1
+            self._frames_at_reopen = recorder.frames_written
+            recorder.reopen()
+            self.status.emit("No sound came from the microphone — reconnecting it.")
+        elif not self._stall_warned:
+            self._stall_warned = True
+            self.error.emit(
+                "No audio is arriving from the microphone, so nothing is being recorded. "
+                "Pick another microphone under Audio → Microphone."
+            )
+
     def _on_tick(self) -> None:
+        if self.recorder.recording:
+            self._check_stall()
         if (
             self.recorder.recording
             and not self._silence_warned

@@ -90,6 +90,9 @@ class WindowTests(unittest.TestCase):
         recorder.path = lecture.new_recording_path()
         recorder._stream = object()
         self.addCleanup(setattr, recorder, "_stream", None)
+        patcher = mock.patch.object(recorder, "stalled", return_value=False)  # no device to reopen here
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.audio.live = mock.Mock(status=LiveStatus(state="silence"))
         self.addCleanup(setattr, self.audio, "live", None)
         self.asked: list = []
@@ -132,6 +135,18 @@ class WindowTests(unittest.TestCase):
             dialog.apply()
         self.assertFalse(self.window.settings.stop_reminder)
         self.assertEqual(self.window.settings.stop_reminder_minutes, 25)
+
+    def test_a_microphone_that_delivers_nothing_is_reopened_then_reported(self):
+        stalled = mock.patch.object(self.audio.recorder, "stalled", return_value=True)
+        reopen = mock.patch.object(self.audio.recorder, "reopen")
+        errors: list = []
+        self.audio.error.connect(errors.append)
+        with stalled, reopen as reopened:
+            for minute in range(5):
+                self.tick_at(minute)
+        self.assertEqual(reopened.call_count, 2)  # MAX_REOPENS fresh streams, then a clear message once
+        self.assertEqual(len(errors), 1)
+        self.assertIn("No audio is arriving", errors[0])
 
 
 if __name__ == "__main__":

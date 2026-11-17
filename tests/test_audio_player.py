@@ -110,5 +110,16 @@ class AudioOutputFailureTest(unittest.TestCase):
         self.assertEqual(fake.inits, 3)
 
 
+    def test_an_empty_recording_says_so_instead_of_bad_wav(self):
+        fake = self._mixer(fail_inits=0)
+        empty = _wav(self.dir / "MARK 2026-11-17 14.24.wav", seconds=0)
+        player = audio_player.AudioPlayer()
+        player.load(empty)
+        with self.assertRaisesRegex(audio_player.PlaybackUnavailable, "holds no audio"):
+            player.play()
+        self.assertEqual(fake.inits, 0)  # never handed to SDL
+        self.assertFalse(audio_player.is_empty_wav(self.wav))
+
+
 if __name__ == "__main__":
     unittest.main()

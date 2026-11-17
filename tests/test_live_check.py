@@ -210,6 +210,78 @@ class RecorderStopTests(unittest.TestCase):
         released.set()
 
 
+class RecorderStallTests(unittest.TestCase):
+    """A mic that stopped delivering blocks left 44-byte WAVs with no audio in them."""
+
+    def setUp(self):
+        from universe.services import audio_recorder
+
+        self.mod = audio_recorder
+        if audio_recorder.sd is None:
+            self.skipTest("sounddevice not installed")
+        self.streams = []
+        test = self
+
+        class FakeStream:
+            active = True
+
+            def __init__(self, callback, **_):
+                self.callback = callback
+                self.closed = False
+                test.streams.append(self)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        for name, value in (
+            ("InputStream", FakeStream),
+            ("_terminate", lambda: None),
+            ("_initialize", lambda: None),
+            ("query_devices", lambda *a, **k: []),
+        ):
+            patcher = mock.patch.object(audio_recorder.sd, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.path = Path(tempfile.mkdtemp()) / "rec.wav"
+
+    def test_stalled_stream_is_reopened_and_keeps_writing_the_same_file(self):
+        import time
+        import wave
+
+        recorder = AudioRecorder()
+        recorder.start(self.path)
+        block = np.full((RATE // 10, 1), 3000, dtype=np.int16)
+        self.assertFalse(recorder.stalled())
+        recorder._last_block -= 10  # no block for 10 s
+        self.assertTrue(recorder.stalled())
+        old = self.streams[0]
+        recorder.reopen()
+        recorder._reopening.join(5)
+        self.assertEqual(len(self.streams), 2)
+        self.assertIs(recorder._stream, self.streams[1])
+        self.assertFalse(recorder.stalled())
+        with self.assertRaises(self.mod.sd.CallbackStop):
+            old.callback(block, len(block), None, None)  # the abandoned stream wakes up: dropped
+        self.streams[1].callback(block, len(block), None, None)
+        self.assertEqual(recorder.frames_written, len(block))
+        recorder.stop()
+        time.sleep(0.05)
+        with wave.open(str(self.path), "rb") as saved:
+            self.assertEqual(saved.getnframes(), len(block))
+
+    def test_nothing_delivered_means_zero_frames(self):
+        recorder = AudioRecorder()
+        recorder.start(self.path)
+        recorder.stop()
+        self.assertEqual(recorder.frames_written, 0)
+
+
 class ToolbarTextTests(unittest.TestCase):
     def test_summary_and_details(self):
         from universe.ui.audio import live_details, live_summary

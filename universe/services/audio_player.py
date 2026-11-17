@@ -141,6 +141,10 @@ class AudioPlayer:
         self._paused_pos = None
 
     def _start(self, start: float) -> float:
+        if is_empty_wav(self._source):  # SDL would only say "Bad WAV file (no DATA chunk)"
+            raise PlaybackUnavailable(
+                "This recording holds no audio — the microphone delivered nothing while it ran."
+            )
         self._open_output()
         if not self._loaded:
             pygame.mixer.music.load(str(self._source))
@@ -235,6 +239,17 @@ def playable_path(path: Path) -> Path:
         for _mtime, old in sorted(copies, reverse=True)[KEEP_COPIES:]:
             old.unlink(missing_ok=True)
     return copy
+
+
+def is_empty_wav(path: Path) -> bool:
+    """A WAV with a header but no audio frames, e.g. from a microphone that never delivered."""
+    if path.suffix.lower() != ".wav":
+        return False
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return wav.getnframes() == 0
+    except (wave.Error, OSError, EOFError):
+        return False
 
 
 _durations: dict[tuple[str, int, int], float] = {}
