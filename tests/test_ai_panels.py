@@ -138,7 +138,7 @@ class ClaudeTabTests(Base):
         self.assertFalse(panel.claude.scope.model().item(2).isEnabled())  # "This lecture" needs one
         panel.claude.refresh()
         wait_for(panel.claude)
-        self.assertIn("0 of 2 PDFs converted", panel.claude.pdf_status.text())
+        self.assertIn("0 of 5 pages ready · 5 still to convert", panel.claude.pdf_status.text())
         self.assertIn("L01", panel.claude.plan_label.text())
         self.assertIn("fits one chat", panel.claude.plan_label.text())
         panel.claude.export()
@@ -196,18 +196,63 @@ class ClaudeTabTests(Base):
 
     def test_convert_again_offers_the_pages_to_check(self):
         with mock.patch.object(claude_panel.local_conversion, "installed", return_value=True):
-            self.assertFalse(self.panel.redo_local_btn.isEnabled())  # nothing converted yet
+            self.panel.show_material()
+            self.assertFalse(self.panel.redo_menu.isEnabled())  # nothing converted yet
             QGuiApplication.clipboard().setText("[[SL01 p.1]]\nBilanz\n")
             self.panel.paste_conversion()
             wait_for(self.panel)
             self.panel.refresh()
             wait_for(self.panel)
-            self.assertTrue(self.panel.redo_local_btn.isEnabled())
+            self.assertTrue(self.panel.redo_menu.isEnabled())
             self.assertEqual(self.panel.redo_weak_action.text(), "Pages to check (1)")
             with mock.patch.object(claude_panel.local_conversion, "convert_subject", return_value=pdf_conversion.ConversionReport()) as convert:
                 self.panel.redo_weak_action.trigger()
                 wait_for(self.panel)
         self.assertEqual(convert.call_args.args[3], claude_panel.local_conversion.WEAK)
+
+    def test_the_field_offers_what_makes_sense_next(self):
+        with mock.patch.object(claude_panel.local_conversion, "installed", return_value=True):
+            self.panel.show_material()
+            self.assertEqual(self.panel.material_btn.text(), "Convert now")
+            self.assertIn("by itself", self.panel.pdf_next.text())
+        with mock.patch.object(claude_panel.local_conversion, "installed", return_value=False):
+            self.panel.show_material()
+            self.assertEqual(self.panel.material_btn.text(), "Export PDFs for Gemini")
+            self.assertFalse(self.panel.redo_menu.isEnabled())
+
+    def test_pages_the_mac_got_wrong_go_to_claude(self):
+        found = claude_panel.Material(documents=1, pages=4, ready=3, missing=0, weak=1)
+        with mock.patch.object(claude_panel, "material", return_value=found), mock.patch.object(claude_panel.local_conversion, "installed", return_value=True):
+            self.panel.show_material()
+        self.assertEqual(self.panel.material_btn.text(), "Copy: let Claude fix 1 page")
+        self.panel.material_btn.click()
+        self.assertIn("pages_to_convert", self.clipboard())
+        self.assertIn(self.subject.name, self.clipboard())
+
+    def test_a_background_conversion_shows_in_the_field(self):
+        job = mock.Mock(title="Converting VL.pdf (4 pages)", progress=40)
+        self.panel.background_job = lambda subject: job
+        self.panel.show_background()
+        self.assertIn("Converting VL.pdf (4 pages): 40%", self.panel.pdf_next.text())
+        self.assertFalse(self.panel.local_bar.isHidden())
+        self.assertTrue(self.panel.material_btn.isHidden())
+        self.panel.background_job = lambda subject: None
+        self.panel.show_background()
+        self.assertTrue(self.panel.local_bar.isHidden())
+
+    def test_pages_failing_the_check_are_rechecked_here_first(self):
+        found = claude_panel.Material(documents=1, pages=4, ready=2, missing=0, weak=2, recheck=2)
+        with mock.patch.object(claude_panel, "material", return_value=found), mock.patch.object(claude_panel.local_conversion, "installed", return_value=True):
+            self.panel.show_material()
+        self.assertEqual(self.panel.material_btn.text(), "Recheck now")
+        self.assertIn("once more in the background", self.panel.pdf_next.text())
+
+    def test_everything_ready_needs_no_button(self):
+        found = claude_panel.Material(documents=2, pages=5, ready=5, missing=0, weak=0)
+        with mock.patch.object(claude_panel, "material", return_value=found):
+            self.panel.show_material()
+        self.assertTrue(self.panel.material_btn.isHidden())
+        self.assertIn("Nothing to do", self.panel.pdf_next.text())
 
     def test_paste_without_stamps_says_why(self):
         QGuiApplication.clipboard().setText("Einfach nur Text")

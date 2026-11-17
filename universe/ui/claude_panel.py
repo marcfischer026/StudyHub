@@ -9,8 +9,10 @@ time: a merge never overlaps an export. The small widgets the other study tabs s
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QThreadPool, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
@@ -32,7 +34,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -199,17 +200,54 @@ def plan_line(plan: ExportPlan) -> str:
     return line
 
 
-def conversion_status(view: SubjectView) -> str:
-    """ "5 of 8 PDFs converted · 180 of 222 pages · 2 pages to check". """
+@dataclass(frozen=True)
+class Material:
+    """How far a subject's PDFs are on their way to Claude."""
+
+    documents: int
+    pages: int
+    ready: int  # converted and matching the PDF
+    missing: int  # no Markdown yet
+    weak: int  # converted, but failing the check against the PDF
+    recheck: int = 0  # of those, pages this Mac has not read a second time yet
+
+
+def weak_pages(view: SubjectView) -> dict[str, list[int]]:
+    """Document key → converted pages failing their check against the PDF."""
+    found = {d.key: [p.number for p in d.pages if p.check is not None and not p.check.ok] for d in view.documents_for_export}
+    return {key: pages for key, pages in found.items() if pages}
+
+
+def material(view: SubjectView) -> Material:
     documents = view.documents_for_export
-    if not documents:
-        return "No PDFs in this subject yet." if not view.documents else "Every PDF is excluded from exports."
-    done = sum(d.is_converted for d in documents)
     pages = sum(d.page_count for d in documents)
     converted = sum(d.converted_pages for d in documents)
-    weak = sum(1 for d in documents for p in d.pages if p.check is not None and not p.check.ok)
-    line = f"{done} of {len(documents)} PDFs converted · {converted} of {pages} pages"
-    return line + (f" · {weak} page{'s' * (weak != 1)} to check" if weak else "")
+    weak = weak_pages(view)
+    retried = pdf_conversion.retried_pages(view.subject)
+    recheck = sum(1 for key, numbers in weak.items() for n in numbers if n not in retried.get(key, ()))
+    count = sum(map(len, weak.values()))
+    return Material(len(documents), pages, converted - count, pages - converted, count, recheck)
+
+
+def _pages(count: int) -> str:
+    return f"{count} page{'s' * (count != 1)}"
+
+
+def conversion_status(view: SubjectView) -> str:
+    """ "180 of 222 pages ready · 30 still to convert · 12 for Claude to fix". """
+    if not view.documents_for_export:
+        return "No PDFs in this subject yet." if not view.documents else "Every PDF is excluded from exports."
+    found = material(view)
+    if found.ready == found.pages:
+        return f"All {_pages(found.pages)} of {found.documents} PDF{'s' * (found.documents != 1)} are ready for Claude."
+    parts = [f"{found.ready} of {found.pages} pages ready"]
+    if found.missing:
+        parts.append(f"{found.missing} still to convert")
+    if found.recheck:
+        parts.append(f"{found.recheck} to recheck")
+    if found.weak - found.recheck:
+        parts.append(f"{found.weak - found.recheck} for Claude to fix")
+    return " · ".join(parts)
 
 
 def reply_report(checked: CheckedReply, summary: MergeSummary, parts: set[int]) -> str:
@@ -364,8 +402,8 @@ class ClaudePanel(ScopedPanel):
         column.setSpacing(8)
         self.api_card = self._build_api_card()
         column.addWidget(self.api_card)
-        column.addWidget(self._build_autopilot_step())
         column.addWidget(self._build_pdf_step())
+        column.addWidget(self._build_autopilot_step())
         column.addWidget(self._build_export_step())
         self.import_step = self._build_import_step()
         column.addWidget(self.import_step)
@@ -405,59 +443,45 @@ class ClaudePanel(ScopedPanel):
         return f"Converts the PDFs, exports with the choices in step 2 and imports the reply, through {api_mode.host(self.settings)}."
 
     def _build_pdf_step(self) -> QFrame:
+        """One field for the subject's PDFs: where they stand, and one button for what makes sense
+        next. Missing pages convert by themselves in the background; the rest is under More."""
+        self.background_job: Callable[[Subject | None], object | None] | None = None  # set by the main window
+        self._material_action: Callable[[], None] | None = None
         self.pdf_status = text_label()
-        self.export_pdfs_btn = self._button("Export PDFs", self.export_pdfs, primary=True)
-        self.export_pdfs_btn.setToolTip(
-            "Writes stamped copies of every subject's unconverted pages, this one's first, in one folder per chat "
-            "with the prompt as each file's first page. What comes back lands in the right subject."
-        )
-        self.pdf_tool = QComboBox()
-        self.pdf_tool.setToolTip("Which AI the PDFs are for: each takes a different number of files per message")
-        for key, (name, _files) in pdf_conversion.TOOLS.items():
-            self.pdf_tool.addItem(name, key)
-        self.pdf_tool.setCurrentIndex(max(0, self.pdf_tool.findData(self.settings.pdf_tool)))
-        self.files_per_chat = QSpinBox(minimum=1, maximum=pdf_conversion.MAX_FILES_PER_CHAT, suffix=" files per chat")
-        self.files_per_chat.setToolTip("How many PDFs to attach in one message; the export makes one folder per chat")
-        self._show_files_per_chat()
-        self.pdf_tool.currentIndexChanged.connect(lambda _i: self._choose_pdf_tool())
-        self.files_per_chat.valueChanged.connect(self._choose_files_per_chat)
-        copy_prompt_btn = self._button("Copy prompt", lambda: self._copy(pdf_conversion.PROMPT, "The converter prompt"))
-        copy_prompt_btn.setToolTip("The converter prompt, to paste into the chat with the files; every chat folder has it as a file too")
+        self.pdf_status.setObjectName("planLabel")
+        self.pdf_next = text_label(muted=True)
         self.localProgress.connect(self._show_local_status)
-        self.convert_local_btn = self._button("Convert on this Mac", self.convert_local)
-        self.convert_local_btn.setToolTip(
-            "Marker and MinerU read the PDFs here, offline; each page keeps the better version"
-            if local_conversion.installed()
-            else "Not installed yet: see README → Local PDF conversion"
-        )
-        self.redo_local_btn = QPushButton("Convert again")
-        self.redo_local_btn.setToolTip("Reads converted pages once more; a page keeps its earlier version if that matches the PDF better")
-        redo_menu = QMenu(self.redo_local_btn)
-        self.redo_weak_action = redo_menu.addAction("Pages to check", lambda: self.convert_local(local_conversion.WEAK))
-        redo_menu.addAction("Every page", lambda: self.convert_local(local_conversion.EVERY))
-        self.redo_local_btn.setMenu(redo_menu)
-        self.stop_local_btn = self._button("Stop", self.stop_local, hidden=True)
         self.local_bar = QProgressBar(maximum=1000, textVisible=False)
         self.local_bar.setObjectName("activityBar")
         self.local_bar.setFixedHeight(6)
         self.local_bar.hide()
+        self.material_btn = self._button("", lambda: self._material_action and self._material_action(), primary=True, hidden=True)
+        self.stop_local_btn = self._button("Stop", self.stop_local, hidden=True)
+        self.more_btn = QPushButton("More")
+        self.more_btn.setToolTip("Convert again, the way through Gemini or Copilot, the documents list")
+        more = QMenu(self.more_btn)
+        self.redo_menu = more.addMenu("Convert again on this Mac")
+        self.redo_weak_action = self.redo_menu.addAction("Pages to check", lambda: self.convert_local(local_conversion.WEAK))
+        self.redo_every_action = self.redo_menu.addAction("Every page", lambda: self.convert_local(local_conversion.EVERY))
+        more.addSeparator()
+        for key, (name, _files) in pdf_conversion.TOOLS.items():
+            more.addAction(f"Export PDFs for {name}", lambda key=key: self.export_pdfs(key))
+        more.addAction("Copy converter prompt", lambda: self._copy(pdf_conversion.PROMPT, "The converter prompt"))
+        more.addAction("Paste converted Markdown", self.paste_conversion)
+        more.addAction("Import .md files…", self.choose_conversion_files)
+        more.addSeparator()
+        more.addAction("Documents…", self.show_documents)
+        self.more_btn.setMenu(more)
         self.pdf_report = text_label(selectable=True)
         self.pdf_report.hide()
         self.pdf_folder = FolderLine(self._copy)
         self.copy_missing_btn = self._button("Copy request for missing pages", self.copy_missing, hidden=True)
         return card(
-            "1 · PDFs to Markdown",
-            text_label("Marker and MinerU on this Mac, or Gemini and Copilot, turn the PDFs into Markdown, so Claude reads formulas, tables and graphics too.", muted=True),
+            "1 · Slides & PDFs",
             self.pdf_status,
-            button_row(self.convert_local_btn, self.redo_local_btn, self.stop_local_btn),
             self.local_bar,
-            button_row(self.pdf_tool, self.files_per_chat, copy_prompt_btn),
-            button_row(
-                self.export_pdfs_btn,
-                self._button("Paste result", self.paste_conversion),
-                self._button("Import .md files…", self.choose_conversion_files),
-                self._button("Documents…", self.show_documents),
-            ),
+            self.pdf_next,
+            button_row(self.material_btn, self.stop_local_btn, self.more_btn),
             self.pdf_report,
             self.pdf_folder,
             self.copy_missing_btn,
@@ -666,10 +690,7 @@ class ClaudePanel(ScopedPanel):
 
     def _show_state(self, view: SubjectView, plan: ExportPlan) -> None:
         self.view, self.plan = view, plan
-        self.pdf_status.setText(conversion_status(view))
-        self.export_pdfs_btn.setEnabled(True)  # other subjects' PDFs go out too
-        self.convert_local_btn.setEnabled(bool(view.documents_for_export) and local_conversion.installed() and self._local_control is None)
-        self._update_redo(view)
+        self.show_material()
         count = plan.side_talk_lines
         self.side_talk.label.setText(f"Also send {count} line{'s' * (count != 1)} of other voices sorted out as side talk (may include classmates' private talk)")
         self.side_talk.setVisible(count > 0)
@@ -691,30 +712,21 @@ class ClaudePanel(ScopedPanel):
 
     # --- step 1 -------------------------------------------------------------
 
-    def _show_files_per_chat(self) -> None:
-        self.files_per_chat.blockSignals(True)
-        self.files_per_chat.setValue(pdf_conversion.files_per_chat(self.pdf_tool.currentData(), self.settings.files_per_chat))
-        self.files_per_chat.blockSignals(False)
-
-    def _choose_pdf_tool(self) -> None:
-        self.settings.pdf_tool = self.pdf_tool.currentData()
-        self._show_files_per_chat()
-        self._keep_settings()
-
-    def _choose_files_per_chat(self, value: int) -> None:
-        self.settings.files_per_chat = {**self.settings.files_per_chat, self.pdf_tool.currentData(): value}
-        self._keep_settings()
-
     def _keep_settings(self) -> None:
         if self._save_settings:
             self.settings.save()
 
-    def export_pdfs(self) -> None:
+    def export_pdfs(self, tool_key: str = "") -> None:
+        """Stamped copies for Gemini or Copilot, for when this Mac does not convert."""
         subject = self.subject
         if subject is None:
             return
-
-        tool, per_chat = self.pdf_tool.currentText(), self.files_per_chat.value()
+        tool_key = tool_key if tool_key in pdf_conversion.TOOLS else self.settings.pdf_tool
+        if tool_key != self.settings.pdf_tool:
+            self.settings.pdf_tool = tool_key
+            self._keep_settings()
+        tool = pdf_conversion.TOOLS.get(tool_key, next(iter(pdf_conversion.TOOLS.values())))[0]
+        per_chat = pdf_conversion.files_per_chat(tool_key, self.settings.files_per_chat)
 
         def job() -> pdf_conversion.PdfExport:
             others = [s for s in self._subjects(subject) if s.path != subject.path]
@@ -760,19 +772,76 @@ class ClaudePanel(ScopedPanel):
             report.removed_files = pdf_conversion.prune_export(self._subjects(subject))
         return report
 
-    def _update_redo(self, view: SubjectView | None) -> None:
-        documents = view.documents_for_export if view is not None else ()
-        weak = sum(1 for d in documents for p in d.pages if p.check is not None and not p.check.ok)
+    def show_material(self) -> None:
+        """The field's status, its next line and its one button, from the subject and what runs."""
+        view = self.view if self.subject is not None else None
+        installed = local_conversion.installed()
+        running_here = self._local_control is not None
+        job = self.background_job(self.subject) if self.background_job is not None and not running_here else None
+        found = material(view) if view is not None and view.documents_for_export else None
+        if view is not None:
+            self.pdf_status.setText(conversion_status(view))
+        action: tuple[str, Callable[[], None]] | None = None
+        if running_here:
+            pass  # the converters report their own progress
+        elif job is not None:
+            self.pdf_next.setText(f"{job.title}: {job.progress}%. Runs in the background; you can keep working.")
+            self.local_bar.setValue(job.progress * 10)
+        elif found is None:
+            self.pdf_next.setText("Import slides, past exams or exercise sheets; they are converted for Claude by themselves.")
+        elif found.missing and installed:
+            self.pdf_next.setText("Converts by itself on this Mac in the background, this subject first. Or start it now.")
+            action = ("Convert now", lambda: self.convert_local(local_conversion.WEAK))
+        elif found.missing:
+            self.pdf_next.setText(
+                "The converters are not installed on this Mac (README → Local PDF conversion). "
+                "Meanwhile Gemini or Copilot can convert the PDFs: export them, then paste the answer here under More."
+            )
+            action = (f"Export PDFs for {pdf_conversion.TOOLS.get(self.settings.pdf_tool, ('Gemini',))[0]}", lambda: self.export_pdfs())
+        elif found.recheck and installed:
+            self.pdf_next.setText(
+                f"{_pages(found.recheck)} did not match the PDF. This Mac reads them once more in the background; "
+                "what still does not match then goes to Claude."
+            )
+            action = ("Recheck now", lambda: self.convert_local(local_conversion.WEAK))
+        elif found.weak:
+            self.pdf_next.setText(
+                f"This Mac could not get {_pages(found.weak)} right, mostly formulas and pictures. Claude reads them from the "
+                "page image: paste the prompt into Claude Desktop with the UniVerse connector."
+            )
+            action = (f"Copy: let Claude fix {_pages(found.weak)}", self.copy_claude_fix)
+        else:
+            self.pdf_next.setText("Nothing to do. New PDFs are converted as soon as you import them.")
+        self.local_bar.setVisible(running_here or job is not None)
+        self._material_action = action[1] if action else None
+        self.material_btn.setText(action[0] if action else "")
+        self.material_btn.setVisible(action is not None)
+        self.stop_local_btn.setVisible(running_here)
+        idle = installed and not running_here and job is None
+        weak = found.weak if found else 0
+        self.redo_menu.setEnabled(idle and found is not None and found.ready + found.weak > 0)
         self.redo_weak_action.setText(f"Pages to check ({weak})")
         self.redo_weak_action.setEnabled(weak > 0)
-        converted = any(d.converted_pages for d in documents)
-        self.redo_local_btn.setEnabled(converted and local_conversion.installed() and self._local_control is None)
+
+    def show_background(self) -> None:
+        """A background job started, moved on or ended: the main window calls this."""
+        was_running = self.local_bar.isVisible() and self._local_control is None
+        self.show_material()
+        if was_running and not self.local_bar.isVisible():
+            self.mark_changed()  # it finished: read the subject again
+
+    def copy_claude_fix(self) -> None:
+        if self.subject is not None:
+            self._copy(mcp_server.fix_pages_prompt(self.subject.name), "The prompt for Claude")
 
     def convert_local(self, redo: str = local_conversion.MISSING) -> None:
         subject = self.subject
         if subject is None or self._local_control is not None:
             return
         control = self._local_control = JobControl()
+        if redo != local_conversion.MISSING and self.view is not None:  # read again now: the background need not
+            for key, numbers in weak_pages(self.view).items():
+                pdf_conversion.mark_retried(subject, key, numbers)
         self._set_local_running(True)
 
         def job():
@@ -799,17 +868,14 @@ class ClaudePanel(ScopedPanel):
         if self._local_control is None:
             return  # a late report from a run that has ended
         self.busy.setText(status.text)
+        self.pdf_next.setText(status.text)
         self.local_bar.setValue(round(status.fraction * 1000))
 
     def _set_local_running(self, running: bool) -> None:
-        self.convert_local_btn.setEnabled(not running and local_conversion.installed())
-        self.stop_local_btn.setVisible(running)
         self.local_bar.setValue(0)
-        self.local_bar.setVisible(running)
         if running:
-            self.redo_local_btn.setEnabled(False)
-        else:
-            self._update_redo(self.view)
+            self.pdf_next.setText("Starting the converters…")
+        self.show_material()
 
     def _local_ended(self) -> None:
         self._local_control = None

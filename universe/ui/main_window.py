@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..config import Settings
 from ..professors import ProfessorStore
-from ..services import backlog, local_conversion, local_llm, moodle_ical, relevance, transcriber, updater
+from ..services import backlog, local_conversion, local_llm, moodle_ical, pdf_conversion, relevance, transcriber, updater
 from ..services.subject_model import load_subject, locate
 from ..services.vector_index import SubjectIndex, get_embedder
 from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Lecture, Subject, Workspace, clock_time
@@ -184,6 +184,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.activity)
         self.activity.models.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.jobs.changed.connect(self._on_jobs_changed)
+        self.ai.claude.background_job = self._conversion_job
         self._build_menus()
         self._connect()
 
@@ -1196,7 +1197,7 @@ class MainWindow(QMainWindow):
         def job(progress, control):
             view = load_subject(subject, self.professors, recordings=False)
             return local_conversion.convert_subject(
-                view, control, lambda status: progress(round(status.fraction * 100)), only=frozenset({work.key})
+                view, control, lambda status: progress(round(status.fraction * 100)), work.redo, only=frozenset({work.key})
             )
 
         def done(report):
@@ -1208,13 +1209,24 @@ class MainWindow(QMainWindow):
         def failed(message):
             self.ai.refresh()  # the pages finished before the error are saved
             first = message.splitlines()[0] if message else "unknown error"
-            self.statusBar().showMessage(f"Could not convert {work.title}: {first} — try “Convert on this Mac” in Claude.", 12000)
+            self.statusBar().showMessage(f"Could not convert {work.title}: {first} — try “Convert now” in Claude → Slides & PDFs.", 12000)
 
-        title = f"Converting {work.title} ({work.missing} page{'s' * (work.missing != 1)})"
+        pages = work.missing + len(work.recheck)
+        verb = "Converting" if work.missing else "Rechecking"
+        title = f"{verb} {work.title} ({pages} page{'s' * (pages != 1)})"
         queued = self.jobs.submit("convert", title, job, done, failed, key=key) is not None
         if queued:  # counted when queued: a run that fails, is stopped or leaves pages over waits for the menu
             self._catch_up_failures[key] = self._catch_up_failures.get(key, 0) + 1
+            if work.recheck:  # one more local read per page; what still fails goes to Claude
+                pdf_conversion.mark_retried(subject, work.key, work.recheck)
         return queued
+
+    def _conversion_job(self, subject) -> object | None:
+        """The background conversion running or waiting for ``subject``, for the Claude tab to show."""
+        if subject is None:
+            return None
+        jobs = [j for j in (self.jobs.current, *self.jobs.queue) if j is not None]
+        return next((j for j in jobs if isinstance(j.key, tuple) and j.key[:2] == ("convert", str(subject.path))), None)
 
     # --- relevance: what is lecture content, what is side talk -------------
 
@@ -1284,6 +1296,7 @@ class MainWindow(QMainWindow):
             self.recordings.set_transcribing(transcribing, job.progress if transcribing else 0)
         if classifying or self.transcript.progress.isVisible():
             self.transcript.set_classifying(classifying, job.progress if classifying else 0)
+        self.ai.claude.show_background()
 
     def _is_open(self, lecture: Lecture) -> bool:
         return self.lecture is not None and self.lecture.path == lecture.path

@@ -174,6 +174,12 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(check_page(pages[0], "## Themaa", page=1, common=common).ok)
         self.assertFalse(check_page(pages[0] + " Umsatz Gewinn Kosten", "## Themaa", page=1, common=common).ok)
 
+    def test_a_chapter_footer_on_slides_in_a_row_may_go(self):
+        pages = [f"Thema {c}\nInhalt {c}{c}{c}\n1 Grundlagen\n1.1 Marke\n{n}" for n, c in enumerate("abcd", start=6)]
+        terms = pdf_conversion.page_terms(pages)
+        self.assertTrue(check_page(pages[1], "## Thema b\n\nInhalt bbb", page=2, common=terms[2], printed_offset=5).ok)
+        self.assertFalse(check_page(pages[1], "## Thema b", page=2, common=terms[2], printed_offset=5).ok)  # the slide's own text still counts
+
     def test_lost_formula_symbols_are_caught(self):
         raw = "Eine Folge (𝑎𝑛) heißt monoton wachsend, wenn für alle Glieder 𝑎𝑛+1 ≥ 𝑎𝑛 gilt"
         broken = check_page(raw, "Eine Folge (��) heißt monoton wachsend, wenn für alle Glieder ��+1 ≥ �� gilt")

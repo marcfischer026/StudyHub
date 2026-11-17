@@ -80,6 +80,15 @@ def autopilot_prompt(tight: bool = False) -> str:
     ).replace(" \n", "\n")
 
 
+def fix_pages_prompt(subject: str) -> str:
+    """For Claude Desktop: only the PDF pages of one subject that this Mac could not get right."""
+    return (
+        f"Nutze UniVerse für das Fach „{subject}“. Rufe zuerst next_step auf und sag mir in einem Satz, welches Modell passt. "
+        f"Dann hole mit pages_to_convert die Seiten, die die Konverter auf dem Mac nicht richtig hinbekommen haben, "
+        f"und reiche sie mit submit_converted ein, bis keine mehr offen sind. Pro Schritt nur eine kurze Zeile."
+    )
+
+
 class ToolError(Exception):
     """Shown to Claude as the tool's answer, marked as an error."""
 

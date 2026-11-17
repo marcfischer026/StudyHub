@@ -216,6 +216,29 @@ def common_terms(raw_texts: list[str]) -> frozenset[str]:
     return frozenset(n for n, count in counts.items() if count > len(raw_texts) / 2)
 
 
+EDGE_LINES = 3  # lines at a page's top and bottom where running headers and footers sit
+RUNNING_WINDOW = 2  # a header or footer line shows again within this many pages
+
+
+def _edge_lines(text: str) -> set[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().isdigit()]
+    return set(lines[:EDGE_LINES] + lines[-EDGE_LINES:])
+
+
+def page_terms(raw_texts: list[str]) -> dict[int, frozenset[str]]:
+    """Page → words and numbers a conversion may drop: the document's running header and
+    footer (:func:`common_terms`), and the lines that change by chapter, such as a footer
+    "1.1 Marke" on a few slides in a row, at the top or bottom of neighbouring pages."""
+    common = common_terms(raw_texts)
+    edges = [_edge_lines(text) for text in raw_texts]
+    terms = {}
+    for index, lines in enumerate(edges):
+        near = range(max(0, index - RUNNING_WINDOW), min(len(edges), index + RUNNING_WINDOW + 1))
+        running = [line for line in lines if any(line in edges[j] for j in near if j != index)]
+        terms[index + 1] = common.union(*(_words(line) | _numbers(line) for line in running))
+    return terms
+
+
 def printed_page_offset(raw_texts: list[str]) -> int:
     """How far the numbers printed on the slides run ahead of the PDF's pages: a title slide often goes uncounted."""
     found = [_numbers(text) for text in raw_texts]
@@ -292,6 +315,39 @@ FILE_STEM_CHARS = 120  # a file name may have 255 bytes, an umlaut takes two, an
 def _file_stem(name: str) -> str:
     """Readable and safe; macOS hands out decomposed umlauts, which would turn into dashes."""
     return re.sub(r"[^\w .()-]+", "-", unicodedata.normalize("NFC", name)).strip()[:FILE_STEM_CHARS].strip()
+
+
+RETRIED_FILE = ".retried pages.json"  # document key -> pages the local converters already read again
+
+
+def retried_pages(subject: Subject) -> dict[str, set[int]]:
+    """Pages failing their check that the background has read once more, so it does not loop on them."""
+    try:
+        data = json.loads((subject.converted_dir / RETRIED_FILE).read_text(encoding="utf-8"))
+        return {key: {int(n) for n in pages} for key, pages in data.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def mark_retried(subject: Subject, key: str, pages: Iterable[int]) -> None:
+    known = retried_pages(subject)
+    known[key] = known.get(key, set()) | set(pages)
+    atomic_write_text(subject.converted_dir / RETRIED_FILE, json.dumps({k: sorted(v) for k, v in known.items()}))
+
+
+def weak_pages(subject: Subject, key: str, path: Path) -> list[int]:
+    """Converted pages of one PDF that fail their check. Cheaper than reading the subject:
+    the PDF's text and pictures only, no table detection."""
+    done = load_pages(subject, key)
+    if not done:
+        return []
+    texts = pdf_tools.page_texts(path)
+    visual = pdf_tools.visual_pages(path)
+    terms, offsets = page_terms(texts), printed_page_offsets(texts)
+    return [
+        n for n, markdown in sorted(done.items())
+        if 1 <= n <= len(texts) and not check_page(texts[n - 1], markdown, n, terms.get(n, frozenset()), offsets.get(n, 0), visual[n - 1]).ok
+    ]
 
 
 def converted_path(subject: Subject, key: str) -> Path | None:
@@ -679,12 +735,13 @@ def _import_pages(view: "SubjectView", pages: list[tuple[int, int, str]], report
         stored = load_pages(view.subject, document.key) | new_pages
         save_pages(view.subject, document.key, document.title, document.ref, stored)
         raw = {p.number: p.raw_text for p in document.pages} or dict(enumerate(pdf_tools.page_texts(document.path), start=1))
-        common, offsets = common_terms(list(raw.values())), printed_page_offsets([raw.get(n, "") for n in range(1, document.page_count + 1)])
+        texts = [raw.get(n, "") for n in range(1, document.page_count + 1)]
+        terms, offsets = page_terms(texts), printed_page_offsets(texts)
         visual = {p.number: p.visual for p in document.pages} or dict(enumerate(pdf_tools.visual_pages(document.path), start=1))
         doc_report = DocumentReport(document.ref, document.title, sorted(new_pages))
         doc_report.missing = [n for n in range(1, document.page_count + 1) if n not in stored]
         for page in sorted(new_pages):
-            result = check_page(raw.get(page, ""), new_pages[page], page, common, offsets.get(page, 0), visual.get(page, False))
+            result = check_page(raw.get(page, ""), new_pages[page], page, terms.get(page, frozenset()), offsets.get(page, 0), visual.get(page, False))
             if not result.ok:
                 doc_report.weak.append((page, result.describe()))
         report.documents.append(doc_report)

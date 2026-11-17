@@ -333,14 +333,14 @@ class _Document:
 
     view: "DocumentView"
     raw: dict[int, str]
-    common: frozenset[str]
+    terms: dict[int, frozenset[str]]  # page → running header and footer words it may drop
     offsets: dict[int, int]  # page → how far its printed number runs ahead of it
     visual: dict[int, bool]  # page → a picture on it holds text
     earlier: dict[int, str]  # pages converted before, which stay unless the new version scores higher
 
     def page_args(self, number: int) -> tuple[frozenset[str], int, bool]:
         """``common``, ``offset`` and ``visual`` for checking one page."""
-        return self.common, self.offsets.get(number, 0), self.visual.get(number, False)
+        return self.terms.get(number, frozenset()), self.offsets.get(number, 0), self.visual.get(number, False)
 
 
 def _prepare(document: "DocumentView", earlier: dict[int, str]) -> _Document:
@@ -351,7 +351,7 @@ def _prepare(document: "DocumentView", earlier: dict[int, str]) -> _Document:
             raw = {n: source[n - 1].get_text() for n in range(1, source.page_count + 1)}
         visual = dict(enumerate(pdf_tools.visual_pages(document.path), start=1))
     texts = [raw.get(n, "") for n in range(1, document.page_count + 1)]
-    return _Document(document, raw, pdf_conversion.common_terms(texts), pdf_conversion.printed_page_offsets(texts), visual, earlier)
+    return _Document(document, raw, pdf_conversion.page_terms(texts), pdf_conversion.printed_page_offsets(texts), visual, earlier)
 
 
 Step = Callable[[str, float], None]  # what runs now, and how far the batch is, 0 to 1

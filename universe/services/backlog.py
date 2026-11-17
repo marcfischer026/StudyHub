@@ -76,11 +76,36 @@ class PdfWork:
     key: str  # the document's key (see subject_model.document_key)
     title: str
     missing: int  # pages without Markdown
+    recheck: tuple[int, ...] = ()  # pages failing their check, never read again on this Mac
+
+    @property
+    def redo(self) -> str:
+        """``local_conversion`` mode: pages that fail their check get one more local read."""
+        return "weak" if self.recheck else "missing"
 
 
-def unconverted_pdfs(workspace: Workspace) -> list[PdfWork]:
+_weak_cache: dict[tuple[Path, str], tuple[tuple, list[int]]] = {}  # (subject, key) -> (file stamps, weak pages)
+
+
+def _weak(subject: Subject, key: str, path: Path) -> list[int]:
+    """Weak pages, worked out again only when the PDF or its Markdown changed."""
+    from . import pdf_conversion
+
+    markdown = pdf_conversion.converted_path(subject, key)
+    stamps = tuple(p.stat().st_mtime_ns if p is not None and p.exists() else 0 for p in (path, markdown))
+    cached = _weak_cache.get((subject.path, key))
+    if cached is not None and cached[0] == stamps:
+        return cached[1]
+    pages = pdf_conversion.weak_pages(subject, key, path) if markdown is not None else []
+    _weak_cache[(subject.path, key)] = (stamps, pages)
+    return pages
+
+
+def unconverted_pdfs(workspace: Workspace, recheck: bool = True) -> list[PdfWork]:
     """Every document, not kept out of exports, with pages still waiting for the local
-    converters; the subject in front of the others is up to the caller."""
+    converters: pages without Markdown and, with ``recheck``, pages failing their check that
+    were never read again here. The subject in front of the others is up to the caller."""
+    from . import pdf_conversion
     from .subject_model import load_subject  # heavy, and only needed here
 
     found = []
@@ -90,8 +115,15 @@ def unconverted_pdfs(workspace: Workspace) -> list[PdfWork]:
         except Exception as exc:  # one broken subject must not stop the sweep
             print(f"Could not look at the PDFs of {subject.name}: {exc}")
             continue
+        retried = pdf_conversion.retried_pages(subject) if recheck else {}
         for document in view.documents_for_export:
             missing = document.page_count - document.converted_pages
-            if missing > 0:
-                found.append(PdfWork(subject, document.key, document.title, missing))
+            again: tuple[int, ...] = ()
+            if recheck:
+                try:
+                    again = tuple(n for n in _weak(subject, document.key, document.path) if n not in retried.get(document.key, ()))
+                except Exception as exc:  # an unreadable PDF just gets no second look
+                    print(f"Could not check {document.title}: {exc}")
+            if missing > 0 or again:
+                found.append(PdfWork(subject, document.key, document.title, missing, again))
     return found

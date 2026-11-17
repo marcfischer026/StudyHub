@@ -230,6 +230,19 @@ class PdfCatchUpTests(unittest.TestCase):
         pdf_conversion.import_converted(load_subject(subject), "[[SL01 p.1]]\nAccounting slide")
         self.assertEqual([w.subject.name for w in backlog.unconverted_pdfs(self.window.workspace)], ["Mathe"])
 
+    def test_a_page_failing_its_check_is_read_again_once(self):
+        from universe.services import pdf_conversion
+        from universe.services.subject_model import load_subject
+
+        subject = self.window.workspace.subject("Accounting")
+        pdf_conversion.import_converted(load_subject(subject), "[[SL01 p.1]]\nAcc�� slide")  # a formula symbol lost
+        work = next(w for w in backlog.unconverted_pdfs(self.window.workspace) if w.subject.name == "Accounting")
+        self.assertEqual((work.missing, work.recheck, work.redo), (0, (1,), "weak"))
+        self.window.convert_pdf(work)
+        self.assertIn("Rechecking Accounting.pdf (1 page)", self.submitted[-1][1])
+        self.assertEqual(pdf_conversion.retried_pages(subject), {work.key: {1}})
+        self.assertEqual([w.subject.name for w in backlog.unconverted_pdfs(self.window.workspace)], ["Mathe"])  # what still fails is Claude's
+
 
 if __name__ == "__main__":
     unittest.main()
