@@ -95,6 +95,13 @@ def page_texts(path: Path) -> list[str]:
         return [page.get_text("text").strip() for page in doc]
 
 
+def visual_pages(path: Path) -> list[bool]:
+    """For every page, whether a picture or chart on it says what its text does not."""
+    with pymupdf.open(path) as doc:
+        template = _template_images(doc)
+        return [_is_visual(page, template) for page in doc]
+
+
 @dataclass(frozen=True)
 class Mark:
     """What the student marked on a page; ``text`` is empty for a box around a chart.

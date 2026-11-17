@@ -174,6 +174,33 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(check_page(pages[0], "## Themaa", page=1, common=common).ok)
         self.assertFalse(check_page(pages[0] + " Umsatz Gewinn Kosten", "## Themaa", page=1, common=common).ok)
 
+    def test_lost_formula_symbols_are_caught(self):
+        raw = "Eine Folge (𝑎𝑛) heißt monoton wachsend, wenn für alle Glieder 𝑎𝑛+1 ≥ 𝑎𝑛 gilt"
+        broken = check_page(raw, "Eine Folge (��) heißt monoton wachsend, wenn für alle Glieder ��+1 ≥ �� gilt")
+        self.assertFalse(broken.ok)
+        self.assertEqual(broken.garbled, 6)
+        self.assertIn("formula", broken.describe())
+        self.assertTrue(check_page(raw, "Eine Folge $(a_n)$ heißt monoton wachsend, wenn für alle Glieder $a_{n+1} \\ge a_n$ gilt").ok)
+
+    def test_slide_numbers_that_jump_are_still_page_numbers(self):
+        # a deck joined from several: page 3 shows 429, its neighbours count on in step
+        pages = [f"Logistik\n{n + 426}\nThema {chr(97 + n)}" for n in range(1, 8)]
+        offsets = pdf_conversion.printed_page_offsets(pages)
+        self.assertEqual(offsets[3], 426)
+        self.assertTrue(check_page(pages[2], "Logistik Thema c", page=3, printed_offset=offsets[3]).ok)
+
+    def test_chart_axes_are_not_page_numbers(self):
+        axis = "\n".join(str(n) for n in range(0, 11))
+        pages = [f"Umsatz\n{axis}" for _ in range(5)]
+        default = pdf_conversion.printed_page_offset(pages)
+        self.assertEqual(set(pdf_conversion.printed_page_offsets(pages).values()), {default})
+
+    def test_words_read_off_a_picture_are_not_made_up(self):
+        raw = "Überführung Inventar Bilanz Erstellen Sie aus dem Inventar eine Bilanz"
+        read = raw + " " + " ".join(f"Posten{chr(97 + i)}x Lagerhaus{chr(97 + i)}y" for i in range(10))
+        self.assertFalse(check_page(raw, read).ok)
+        self.assertTrue(check_page(raw, read, visual=True).ok)
+
 
 class ImportTests(Fixture):
     def setUp(self):

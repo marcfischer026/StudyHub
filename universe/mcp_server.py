@@ -265,7 +265,8 @@ def _needs_image(view_page, page, tight: bool) -> bool:
     kind = local_conversion.classify(page)
     raw = view_page.raw_text.strip() if view_page else ""
     visual = bool(view_page and view_page.visual)
-    return kind == local_conversion.SCAN or not raw or (not tight and (visual or kind in (local_conversion.MATH, local_conversion.TABLE)))
+    pictured = bool(view_page and "![" in view_page.markdown)  # a converter found a picture on it, whose text the PDF's may lack
+    return kind == local_conversion.SCAN or not raw or (not tight and (visual or pictured or kind in (local_conversion.MATH, local_conversion.TABLE)))
 
 
 def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict]:

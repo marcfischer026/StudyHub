@@ -42,7 +42,7 @@ except ImportError:  # optional: helper servers are then left to exit on their o
     psutil = None
 
 from .. import config
-from . import pdf_conversion
+from . import pdf_conversion, pdf_tools
 from .jobcontrol import JobControl
 
 if TYPE_CHECKING:
@@ -151,22 +151,24 @@ def _latex_broken(markdown: str) -> bool:
     return math.count("$") % 2 == 1 or math.count("{") != math.count("}") or "\\begin{" in math and math.count("\\begin{") != math.count("\\end{")
 
 
-def score(raw_text: str, markdown: str, page: int, common: frozenset[str] = frozenset(), offset: int = 0) -> float:
+def score(raw_text: str, markdown: str, page: int, common: frozenset[str] = frozenset(), offset: int = 0, visual: bool = False) -> float:
     """How well a page's Markdown matches what the PDF says, higher is better. The PDF's text
     knows the words and numbers even where its math is garbled, so typos and dropped lines show."""
     if not markdown.strip():
         return -1.0
-    check = pdf_conversion.check_page(raw_text, markdown, page, common, offset)
-    value = 0.0 if check.scanned else check.coverage - check.added - 0.02 * len(check.missing_numbers)
+    check = pdf_conversion.check_page(raw_text, markdown, page, common, offset, visual)
+    value = 0.0 if check.scanned else check.coverage - (0 if visual else check.added) - 0.02 * len(check.missing_numbers)
     value -= 0.05 * len(pdf_conversion.GARBLED.findall(markdown))  # the broken text layer leaked through
     value -= 0.1 * markdown.count("\\atop")
     value -= 0.2 * _latex_broken(markdown)
     return value
 
 
-def pick(raw_text: str, versions: dict[str, str], page: int, common: frozenset[str] = frozenset(), offset: int = 0) -> tuple[str, str]:
+def pick(
+    raw_text: str, versions: dict[str, str], page: int, common: frozenset[str] = frozenset(), offset: int = 0, visual: bool = False
+) -> tuple[str, str]:
     """``(engine, markdown)`` of the best version; Marker unless MinerU is clearly better."""
-    scores = {engine: score(raw_text, md, page, common, offset) for engine, md in versions.items()}
+    scores = {engine: score(raw_text, md, page, common, offset, visual) for engine, md in versions.items()}
     best = MARKER if MARKER in versions else next(iter(versions))
     if MINERU in versions and best == MARKER and scores[MINERU] > scores[MARKER] + MINERU_MARGIN:
         best = MINERU
@@ -332,17 +334,24 @@ class _Document:
     view: "DocumentView"
     raw: dict[int, str]
     common: frozenset[str]
-    offset: int
+    offsets: dict[int, int]  # page → how far its printed number runs ahead of it
+    visual: dict[int, bool]  # page → a picture on it holds text
     earlier: dict[int, str]  # pages converted before, which stay unless the new version scores higher
+
+    def page_args(self, number: int) -> tuple[frozenset[str], int, bool]:
+        """``common``, ``offset`` and ``visual`` for checking one page."""
+        return self.common, self.offsets.get(number, 0), self.visual.get(number, False)
 
 
 def _prepare(document: "DocumentView", earlier: dict[int, str]) -> _Document:
     raw = {p.number: p.raw_text for p in document.pages}
+    visual = {p.number: p.visual for p in document.pages}
     if not raw:
         with pymupdf.open(document.path) as source:
             raw = {n: source[n - 1].get_text() for n in range(1, source.page_count + 1)}
+        visual = dict(enumerate(pdf_tools.visual_pages(document.path), start=1))
     texts = [raw.get(n, "") for n in range(1, document.page_count + 1)]
-    return _Document(document, raw, pdf_conversion.common_terms(texts), pdf_conversion.printed_page_offset(texts), earlier)
+    return _Document(document, raw, pdf_conversion.common_terms(texts), pdf_conversion.printed_page_offsets(texts), visual, earlier)
 
 
 Step = Callable[[str, float], None]  # what runs now, and how far the batch is, 0 to 1
@@ -368,7 +377,7 @@ def convert_batch(items: list[tuple[_Document, int]], figures: Path, control: Jo
             doc, number = items[index]
             if index not in marker:
                 return True
-            check = pdf_conversion.check_page(doc.raw.get(number, ""), marker[index].markdown, number, doc.common, doc.offset)
+            check = pdf_conversion.check_page(doc.raw.get(number, ""), marker[index].markdown, number, *doc.page_args(number))
             return not (check.ok or check.scanned)
 
         second = [i for i in range(len(items)) if kinds[i] in SECOND_OPINION or doubtful(i)] if with_mineru else []
@@ -397,8 +406,9 @@ def convert_batch(items: list[tuple[_Document, int]], figures: Path, control: Jo
             if not versions:
                 continue  # missing stays missing, and the report says so
             raw = doc.raw.get(number, "")
-            engine, markdown = pick(raw, {e: p.markdown for e, p in versions.items()}, number, doc.common, doc.offset)
-            if number in doc.earlier and score(raw, doc.earlier[number], number, doc.common, doc.offset) >= score(raw, markdown, number, doc.common, doc.offset):
+            args = doc.page_args(number)
+            engine, markdown = pick(raw, {e: p.markdown for e, p in versions.items()}, number, *args)
+            if number in doc.earlier and score(raw, doc.earlier[number], number, *args) >= score(raw, markdown, number, *args):
                 result.kept.append(number)
                 continue
             result.engines[number] = engine

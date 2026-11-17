@@ -97,10 +97,14 @@ _FIGURE_LINE = re.compile(r"^\W*\[?\s*(?:Figure|Abbildung|Grafik)\s*:.*$", re.IG
 _IMAGE_LINK = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 # Math fonts without a proper Unicode map come out as Syriac to Sinhala letters or private-use
 # characters: no words to compare. U+F0xx is left out: that is where Wingdings bullets land.
-GARBLED = re.compile("[\u0700-\u0dff\u1d00-\u1dbf\ue000-\uefff\uf100-\uf8ff]")
+# U+FFFD is what a converter writes for a character it could not decode, such as the math
+# italic 𝑛 and 𝑎 of a formula.
+GARBLED = re.compile("[\u0700-\u0dff\u1d00-\u1dbf\ue000-\uefff\uf100-\uf8ff\ufffd]")
 _LATEX_COMMAND = re.compile(r"\\[a-zA-Z]+")
 _WORD = re.compile(r"[^\W\d_]{3,}")
 _NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*")  # not \d: garbled math fonts produce Tamil and Malayalam digits
+_PAGE_NUMBER = re.compile(r"(?<![0-9.,])[0-9]{1,4}(?![0-9]|[.,][0-9])")  # a whole number, as a slide prints its own
+PRINTED_WINDOW = 3  # pages either side that must count on in step for a number to be the page's own
 
 MIN_COVERAGE = 0.7  # below this share of the PDF's words, the conversion lost something
 MAX_ADDED = 0.3  # above this share of words the PDF does not have, the tool made things up
@@ -157,10 +161,13 @@ class PageCheck:
     added: float = 0.0  # share of the Markdown's words the PDF does not have
     missing_numbers: tuple[str, ...] = ()
     scanned: bool = False  # no text in the PDF to compare with
+    garbled: int = 0  # characters the converter could not decode: a formula's symbols are gone
+    visual: bool = False  # a picture on the page holds text the PDF's text layer lacks
 
     @property
     def ok(self) -> bool:
-        return self.coverage >= MIN_COVERAGE and self.added <= MAX_ADDED and not self.missing_numbers
+        added_ok = self.added <= MAX_ADDED or self.visual  # words read off a picture are not made up
+        return self.coverage >= MIN_COVERAGE and added_ok and not self.missing_numbers and not self.garbled
 
     def describe(self) -> str:
         if self.scanned:
@@ -170,18 +177,24 @@ class PageCheck:
             problems.append(f"only {self.coverage:.0%} of the PDF's words are there")
         if self.missing_numbers:
             problems.append("numbers missing: " + ", ".join(self.missing_numbers[:6]))
-        if self.added > MAX_ADDED:
+        if self.garbled:
+            problems.append(f"{self.garbled} broken characters, formula symbols lost")
+        if self.added > MAX_ADDED and not self.visual:
             problems.append(f"{self.added:.0%} of the words are not in the PDF")
         return "; ".join(problems) or "matches the PDF"
 
 
-def check_page(raw_text: str, markdown: str, page: int = 0, common: frozenset[str] = frozenset(), printed_offset: int = 0) -> PageCheck:
+def check_page(
+    raw_text: str, markdown: str, page: int = 0, common: frozenset[str] = frozenset(), printed_offset: int = 0, visual: bool = False
+) -> PageCheck:
     """``common`` words and numbers repeat through the document (the lecturer's name and the date
     in a running header), which the tool may drop, as it may the page's own number, also as
-    printed on the slide (``printed_offset``)."""
+    printed on the slide (``printed_offset``). ``visual``: the page shows a picture whose text a
+    converter may read, so words the PDF's text layer lacks are no sign of made-up content."""
+    garbled = len(GARBLED.findall(markdown))
     raw_words = _words(raw_text)
     if not raw_words and not _numbers(raw_text):
-        return PageCheck(scanned=True)
+        return PageCheck(scanned=True, garbled=garbled)
     own_text = _LATEX_COMMAND.sub(" ", _FIGURE_LINE.sub("", _IMAGE_LINK.sub("", markdown)))
     words = _words(own_text)
     expected = raw_words - common
@@ -189,7 +202,7 @@ def check_page(raw_text: str, markdown: str, page: int = 0, common: frozenset[st
     added = len(words - raw_words) / len(words) if words else 0.0
     ignored = common | {str(page), str(page + printed_offset)}
     missing = sorted((_numbers(raw_text) - _numbers(markdown)) - ignored, key=lambda n: (len(n), n))
-    return PageCheck(coverage, added, tuple(missing))
+    return PageCheck(coverage, added, tuple(missing), garbled=garbled, visual=visual)
 
 
 def common_terms(raw_texts: list[str]) -> frozenset[str]:
@@ -209,6 +222,24 @@ def printed_page_offset(raw_texts: list[str]) -> int:
     hits = {offset: sum(str(page + offset) in numbers for page, numbers in enumerate(found, start=1)) for offset in range(-3, 301)}  # a later block of one lecture starts at slide 24
     best = max(hits, key=lambda offset: hits[offset])
     return best if hits[best] >= 3 and hits[best] > len(found) / 3 else 0
+
+
+def printed_page_offsets(raw_texts: list[str]) -> dict[int, int]:
+    """Page → how far its printed number runs ahead of it. Where a deck skips divider slides or
+    several decks are joined, the offset changes along the way: a number counts as the page's
+    when the pages around it count on in step with it. Numbers that repeat next door (years,
+    chart axes) are not page numbers; a page with no clear winner keeps the document's offset."""
+    default = printed_page_offset(raw_texts)
+    lone = [{int(n) for n in _PAGE_NUMBER.findall(text)} for text in raw_texts]
+    offsets = {}
+    for index, numbers in enumerate(lone):
+        near = [j for j in range(max(0, index - PRINTED_WINDOW), min(len(lone), index + PRINTED_WINDOW + 1)) if j != index]
+        repeated = set().union(*(lone[j] for j in near)) if near else set()  # a page's own number never shows again next door
+        support = {x - index: sum(x + j - index in lone[j] for j in near) for x in numbers - repeated}
+        best = max(support.values(), default=0)
+        winners = [offset for offset, count in support.items() if count == best]
+        offsets[index + 1] = winners[0] - 1 if best >= 2 and len(winners) == 1 else default
+    return offsets
 
 
 # --- parsing what came back --------------------------------------------------
@@ -648,11 +679,12 @@ def _import_pages(view: "SubjectView", pages: list[tuple[int, int, str]], report
         stored = load_pages(view.subject, document.key) | new_pages
         save_pages(view.subject, document.key, document.title, document.ref, stored)
         raw = {p.number: p.raw_text for p in document.pages} or dict(enumerate(pdf_tools.page_texts(document.path), start=1))
-        common, offset = common_terms(list(raw.values())), printed_page_offset([raw.get(n, "") for n in range(1, document.page_count + 1)])
+        common, offsets = common_terms(list(raw.values())), printed_page_offsets([raw.get(n, "") for n in range(1, document.page_count + 1)])
+        visual = {p.number: p.visual for p in document.pages} or dict(enumerate(pdf_tools.visual_pages(document.path), start=1))
         doc_report = DocumentReport(document.ref, document.title, sorted(new_pages))
         doc_report.missing = [n for n in range(1, document.page_count + 1) if n not in stored]
         for page in sorted(new_pages):
-            result = check_page(raw.get(page, ""), new_pages[page], page, common, offset)
+            result = check_page(raw.get(page, ""), new_pages[page], page, common, offsets.get(page, 0), visual.get(page, False))
             if not result.ok:
                 doc_report.weak.append((page, result.describe()))
         report.documents.append(doc_report)
