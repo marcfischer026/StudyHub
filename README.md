@@ -69,6 +69,24 @@ Apple Silicon's GPU and unified memory run small models fast enough for everyday
 
 **Battery:** background AI pauses on battery below 20 %, a local model idle for 5 minutes is unloaded from memory, and the status bar shows CPU, GPU and battery while AI work runs ([`system_monitor.py`](universe/services/system_monitor.py), [`lmstudio.py`](universe/services/lmstudio.py)).
 
+## Claude as a connector (no copy & paste)
+
+UniVerse also runs as a local MCP server ([`mcp_server.py`](universe/mcp_server.py)), so Claude Desktop or Claude Code works on the material directly: it reads the export, writes its JSON Lines reply back through the same checks as a pasted reply, fixes what the checks report, and can convert PDF pages from their images instead of the Gemini/Copilot step. Tools: `list_subjects`, `pages_to_convert`/`submit_converted`, `start_round`, `read_material`, `submit_reply`, `weak_spot_round`, `undo_last_import`.
+
+Add it to `~/Library/Application Support/Claude/claude_desktop_config.json` and restart Claude:
+
+```json
+"mcpServers": {
+  "universe": {
+    "command": "/path/to/Learning hub/.venv/bin/python",
+    "args": ["-m", "universe.mcp_server"],
+    "env": {"PYTHONPATH": "/path/to/Learning hub"}
+  }
+}
+```
+
+Then ask Claude, for example: *"Use UniVerse: convert the missing pages of Finanzbuchführung, then do a study round and submit the reply."* It works on `~/.universe_data`; reopen the subject in UniVerse to see the result.
+
 ## Architecture
 
 ```mermaid
