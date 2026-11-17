@@ -28,10 +28,21 @@ except ImportError:
     pygame = None
 
 
+class PlaybackUnavailable(RuntimeError):
+    """The audio output could not be opened (device busy, switched or gone)."""
+
+
 class AudioPlayer:
+    """Selecting a file never touches the audio output; it is opened on the first
+    ``play()``. A busy or just-switched output device (CoreAudio's ``'what'``
+    error, e.g. while a Bluetooth headset is in call mode) then only fails that
+    one press, and the next press retries with a fresh mixer."""
+
     def __init__(self):
         self.path: Path | None = None
         self.duration = 0.0
+        self._source: Path | None = None  # what the mixer actually decodes
+        self._loaded = False  # ``_source`` is loaded into the open mixer
         self._offset = 0.0
         self._paused_pos: float | None = None
         self._ready = False
@@ -40,17 +51,39 @@ class AudioPlayer:
     def available() -> bool:
         return pygame is not None
 
-    def _ensure_mixer(self) -> None:
+    def _open_output(self) -> None:
         if pygame is None:
-            raise RuntimeError("pygame is not installed — audio playback is disabled.")
-        if not self._ready:
-            pygame.mixer.init()
+            raise PlaybackUnavailable("pygame is not installed — audio playback is disabled.")
+        if self._ready:
+            return
+        last: Exception | None = None
+        for _ in range(2):  # a stale CoreAudio queue often opens fine on the second try
+            try:
+                pygame.mixer.init()
+            except pygame.error as exc:
+                last = exc
+                pygame.mixer.quit()
+                continue
             self._ready = True
+            self._loaded = False
+            return
+        raise PlaybackUnavailable(
+            f"The audio output could not be opened ({last}). Check the output device "
+            "(headphones, Bluetooth) and press play again."
+        )
+
+    def _close_output(self) -> None:
+        if self._ready:
+            pygame.mixer.quit()
+        self._ready = False
+        self._loaded = False
 
     def load(self, path: Path) -> None:
-        self._ensure_mixer()
         source = playable_path(path)
-        pygame.mixer.music.load(str(source))
+        if self._loaded:
+            pygame.mixer.music.unload()
+        self._loaded = False
+        self._source = source
         self.path = path  # the lecture's file; ``source`` may be a playback copy
         self.duration = duration(source)
         self._offset = 0.0
@@ -58,7 +91,7 @@ class AudioPlayer:
 
     @property
     def playing(self) -> bool:
-        return self._ready and pygame.mixer.music.get_busy()
+        return self._loaded and pygame.mixer.music.get_busy()
 
     def position(self) -> float:
         if self._paused_pos is not None:
@@ -68,21 +101,40 @@ class AudioPlayer:
         return self._offset + max(0, pygame.mixer.music.get_pos()) / 1000.0
 
     def play(self, start: float | None = None) -> None:
-        if self.path is None:
+        if self.path is None or self._source is None:
             return
-        self._ensure_mixer()
         if start is None:
             start = self._paused_pos if self._paused_pos is not None else self._offset
         if self.duration:
             start = min(max(0.0, start), self.duration)
+        try:
+            start = self._start(start)
+        except pygame.error:
+            # The output device changed under an open mixer: reopen it once.
+            self._close_output()
+            try:
+                start = self._start(start)
+            except pygame.error as exc:
+                self._close_output()
+                raise PlaybackUnavailable(
+                    f"The audio output could not be started ({exc}). Check the output "
+                    "device (headphones, Bluetooth) and press play again."
+                ) from exc
+        self._offset = start
+        self._paused_pos = None
+
+    def _start(self, start: float) -> float:
+        self._open_output()
+        if not self._loaded:
+            pygame.mixer.music.load(str(self._source))
+            self._loaded = True
         try:
             pygame.mixer.music.play(start=start)
         except pygame.error:
             # Some codecs cannot seek; fall back to playing from the top.
             pygame.mixer.music.play()
             start = 0.0
-        self._offset = start
-        self._paused_pos = None
+        return start
 
     def pause(self) -> None:
         if self.playing:
@@ -100,15 +152,17 @@ class AudioPlayer:
             self._offset = max(0.0, seconds)
 
     def stop(self) -> None:
-        if self._ready:
+        if self._loaded:
             pygame.mixer.music.stop()
         self._offset = 0.0
         self._paused_pos = None
 
     def unload(self) -> None:
         self.stop()
-        if self._ready:
+        if self._loaded:
             pygame.mixer.music.unload()
+        self._loaded = False
+        self._source = None
         self.path = None
         self.duration = 0.0
 

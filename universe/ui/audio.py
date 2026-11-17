@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import LANGUAGES, Settings, installed_models
-from ..services.audio_player import AudioPlayer, duration, needs_playback_copy
+from ..services.audio_player import AudioPlayer, PlaybackUnavailable, duration, needs_playback_copy
 from ..services.audio_recorder import AudioRecorder
 from ..services import live_check
 from ..services.live_check import LiveMonitor, LiveStatus
@@ -245,15 +245,22 @@ class AudioController(QObject):
 
     def toggle_play(self) -> None:
         if self.player.path is not None:
-            self.player.toggle()
+            self._playing(self.player.toggle)
 
     def seek(self, seconds: float, play: bool = True) -> None:
         if self.player.path is None:
             return
         if play:
-            self.player.play(max(0.0, seconds))
+            self._playing(lambda: self.player.play(max(0.0, seconds)))
         else:
-            self.player.seek(seconds)
+            self._playing(lambda: self.player.seek(seconds))
+
+    def _playing(self, action) -> None:
+        """Run a play/seek action; a busy output device becomes a message, not a crash."""
+        try:
+            action()
+        except PlaybackUnavailable as exc:
+            self.error.emit(f"Cannot play {self.player.path.name}: {exc}")
 
     def _on_tick(self) -> None:
         if (
