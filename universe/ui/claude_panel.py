@@ -60,6 +60,7 @@ WATCH_MS = 1000
 MAX_LISTED = 8  # issues spelled out in a report; the fix request has them all
 ROLE = Qt.ItemDataRole.UserRole
 
+SETTLE_MS = 250  # a subject picked with the tab open is read once the clicking stops
 study_pool = QThreadPool()  # one job at a time: reading, exporting and merging never overlap
 study_pool.setMaxThreadCount(1)
 
@@ -159,6 +160,8 @@ class WrapButton(QWidget):
 class ScopedPanel(QWidget):
     """Bound to a subject. Reads its data only while on screen, so clicking through lectures stays instant."""
 
+    follows_lecture = True  # False: shows the whole subject, so opening another of its lectures changes nothing
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.subject: Subject | None = None
@@ -166,6 +169,9 @@ class ScopedPanel(QWidget):
         self._dirty = True
 
     def set_scope(self, subject: Subject | None, lecture: Lecture | None) -> None:
+        if not self.follows_lecture and not self._dirty and same_subject(subject, self.subject):
+            self.lecture = lecture
+            return
         self.subject, self.lecture = subject, lecture
         self.mark_changed()
 
@@ -173,6 +179,10 @@ class ScopedPanel(QWidget):
         self._dirty = True
         if self.isVisible():
             self.refresh()
+
+    def mark_stale(self) -> None:
+        """Something it reads changed, but nothing on screen has to follow at once: re-read on the next look."""
+        self._dirty = True
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -387,6 +397,9 @@ class ClaudePanel(ScopedPanel):
         self._jobs: set[Worker] = set()
         self._running = 0
         self._generation = 0  # a newer choice makes a waiting plan pointless
+        # Clicking through subjects with this tab open reads only the one the student stops at.
+        self._settle = QTimer(self, singleShot=True, interval=SETTLE_MS)
+        self._settle.timeout.connect(lambda: self._dirty and self.isVisible() and self.refresh())
         self._parts: dict[str, set[int]] = {}  # export id → parts seen, for multi-part replies
         self._own_copies: set[str] = set()  # what this tab itself put on the clipboard
         self._imported: set[str] = set()  # replies taken in, so a copied part counts once
@@ -634,7 +647,14 @@ class ClaudePanel(ScopedPanel):
             if self.scope.currentData() == "lecture":
                 self.replan()
             return
-        super().set_scope(subject, lecture)
+        if same or not self.isVisible():
+            super().set_scope(subject, lecture)
+            return
+        self.subject, self.lecture, self._dirty = subject, lecture, True
+        if subject is not None:
+            self.busy.setText(f"Reading {subject.name}…")
+            self.busy.show()
+        self._settle.start()
 
     def _new_subject(self) -> None:
         self.view = self.plan = self.result = self.checked = self.conversion = None

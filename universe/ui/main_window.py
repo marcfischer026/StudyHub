@@ -570,6 +570,7 @@ class MainWindow(QMainWindow):
         self.audio.status.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.audio.stopSuggested.connect(self._suggest_stop)
 
+        self.notes.saved.connect(self.ai.mark_stale)  # the Guide and Progress tabs read the notes
         self.notes.seekRequested.connect(self._seek_from_notes)
         self.notes.anchorActivated.connect(self._jump_to_anchor)
         self.transcript.seekRequested.connect(self._seek_audio)

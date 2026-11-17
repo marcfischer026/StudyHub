@@ -29,16 +29,18 @@ import json
 import re
 import threading
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from ..config import cache_dir
 from ..professors import ProfessorProfile, ProfessorStore
 from ..storage import (
     DOC_TYPES,
     Document,
     Lecture,
     Subject,
+    atomic_write_text,
     clock_time,
     read_json,
     read_slide_marks,
@@ -79,8 +81,71 @@ def document_key(path: Path) -> tuple[str, int]:
     stat = path.stat()
     cache = (str(path), stat.st_mtime_ns, stat.st_size)
     if cache not in _keys:
-        _keys[cache] = pdf_tools.content_key(path)
+        _keys[cache] = _on_disk("key", path, pdf_tools.content_key, list, lambda value: (str(value[0]), int(value[1])))
     return _keys[cache]
+
+
+_reads: dict[tuple[str, str], tuple[tuple[int, int], object]] = {}  # (what, path) -> (stat, result)
+
+
+def _remembered(what: str, read, path: Path):
+    """``read(path)``, remembered until the file changes. Reading a deck's pages (tables, pictures)
+    takes seconds and holds the interpreter, so the UI stalls while a panel re-reads a subject on
+    every switch. One entry per file: a changed PDF replaces its old reading."""
+    stat = path.stat()
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    key = (what, str(path))
+    hit = _reads.get(key)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    result = read(path)
+    _reads[key] = (stamp, result)
+    return result
+
+
+_READER = hashlib.sha256(Path(pdf_tools.__file__).read_bytes()).hexdigest()[:12]  # a new reader reads again
+
+
+def _on_disk(what: str, path: Path, read, save, load):
+    """``read(path)``, kept on disk until the file (or ``pdf_tools``) changes: the first look at a
+    subject after a start would otherwise read every deck again. ``save``/``load`` turn the result
+    into JSON and back."""
+    stat = path.stat()
+    stamp = [stat.st_mtime_ns, stat.st_size, _READER]
+    file = cache_dir("pdf") / f"{hashlib.sha256(str(path).encode()).hexdigest()[:24]}.{what}.json"
+    saved = read_json(file)
+    if saved.get("stamp") == stamp:
+        try:
+            return load(saved["value"])
+        except (KeyError, TypeError, ValueError):
+            pass  # an older or damaged copy: read the PDF
+    result = read(path)
+    try:
+        atomic_write_text(file, json.dumps({"stamp": stamp, "value": save(result)}, ensure_ascii=False))
+    except OSError:
+        pass  # only a cache
+    return result
+
+
+def _read_pages_once(path: Path) -> tuple[pdf_tools.PageContent, ...]:
+    return _on_disk(
+        "pages",
+        path,
+        lambda p: tuple(pdf_tools.read_pages(p)),
+        lambda pages: [asdict(page) for page in pages],
+        lambda value: tuple(
+            pdf_tools.PageContent(p["number"], p["text"], tuple(p["tables"]), tuple(Mark(**m) for m in p["marks"]), p["visual"])
+            for p in value
+        ),
+    )
+
+
+def read_pages(path: Path) -> tuple[pdf_tools.PageContent, ...]:
+    return _remembered("pages", _read_pages_once, path)
+
+
+def page_marks(path: Path) -> dict[int, tuple]:
+    return dict(_remembered("marks", pdf_tools.page_marks, path))
 
 
 class IdRegistry:
@@ -317,10 +382,10 @@ def doc_prefix(types: tuple[str, ...] | list[str]) -> str:
 
 def _load_pages(subject: Subject, primary: Path, copies: list[Path], key: str) -> tuple[PageView, ...]:
     converted = pdf_conversion.load_pages(subject, key)
-    contents = pdf_tools.read_pages(primary)
+    contents = read_pages(primary)
     extra_marks: dict[int, tuple[Mark, ...]] = {}
     for copy in copies:
-        for number, marks in pdf_tools.page_marks(copy).items():
+        for number, marks in page_marks(copy).items():
             extra_marks[number] = extra_marks.get(number, ()) + marks
     terms = pdf_conversion.page_terms([c.text for c in contents])
     offsets = pdf_conversion.printed_page_offsets([c.text for c in contents])

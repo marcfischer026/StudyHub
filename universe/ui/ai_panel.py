@@ -130,6 +130,11 @@ class AIPanel(QWidget):
         for panel in (self.tutor, self.claude, self.practice, self.guide, self.progress):
             panel.mark_changed()
 
+    def mark_stale(self) -> None:
+        """Notes were saved: the tabs re-read once they are looked at again, not right now."""
+        for panel in (self.tutor, self.claude, self.practice, self.guide, self.progress):
+            panel.mark_stale()
+
     def refresh_except_progress(self) -> None:
         for panel in (self.tutor, self.claude, self.practice, self.guide):
             panel.mark_changed()

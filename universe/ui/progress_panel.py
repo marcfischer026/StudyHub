@@ -159,6 +159,7 @@ class HistoryChart(QWidget):
 
 
 class ProgressPanel(ScopedPanel):
+    follows_lecture = False
     status = Signal(str)
     practiseTopic = Signal(str)  # topic id
     examChanged = Signal()

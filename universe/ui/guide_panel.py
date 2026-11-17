@@ -102,6 +102,7 @@ def _source_order(item: dict) -> tuple:
 
 
 class GuidePanel(ScopedPanel):
+    follows_lecture = False
     status = Signal(str)
     sourceActivated = Signal(dict)  # a durable source
     changed = Signal()  # a suggestion was decided
