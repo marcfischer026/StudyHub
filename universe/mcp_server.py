@@ -6,8 +6,9 @@ Claude Desktop (or Claude Code) starts it as a local connector. The tools are th
 the Claude tab, through the same functions: ``start_round`` writes the export and hands back the
 prompt, ``read_material`` the files, ``submit_reply`` sends the JSON Lines through
 ``claude_reply``'s checks into the study store and answers with what to fix, so Claude can fix it
-in the same conversation. ``pages_to_convert`` / ``submit_converted`` replace the Gemini/Copilot
-step for PDFs: Claude sees the page images and writes the Markdown itself.
+in the same conversation. PDFs are converted on this Mac by the app's own converters;
+``pages_to_convert`` / ``submit_converted`` give Claude only what they got wrong (or everything,
+without them), each page as text where its PDF text is enough and as an image only where not.
 
 No SDK: the protocol is JSON-RPC 2.0, one message per line, and this file needs nothing beyond
 what the app already has. stdout belongs to the protocol, so anything printed goes to stderr.
@@ -15,6 +16,7 @@ what the app already has. stdout belongs to the protocol, so anything printed go
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import sys
@@ -24,8 +26,11 @@ from typing import Callable
 
 PROTOCOL = "2025-06-18"
 CHUNK = 100_000  # characters per read_material call; a tool result much bigger gets cut by clients
-PAGES_PER_CALL = 5  # page images per pages_to_convert call
+PAGES_PER_CALL = 5  # pages per pages_to_convert call
 MAX_PAGES_PER_CALL = 10
+IMAGE_DPI = 100  # a 16:9 slide at about 1000x560: roughly 750 tokens, and still sharp enough for formulas
+TIGHT_DPI = 80
+TIGHT_BUDGET = 60_000  # a round when Claude's limit is scarce: fewer lectures per round
 PENDING_FILE = "mcp reply parts.jsonl"  # parts of a reply with "more":true, until the last one arrives
 
 REPLY_NOTE = """
@@ -49,8 +54,8 @@ instead of a code block, and fix what it reports."""
 CONVERT_NOTE = """
 
 ---
-You are connected to UniVerse through tools. The pages above are images of the PDF; the stamp of each page
-is given before its image, as the PDF itself has none. Send the Markdown, every page starting with its stamp,
+You are connected to UniVerse through tools. Each page above comes as its stamp, then an image of the page
+or, where that is enough, the PDF's own text; the image itself carries no stamp. Send the Markdown, every page starting with its stamp,
 with submit_converted (subject "{subject}"). Then call pages_to_convert again for the next pages."""
 
 
@@ -106,7 +111,7 @@ def _latest_export(subject) -> Path:
     return folders[-1]
 
 
-def start_round(subject: str, scope: str = "next", lecture: str = "", include_side_talk: bool = False, long_context: bool = False) -> str:
+def start_round(subject: str, scope: str = "next", lecture: str = "", include_side_talk: bool = False, long_context: bool = False, tight: bool = False) -> str:
     from .services import claude_export
     from .services.study_store import StudyStore
 
@@ -120,13 +125,17 @@ def start_round(subject: str, scope: str = "next", lecture: str = "", include_si
         if found is None:
             raise ToolError(f'No lecture "{lecture}" in {target.name}: give its name or ref, e.g. L03.')
         lecture = found.ref
-    budget = claude_export.LONG_BUDGET if long_context else claude_export.CHAT_BUDGET
+    budget = TIGHT_BUDGET if tight else claude_export.LONG_BUDGET if long_context else claude_export.CHAT_BUDGET
+    include_side_talk = include_side_talk and not tight
     knowledge = store.knowledge()
     plan = claude_export.plan_export(view, knowledge, scope, lecture, budget, include_side_talk, store.events())
     result = claude_export.write_export(view, plan, knowledge, store.events())
     _pending_path(target).unlink(missing_ok=True)  # parts of an older round do not belong to this one
     files = ", ".join(f"{p.name} ({p.stat().st_size // 1000} kB)" for p in result.attach)
     warnings = "".join(f"\n(UniVerse: {w})" for w in plan.warnings)
+    if plan.left_out:
+        warnings += f"\n(UniVerse: {len(plan.left_out)} more lectures wait for the next round, to keep this one inside the budget.)"
+    warnings += f"\n(UniVerse: this round is about {result.tokens:,} tokens to read.)"
     return result.prompt + REPLY_NOTE.format(subject=target.name, files=files) + warnings
 
 
@@ -202,38 +211,79 @@ def weak_spot_round(subject: str, kind: str = "questions") -> str:
     return build(_load(target), knowledge, store.events()) + TUTOR_NOTE.format(subject=target.name)
 
 
-def _missing_pages(view) -> list[tuple[object, int]]:
+def _work(view) -> tuple[list[tuple[object, int]], list[tuple[object, int]]]:
+    """``(missing, weak)``: pages without Markdown, and converted pages whose Markdown does not
+    match the PDF's own text. A scan has nothing to compare with, so it never counts as weak."""
     from .services import pdf_conversion
 
-    missing = []
+    missing, weak = [], []
     for document in view.documents:
         if document.excluded:
             continue
         done = pdf_conversion.load_pages(view.subject, document.key)
         missing += [(document, n) for n in range(1, document.page_count + 1) if n not in done]
-    return missing
+        weak += [(document, p.number) for p in document.pages if p.converted and p.check is not None and not p.check.scanned and not p.check.ok]
+    return missing, weak
 
 
-def pages_to_convert(subject: str, max_pages: int = PAGES_PER_CALL) -> list[dict]:
-    from .services import api_mode, pdf_conversion
+def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
+    """What only Claude can do, and how many pages this Mac converts by itself. With the local
+    converters installed the app catches up on missing pages in the background, so Claude only
+    gets the pages they got wrong; without them, everything missing."""
+    from .services import local_conversion
+
+    missing, weak = _work(view)
+    if local_conversion.installed():
+        return [(d, n, "weak") for d, n in weak], len(missing)
+    return [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
+
+
+def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict]:
+    """The cheapest form that is still enough: a page whose PDF text says it all goes as text
+    (a few hundred tokens), only scans, formulas, tables and figures as an image (about a
+    thousand). With ``tight`` only a page without usable text goes as an image."""
+    from .services import local_conversion, pdf_conversion
+
+    view_page = document.page(number)
+    raw = view_page.raw_text.strip() if view_page else ""
+    kind = local_conversion.classify(page)
+    visual = bool(view_page and view_page.visual)
+    as_image = kind == local_conversion.SCAN or not raw or (not tight and (visual or kind in (local_conversion.MATH, local_conversion.TABLE)))
+    stamp = pdf_conversion.stamp(document.ref, number)
+    head = stamp
+    if why == "weak" and view_page and view_page.check:
+        head += f"  (the earlier conversion does not match the PDF: {view_page.check.describe()})"
+    entry = [_text(head)]
+    if as_image:
+        pixmap = page.get_pixmap(dpi=TIGHT_DPI if tight else IMAGE_DPI)
+        entry.append({"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(pixmap.tobytes("jpeg", jpg_quality=70)).decode()})
+    else:
+        entry.append(_text(f"No image needed: the PDF's own text of this page follows, word for word. Turn it into the page's Markdown.\n```\n{raw}\n```"))
+    if why == "weak" and view_page and view_page.markdown:
+        entry.append(_text(f"The earlier Markdown, to correct:\n```markdown\n{view_page.markdown.strip()}\n```"))
+    return entry
+
+
+def pages_to_convert(subject: str, max_pages: int = PAGES_PER_CALL, tight: bool = False) -> list[dict]:
+    import pymupdf
+
+    from .services import pdf_conversion
 
     target = _subject(subject)
-    missing = _missing_pages(_load(target))
-    if not missing:
-        return [_text("Every page of this subject is converted already.")]
+    view = _load(target)
+    todo, local = _for_claude(view)
+    local_note = f"{local} pages are being converted on this Mac by UniVerse itself (it catches up in the background while it runs); leave those alone." if local else ""
+    if not todo:
+        return [_text(" ".join(filter(None, ["Nothing for you to convert.", local_note])))]
     count = max(1, min(int(max_pages), MAX_PAGES_PER_CALL))
-    document = missing[0][0]
-    pages = [n for d, n in missing if d is document][:count]
-    first, last = pages[0], pages[-1]
+    document = todo[0][0]
+    batch = [(n, why) for d, n, why in todo if d is document][:count]
     content = [_text(pdf_conversion.PROMPT)]
-    images = api_mode._page_images(document, first, last)
-    for number, url in zip(range(first, last + 1), images):
-        if number not in pages:
-            continue
-        content.append(_text(pdf_conversion.stamp(document.ref, number)))
-        content.append({"type": "image", "mimeType": "image/jpeg", "data": url.split(",", 1)[1]})
-    left = len(missing) - len(pages)
-    content.append(_text(CONVERT_NOTE.format(subject=target.name) + f"\n{left} pages of {target.name} are left after these."))
+    with pymupdf.open(document.path) as pdf:
+        for number, why in batch:
+            content += _page_entry(document, number, why, pdf[number - 1], tight)
+    left = len(todo) - len(batch)
+    content.append(_text(CONVERT_NOTE.format(subject=target.name) + f"\n{left} pages are left for you after these. {local_note}".rstrip()))
     return content
 
 
@@ -242,8 +292,8 @@ def submit_converted(subject: str, markdown: str) -> str:
 
     target = _subject(subject)
     report = pdf_conversion.import_converted(_load(target), markdown)
-    left = len(_missing_pages(_load(target)))
-    return f"{report.summary()}\n{left} pages still to convert." + ("" if left else " All done.")
+    left, local = _for_claude(_load(target))
+    return f"{report.summary()}\n{len(left)} pages left for you" + (f", {local} more for the converters on this Mac." if local else ".")
 
 
 def undo_last_import(subject: str) -> str:
@@ -269,6 +319,7 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "lecture": {"type": "string", "description": "For scope lecture: its name or ref, e.g. L03."},
             "include_side_talk": {"type": "boolean", "description": "Also send lines sorted out as side talk, to check them."},
             "long_context": {"type": "boolean", "description": "Plan for a long-context conversation instead of a normal chat."},
+            "tight": {"type": "boolean", "description": "The usage limit is scarce: a smaller round (fewer lectures, no side talk); the rest waits for later rounds."},
         },
         ["subject"],
     ),
@@ -295,9 +346,14 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "pages_to_convert": (
         pages_to_convert,
-        "The next PDF pages that have no Markdown yet, as images with their stamps and the conversion rules. Convert them "
-        "and send the Markdown with submit_converted. Do this before start_round when pages are unconverted.",
-        {"subject": _SUBJECT, "max_pages": {"type": "integer", "description": f"Pages per call, 1 to {MAX_PAGES_PER_CALL}, default {PAGES_PER_CALL}."}},
+        "The PDF pages only you can convert: the ones UniVerse's own converters on this Mac got wrong (or every missing "
+        "page, when they are not installed). Each comes in the cheapest form that is enough: the PDF's text, or an image "
+        "only for scans, formulas, tables and figures. Convert them and send the Markdown with submit_converted.",
+        {
+            "subject": _SUBJECT,
+            "max_pages": {"type": "integer", "description": f"Pages per call, 1 to {MAX_PAGES_PER_CALL}, default {PAGES_PER_CALL}."},
+            "tight": {"type": "boolean", "description": "The usage limit is scarce: images only for pages without any text, and smaller."},
+        },
         ["subject"],
     ),
     "submit_converted": (
@@ -350,8 +406,9 @@ def handle(message: dict) -> dict | None:
             "protocolVersion": params.get("protocolVersion") or PROTOCOL,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "universe", "version": "1.0"},
-            "instructions": "UniVerse is the student's study app. Start with list_subjects. Convert unconverted PDF pages "
-            "with pages_to_convert, then start_round, read every file, and send the reply with submit_reply until it is clean.",
+            "instructions": "UniVerse is the student's study app. Start with list_subjects. Convert the pages pages_to_convert "
+            "gives you, then start_round, read every file, and send the reply with submit_reply until it is clean. When the "
+            "student says their usage limit is scarce, pass tight: true.",
         }
     elif method == "tools/list":
         result = {"tools": _tool_list()}

@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -18,7 +19,7 @@ os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
 from tests.test_claude_reply import END, HEAD, OBJECTIVE, TOPIC, build_subject, jsonl  # noqa: E402
 
 from universe import mcp_server  # noqa: E402
-from universe.services import pdf_conversion  # noqa: E402
+from universe.services import local_conversion, pdf_conversion  # noqa: E402
 from universe.services.study_store import StudyStore  # noqa: E402
 from universe.storage import Workspace  # noqa: E402
 
@@ -76,19 +77,47 @@ class ServerTests(unittest.TestCase):
         undone, _ = self.call("undo_last_import", subject=self.name)
         self.assertIn("undone", undone)
 
-    def test_pdf_pages_come_as_images_and_go_back_as_markdown(self):
-        result = self.rpc("tools/call", {"name": "pages_to_convert", "arguments": {"subject": self.name, "max_pages": 2}})["result"]
-        images = [c for c in result["content"] if c["type"] == "image"]
-        self.assertEqual(len(images), 2)
-        self.assertEqual(images[0]["mimeType"], "image/jpeg")
-        stamps = [c["text"] for c in result["content"] if c["type"] == "text" and c["text"].startswith("[[")]
-        ref = stamps[0][2:].split()[0]
-        markdown = f"[[{ref} p.1]]\nDie Passivseite zeigt die Mittelherkunft\n\n[[{ref} p.2]]\nDie Aktivseite zeigt die Mittelverwendung\n"
-        saved, error = self.call("submit_converted", subject=self.name, markdown=markdown)
+    def pages(self, **arguments) -> list[dict]:
+        return self.rpc("tools/call", {"name": "pages_to_convert", "arguments": {"subject": self.name, **arguments}})["result"]["content"]
+
+    def ref(self) -> str:
+        return next(d.ref for d in mcp_server._load(self.subject).documents if d.title.startswith("VL"))
+
+    def test_text_pages_go_as_text_images_only_where_needed(self):
+        with mock.patch.object(local_conversion, "installed", return_value=False):
+            content = self.pages(max_pages=4)
+            ref = self.ref()
+            stamps = [c["text"] for c in content if c["type"] == "text" and c["text"].startswith(f"[[{ref}")]
+            self.assertEqual(len(stamps), 4)
+            self.assertEqual(len([c for c in content if c["type"] == "image"]), 2)  # page 3 has no text, page 4 a drawing
+            tight = self.pages(max_pages=4, tight=True)
+            self.assertEqual(len([c for c in tight if c["type"] == "image"]), 1)  # only the page without any text
+            self.assertTrue(any("Mittelherkunft" in c.get("text", "") for c in content))
+            markdown = f"[[{ref} p.1]]\nDie Passivseite zeigt die Mittelherkunft\n\n[[{ref} p.2]]\nDie Aktivseite zeigt die Mittelverwendung\n"
+            saved, error = self.call("submit_converted", subject=self.name, markdown=markdown)
         self.assertFalse(error, saved)
-        view = mcp_server._load(self.subject)
-        document = next(d for d in view.documents if d.ref == ref)
-        self.assertEqual(sorted(pdf_conversion.load_pages(self.subject, document.key)), [1, 2])
+        document = next(d for d in mcp_server._load(self.subject).documents if d.ref == ref)
+        self.assertLessEqual({1, 2}, set(pdf_conversion.load_pages(self.subject, document.key)))
+
+    def test_with_local_converters_claude_only_gets_what_they_got_wrong(self):
+        with mock.patch.object(local_conversion, "installed", return_value=True):
+            text = "\n".join(c.get("text", "") for c in self.pages())
+            self.assertIn("Nothing for you", text)
+            self.assertIn("on this Mac", text)
+            ref = self.ref()
+            self.call("submit_converted", subject=self.name, markdown=f"[[{ref} p.1]]\nGanz etwas anderes 4711\n")
+            content = self.pages()
+        texts = "\n".join(c.get("text", "") for c in content)
+        self.assertIn(f"[[{ref} p.1]]", texts)
+        self.assertIn("does not match the PDF", texts)
+        self.assertIn("Ganz etwas anderes", texts)  # the earlier Markdown, to correct
+        self.assertNotIn(f"[[{ref} p.2]]", texts)  # missing, so left to this Mac
+        self.assertEqual([c for c in content if c["type"] == "image"], [])
+
+    def test_tight_rounds_are_smaller(self):
+        prompt, error = self.call("start_round", subject=self.name, scope="all", tight=True)
+        self.assertFalse(error, prompt)
+        self.assertIn("tokens to read", prompt)
 
     def test_mistakes_are_answers_not_crashes(self):
         for tool, arguments in (

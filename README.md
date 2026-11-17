@@ -71,7 +71,7 @@ Apple Silicon's GPU and unified memory run small models fast enough for everyday
 
 ## Claude as a connector (no copy & paste)
 
-UniVerse also runs as a local MCP server ([`mcp_server.py`](universe/mcp_server.py)), so Claude Desktop or Claude Code works on the material directly: it reads the export, writes its JSON Lines reply back through the same checks as a pasted reply, fixes what the checks report, and can convert PDF pages from their images instead of the Gemini/Copilot step. Tools: `list_subjects`, `pages_to_convert`/`submit_converted`, `start_round`, `read_material`, `submit_reply`, `weak_spot_round`, `undo_last_import`.
+UniVerse also runs as a local MCP server ([`mcp_server.py`](universe/mcp_server.py)), so Claude Desktop or Claude Code works on the material directly: it reads the export, writes its JSON Lines reply back through the same checks as a pasted reply, fixes what the checks report, and fixes the PDF pages the app's local converters got wrong (all missing pages, if they are not installed). Each page goes in the cheapest form that is enough: its PDF text, or an image only for scans, formulas, tables and figures. With `tight: true` rounds get smaller and images rarer, for when the usage limit is scarce. Tools: `list_subjects`, `pages_to_convert`/`submit_converted`, `start_round`, `read_material`, `submit_reply`, `weak_spot_round`, `undo_last_import`.
 
 Add it to `~/Library/Application Support/Claude/claude_desktop_config.json` and restart Claude:
 
