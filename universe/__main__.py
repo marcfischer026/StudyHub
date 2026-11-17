@@ -65,5 +65,14 @@ def main() -> int:
     return app.exec()
 
 
+def run() -> None:
+    code = main()
+    # Everything is saved by now (MainWindow.closeEvent). A background thread still stuck in a
+    # network call or a native library would keep the process alive with no window: end it here.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    run()

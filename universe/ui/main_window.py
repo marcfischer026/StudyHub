@@ -6,6 +6,7 @@ import base64
 import json
 import subprocess
 import sys
+import time
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -39,7 +40,7 @@ from ..services.vector_index import SubjectIndex, get_embedder
 from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Lecture, Subject, Workspace, clock_time
 from . import icons, style, workers
 from .ai_panel import AIPanel, hit_target
-from .audio import AudioController, PlayerBar, RecordControls, RecordingsPanel
+from .audio import AudioController, PlayerBar, RecordControls, RecordingsPanel, playback_pool
 from .claude_panel import study_pool
 from .documents_panel import DocumentsPanel
 from .note_editor import NoteEditor
@@ -59,6 +60,8 @@ DRAG_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
 CATCH_UP_AFTER_START_MS = 4000  # the window is up and the last lecture open before the folders are searched
 UPDATE_AFTER_START_MS = 8000  # stable only: look for a released update once the app is up
 CATCH_UP_EVERY_MS = 10 * 60 * 1000
+QUIT_WAIT_S = 10  # after the window closed: at most this long for search-index writes to finish
+QUIT_GRACE_S = 2  # and this long for cancelled jobs to end on their own
 CATCH_UP_TRIES = {"transcribe": 1, "classify": 3, "convert": 1}  # automatic tries per file and session; by hand always works
 COMPACT_TOOLBAR_BELOW = 1200  # window width at which the mode switcher drops its labels
 # View menu: (part, title, shortcut). ⌥⌘ keeps ⌘1–⌘4 free for workspace modes.
@@ -564,6 +567,7 @@ class MainWindow(QMainWindow):
             lambda: self.statusBar().showMessage("The microphone is silent — click the warning in the toolbar for help.")
         )
         self.audio.error.connect(lambda msg: QMessageBox.warning(self, "Audio", msg))
+        self.audio.status.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.audio.stopSuggested.connect(self._suggest_stop)
 
         self.notes.seekRequested.connect(self._seek_from_notes)
@@ -1528,21 +1532,28 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        # Gone from the screen at once; what follows only finishes up in the background.
+        self.hide()
+        QApplication.processEvents()
+        for timer in (self._moodle_timer, self._catch_up_timer):
+            timer.stop()
+        for pool in (workers.index_pool, study_pool, poll_pool, playback_pool):
+            pool.clear()  # queued, not started: dropped
+        self.ai.claude.stop_local()
+        self.jobs.shutdown(wait_ms=0)  # cancels; whisper and the converters get SIGTERM
         self.audio.shutdown()
-        self.jobs.shutdown()
-        if self.lecture is not None and self.notes.save():
-            # Index synchronously on quit so the latest notes are searchable next time.
-            try:
-                SubjectIndex(self.lecture.subject, self._embedder()).index_lecture(self.lecture)
-            except Exception:
-                pass
+        lecture = self.lecture if self.lecture is not None and self.notes.save() else None
+        # Settings first: whatever happens to the work below, the window comes back as it was.
         self.settings.window_geometry = base64.b64encode(bytes(self.saveGeometry())).decode()
         self.settings.layout = self.workbench.state()
         self.settings.last_subject = self.subject.name if self.subject else ""
         self.settings.last_lecture = self.lecture.name if self.lecture else ""
         self.settings.slide_positions = self.documents.viewer.saved_positions()
         self.settings.save()
-        study_pool.waitForDone(5000)
-        workers.index_pool.waitForDone(5000)
-        poll_pool.waitForDone(5000)
+        if lecture is not None:  # the latest notes searchable next time; after any index write still running
+            self._run_index(lambda: SubjectIndex(lecture.subject, self._embedder()).index_lecture(lecture))
+        workers.index_pool.waitForDone(QUIT_WAIT_S * 1000)  # a half-written search index is worse than a wait
+        deadline = time.monotonic() + QUIT_GRACE_S  # cancelled work: a moment to end cleanly, then the process ends
+        for pool in (self.jobs._pool, study_pool, poll_pool, playback_pool):
+            pool.waitForDone(max(0, int((deadline - time.monotonic()) * 1000)))
         super().closeEvent(event)

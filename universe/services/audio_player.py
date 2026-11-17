@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import wave
 from pathlib import Path
 
@@ -78,16 +79,32 @@ class AudioPlayer:
         self._ready = False
         self._loaded = False
 
-    def load(self, path: Path) -> None:
-        source = playable_path(path)
+    def load(self, path: Path, source: Path | None = None) -> None:
+        """Select ``path``. ``source`` is what to decode (see :func:`playable_path`); without it,
+        the playback copy is made here, which takes seconds for long ``.m4a`` files."""
+        self.load_pending(path)
+        self.set_source(source or playable_path(path))
+
+    def load_pending(self, path: Path) -> None:
+        """Select ``path`` while its playback copy is still being made elsewhere: the position
+        can be set, playing waits for :meth:`set_source`."""
         if self._loaded:
             pygame.mixer.music.unload()
         self._loaded = False
-        self._source = source
+        self._source = None
         self.path = path  # the lecture's file; ``source`` may be a playback copy
-        self.duration = duration(source)
+        self.duration = 0.0
         self._offset = 0.0
         self._paused_pos = None
+
+    def set_source(self, source: Path) -> None:
+        self._source = source
+        self.duration = duration(source)
+
+    @property
+    def pending(self) -> bool:
+        """A file is selected but its playback copy is not ready yet."""
+        return self.path is not None and self._source is None
 
     @property
     def playing(self) -> bool:
@@ -171,22 +188,51 @@ def needs_playback_copy(path: Path) -> bool:
     return path.suffix.lower() not in PLAYABLE
 
 
+def _copy_path(path: Path) -> Path:
+    stat = path.stat()
+    key = hashlib.sha1(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+    return cache_dir("playback") / f"{key}.wav"
+
+
+def ready_playable_path(path: Path) -> Path | None:
+    """What :func:`playable_path` returns, if that needs no conversion; else None. Quick."""
+    if not needs_playback_copy(path):
+        return path
+    try:
+        copy = _copy_path(path)
+    except OSError:
+        return None
+    if not copy.exists():
+        return None
+    os.utime(copy)  # mark as recently used
+    return copy
+
+
 def playable_path(path: Path) -> Path:
     """``path`` itself, or a cached WAV copy for formats pygame cannot decode
     (AAC ``.m4a`` from Voice Memos). The copy is made once per file version."""
     if not needs_playback_copy(path):
         return path
-    stat = path.stat()
-    key = hashlib.sha1(f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:16]
-    cache = cache_dir("playback")
-    copy = cache / f"{key}.wav"
+    copy = _copy_path(path)
+    cache = copy.parent
     if copy.exists():
         os.utime(copy)  # mark as recently used
     else:
-        partial = copy.with_suffix(".part.wav")
-        convert_to_wav(path, partial)
-        partial.replace(copy)
-        for old in sorted(cache.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)[KEEP_COPIES:]:
+        # Per thread: the copy may be made in the background and asked for again meanwhile.
+        partial = copy.with_name(f"{copy.stem}.{threading.get_ident()}.part.wav")  # ffmpeg goes by the suffix
+        try:
+            convert_to_wav(path, partial)
+            partial.replace(copy)
+        finally:
+            partial.unlink(missing_ok=True)
+        copies = []
+        for done in cache.glob("*.wav"):
+            if not done.name.endswith(".part.wav"):  # another one still being written
+                try:
+                    copies.append((done.stat().st_mtime, done))
+                except OSError:
+                    pass
+        for _mtime, old in sorted(copies, reverse=True)[KEEP_COPIES:]:
             old.unlink(missing_ok=True)
     return copy
 

@@ -16,10 +16,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QMimeData, QObject, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -37,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import LANGUAGES, Settings, installed_models
-from ..services.audio_player import AudioPlayer, PlaybackUnavailable, duration, needs_playback_copy
+from ..services.audio_player import AudioPlayer, PlaybackUnavailable, duration, playable_path, ready_playable_path
 from ..services.audio_recorder import AudioRecorder
 from ..services import live_check
 from ..services.live_check import LiveMonitor, LiveStatus
@@ -45,10 +44,16 @@ from ..services.stop_reminder import StopReminder
 from ..services.timestamps import format_seconds
 from ..storage import Lecture, clock_time, write_slide_marks, write_timeline
 from . import icons, style
+from .workers import Worker
 
 MIC_PRIVACY_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
 SILENCE_AFTER_S = 4.0
 ROLE = Qt.ItemDataRole.UserRole
+
+
+# One conversion at a time: picking lectures quickly must not start a pile of afconverts.
+playback_pool = QThreadPool()
+playback_pool.setMaxThreadCount(1)
 
 
 def open_mic_privacy_settings() -> None:
@@ -65,6 +70,7 @@ class AudioController(QObject):
     silenceDetected = Signal()
     stopSuggested = Signal(str, int)  # "silence" | "paused", minutes it has lasted: forgotten to stop?
     error = Signal(str)
+    status = Signal(str)  # a short note for the status bar
     tick = Signal()
 
     def __init__(self, settings: Settings, parent=None):
@@ -79,6 +85,8 @@ class AudioController(QObject):
         self.live: LiveMonitor | None = None
         self._silence_warned = False
         self._stop_reminder = StopReminder(settings.stop_reminder_minutes * 60)
+        self._preparing: dict[Path, Worker] = {}  # playback copies being made in the background
+        self._play_when_ready: float | None = None  # play was pressed before the copy was ready
 
         self.timer = QTimer(self, interval=100)
         self.timer.timeout.connect(self._on_tick)
@@ -113,23 +121,54 @@ class AudioController(QObject):
         return False
 
     def _load(self, path: Path | None) -> None:
+        self._play_when_ready = None
         if path is None or not AudioPlayer.available():
             if AudioPlayer.available():
                 self.player.unload()
         else:
-            # .m4a and similar are converted once for playback (a few seconds per hour of audio)
-            busy = needs_playback_copy(path)
-            if busy:
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
-                self.player.load(path)
+                source = ready_playable_path(path)
+                if source is not None:
+                    self.player.load(path, source)
+                else:
+                    # .m4a and similar need a WAV copy (a few seconds per hour of audio): made in the
+                    # background, so opening a lecture never waits for it.
+                    self.player.load_pending(path)
+                    self._prepare(path)
             except Exception as exc:
                 self.error.emit(f"Cannot play {path.name}: {exc}")
                 self.player.unload()
-            finally:
-                if busy:
-                    QApplication.restoreOverrideCursor()
         self.currentChanged.emit()
+
+    def _prepare(self, path: Path) -> None:
+        for other, waiting in list(self._preparing.items()):
+            if other != path and playback_pool.tryTake(waiting):  # not started yet: no longer wanted
+                self._preparing.pop(other)
+        if path in self._preparing:
+            return
+        worker = Worker(playable_path, path)
+        worker.setAutoDelete(False)
+        self._preparing[path] = worker
+
+        def done(source) -> None:
+            self._preparing.pop(path, None)
+            if self.player.path != path or not self.player.pending:
+                return  # another file was picked meanwhile; the copy stays cached for later
+            self.player.set_source(source)
+            self.currentChanged.emit()
+            start, self._play_when_ready = self._play_when_ready, None
+            if start is not None:
+                self._playing(lambda: self.player.play(start))
+
+        def failed(message: str) -> None:
+            self._preparing.pop(path, None)
+            if self.player.path == path and self.player.pending:
+                self._play_when_ready = None
+                self.error.emit(f"Cannot play {path.name}: {message}")
+
+        worker.signals.finished.connect(done)
+        worker.signals.failed.connect(failed)
+        playback_pool.start(worker)
 
     def import_files(self, paths: list[Path]) -> None:
         if self.lecture is None or not paths:
@@ -244,11 +283,23 @@ class AudioController(QObject):
     # --- playback -----------------------------------------------------------
 
     def toggle_play(self) -> None:
-        if self.player.path is not None:
+        if self.player.pending:
+            if self._play_when_ready is None:
+                self._play_when_ready = self.player.position()
+                self.status.emit(f"Preparing {self.player.path.name} for playback — it starts in a moment.")
+            else:
+                self._play_when_ready = None  # pressed again: don't start after all
+        elif self.player.path is not None:
             self._playing(self.player.toggle)
 
     def seek(self, seconds: float, play: bool = True) -> None:
         if self.player.path is None:
+            return
+        if self.player.pending:
+            self.player.seek(seconds)
+            if play or self._play_when_ready is not None:
+                self._play_when_ready = max(0.0, seconds)
+                self.status.emit(f"Preparing {self.player.path.name} for playback — it starts in a moment.")
             return
         if play:
             self._playing(lambda: self.player.play(max(0.0, seconds)))

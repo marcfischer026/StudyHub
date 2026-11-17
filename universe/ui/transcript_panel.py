@@ -70,6 +70,7 @@ class TranscriptPanel(QWidget):
         self.parts: list[tuple[Path, Transcript]] = []  # what is shown: one transcript, or all in order
         self.timelines: list[list[tuple[float, datetime]]] = []  # per part, see storage.read_timeline
         self.path: Path | None = None  # the single transcript shown; None for "All recordings"
+        self._stale = False  # the lines belong to another lecture: rebuilt once the pane is shown
 
         self.files = QComboBox()
         self.files.currentIndexChanged.connect(self._show_selected)
@@ -83,6 +84,9 @@ class TranscriptPanel(QWidget):
 
         self.list = QListWidget()
         self.list.setWordWrap(True)
+        # Wrapped lines all differ in height: lay out a few hundred at a time, not thousands at once.
+        self.list.setLayoutMode(QListWidget.LayoutMode.Batched)
+        self.list.setBatchSize(150)
         self.list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)  # label several lines at once
         self.list.itemClicked.connect(self._clicked)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -136,7 +140,16 @@ class TranscriptPanel(QWidget):
         elif previous is not None and self.files.findData(previous) >= 0:
             self.files.setCurrentIndex(self.files.findData(previous))
         self.files.blockSignals(False)
+        if self.window().isVisible() and not self.isVisible():
+            # Another pane is in front: build the lines when this one is shown, not on every lecture switch.
+            self._stale = True
+            return
         self._show_selected()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._stale:
+            self._show_selected()
 
     def set_classifying(self, active: bool, percent: int = 0) -> None:
         self.progress.setVisible(active)
@@ -146,6 +159,14 @@ class TranscriptPanel(QWidget):
     # --- display ------------------------------------------------------------
 
     def _show_selected(self) -> None:
+        self._stale = False
+        self.list.setUpdatesEnabled(False)
+        try:
+            self._fill()
+        finally:
+            self.list.setUpdatesEnabled(True)
+
+    def _fill(self) -> None:
         scroll = self.list.verticalScrollBar().value()
         self.list.clear()
         data = self.files.currentData()
