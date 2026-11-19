@@ -178,3 +178,80 @@ class ServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QueueTests(unittest.TestCase):
+    """File A with one page Claude cannot get right, file B with 20 open pages."""
+
+    def setUp(self):
+        from tests.test_pdf_conversion import make_pdf
+
+        self.name = f"Technik {self.id().rsplit('.', 1)[-1]}"
+        self.subject = Workspace().create_subject(self.name)
+        self.addCleanup(lambda: Workspace().delete_subject(self.subject))
+        lecture = self.subject.create_lecture("Woche 1")
+        make_pdf(lecture.dir("slides") / "A.pdf", ["Kundensegmente Stammkunden Rabattgutscheine Data Mining Marketingstrategien"])
+        make_pdf(lecture.dir("slides") / "B.pdf", [f"Seite{chr(97 + n % 26)}{chr(97 + n // 26)} Inhalt Beispiel Thema{chr(97 + n)}" for n in range(20)])
+        patch = mock.patch.object(local_conversion, "installed", return_value=False)
+        patch.start()
+        self.addCleanup(patch.stop)
+        view = mcp_server._load(self.subject)
+        self.a = next(d.ref for d in view.documents if d.title.startswith("A"))
+        self.b = next(d.ref for d in view.documents if d.title.startswith("B"))
+
+    def stamps(self, max_pages: int) -> list[str]:
+        result = mcp_server.pages_to_convert(self.name, max_pages=max_pages)
+        return re.findall(r"^\[\[(\S+ p\.\d+)\]\]", "\n".join(c.get("text", "") for c in result), re.MULTILINE)
+
+    def fail_a(self, **options) -> str:
+        return mcp_server.submit_converted(self.name, f"[[{self.a} p.1]]\nKundensegmente\n", **options)
+
+    def open_count(self, text: str) -> int:
+        return int(re.search(r"(\d+) pages are open for you", text).group(1))
+
+    def queued(self) -> list[str]:
+        return [f"{d.ref} p.{n}" for d, n, _why in mcp_server._for_claude(mcp_server._load(self.subject))[0]]
+
+    def test_a_page_failing_twice_is_accepted_with_a_warning_and_not_served_again(self):
+        self.assertNotIn("Accepted with a warning", self.fail_a())
+        self.assertIn(f"{self.a} p.1", self.queued())  # one failure: still open, behind the rest
+        second = self.fail_a()
+        self.assertIn(f"Accepted with a warning, not served again: {self.a} p.1", second)
+        self.assertNotIn(f"{self.a} p.1", self.queued())
+        key = next(d.key for d in mcp_server._load(self.subject).documents if d.ref == self.a)
+        self.assertEqual(pdf_conversion.claude_pages(self.subject)[key][1]["status"], pdf_conversion.ACCEPTED_WITH_WARNING)
+
+    def test_a_better_earlier_submission_is_kept(self):
+        mcp_server.submit_converted(self.name, f"[[{self.a} p.1]]\nKundensegmente Stammkunden Rabattgutscheine\n")
+        self.fail_a()
+        key = next(d.key for d in mcp_server._load(self.subject).documents if d.ref == self.a)
+        self.assertIn("Stammkunden", pdf_conversion.load_pages(self.subject, key)[1])
+
+    def test_accept_partial_accepts_at_once(self):
+        self.assertIn("Accepted with a warning", self.fail_a(accept_partial=True))
+        self.assertNotIn(f"{self.a} p.1", self.stamps(10))
+
+    def test_batches_fill_across_files_and_tried_pages_come_last(self):
+        self.fail_a()
+        batch = self.stamps(10)
+        self.assertEqual(len(batch), 10)
+        self.assertTrue(all(s.startswith(self.b) for s in batch), batch)
+        everything = mcp_server._for_claude(mcp_server._load(self.subject))[0]
+        self.assertEqual((everything[-1][0].ref, everything[-1][1]), (self.a, 1))
+
+    def test_a_submit_never_raises_the_open_count(self):
+        before = self.open_count("\n".join(c.get("text", "") for c in mcp_server.pages_to_convert(self.name, max_pages=1)))
+        first = self.open_count(self.fail_a())
+        second = self.open_count(self.fail_a())
+        self.assertLessEqual(first, before)
+        self.assertLessEqual(second, first)
+        records = pdf_conversion.claude_pages(self.subject)
+        self.assertEqual(sum(len(pages) for pages in records.values()), 1)  # one record per page, however often sent
+
+    def test_image_pages_also_carry_the_text_layer(self):
+        with mock.patch.object(mcp_server, "_needs_image", return_value=True):
+            result = mcp_server.pages_to_convert(self.name, max_pages=1)
+        texts = "\n".join(c.get("text", "") for c in result)
+        self.assertTrue(any(c["type"] == "image" for c in result))
+        self.assertIn("Text layer (may include text hidden under figures)", texts)
+        self.assertIn("Rabattgutscheine", texts)

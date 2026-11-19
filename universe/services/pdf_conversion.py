@@ -153,6 +153,15 @@ def _numbers(text: str) -> set[str]:
     return {re.sub(r"[^0-9]", "", n) for n in _NUMBER.findall(GARBLED.sub(" ", unicodedata.normalize("NFKC", text)))}
 
 
+_POWER = re.compile(r"(?<=[0-9])\s*(?:\^\s*\{\s*([0-9]+)\s*\}|\^\s*([0-9]+)|<sup>\s*([0-9]+)\s*</sup>)", re.IGNORECASE)
+
+
+def _flat_powers(markdown: str) -> str:
+    """``10^{8}``, ``10^8`` and ``10<sup>8</sup>`` as the PDF's text layer has them: ``108``.
+    (Unicode superscripts ``10⁸`` get there by NFKC in :func:`_numbers`.)"""
+    return _POWER.sub(lambda m: next(g for g in m.groups() if g), markdown)
+
+
 @dataclass(frozen=True)
 class PageCheck:
     """How a page's Markdown compares with the text inside the PDF."""
@@ -201,7 +210,8 @@ def check_page(
     coverage = len(expected & _words(markdown)) / len(expected) if expected else 1.0
     added = len(words - raw_words) / len(words) if words else 0.0
     ignored = common | {str(page), str(page + printed_offset)}
-    missing = sorted((_numbers(raw_text) - _numbers(markdown)) - ignored, key=lambda n: (len(n), n))
+    written = _numbers(markdown) | _numbers(_flat_powers(markdown))  # the text layer has 10^8 as 108, or as 10 and 8
+    missing = sorted((_numbers(raw_text) - written) - ignored, key=lambda n: (len(n), n))
     return PageCheck(coverage, added, tuple(missing), garbled=garbled, visual=visual)
 
 
@@ -225,17 +235,64 @@ def _edge_lines(text: str) -> set[str]:
     return set(lines[:EDGE_LINES] + lines[-EDGE_LINES:])
 
 
+REPEATED_LINE = 0.8  # a line on this share of a file's pages is a running header or footer
+COURSE_HEADER = 0.25  # a line of COURSE_HEADER_WORDS words or more on this share: a chapter's header
+COURSE_HEADER_WORDS = 3
+SLIDE_NUMBER = re.compile(r"[0-9]{1,3}")
+
+
+def _lines(text: str) -> list[str]:
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+def repeated_lines(raw_texts: list[str]) -> frozenset[str]:
+    """Whole lines that repeat through a file, wherever they sit on the page: on most pages
+    (the lecturer's name, the course title), or a longer one on a good share of them (the
+    chapter's header, such as "Internet of Things: Historie und Grundlagen")."""
+    if len(raw_texts) < 4:
+        return frozenset()
+    counts: dict[str, int] = {}
+    for text in raw_texts:
+        for line in set(_lines(text)):
+            if not line.isdigit():
+                counts[line] = counts.get(line, 0) + 1
+    pages = len(raw_texts)
+    return frozenset(
+        line for line, count in counts.items()
+        if count >= REPEATED_LINE * pages or (count >= COURSE_HEADER * pages and count > 1 and len(_words(line)) >= COURSE_HEADER_WORDS)
+    )
+
+
+def _slide_numbers(text: str, running: set[str]) -> set[str]:
+    """A slide's own number: a short number alone on its line, first or last on the page or
+    next to a running header or footer line ("5" above "Dr. Rudolf Schnee")."""
+    lines = _lines(text)
+    found = set()
+    for i, line in enumerate(lines):
+        if not SLIDE_NUMBER.fullmatch(line):
+            continue
+        neighbours = lines[max(0, i - 1) : i] + lines[i + 1 : i + 2]
+        if i in (0, len(lines) - 1) or any(n in running for n in neighbours):
+            found |= {line, str(int(line))}
+    return found
+
+
 def page_terms(raw_texts: list[str]) -> dict[int, frozenset[str]]:
     """Page → words and numbers a conversion may drop: the document's running header and
-    footer (:func:`common_terms`), and the lines that change by chapter, such as a footer
-    "1.1 Marke" on a few slides in a row, at the top or bottom of neighbouring pages."""
+    footer (:func:`common_terms`, :func:`repeated_lines`), the lines that change by chapter,
+    such as a footer "1.1 Marke" on a few slides in a row, at the top or bottom of
+    neighbouring pages, and the slide's own printed number. The conversion prompt tells the
+    converter to leave all of these out."""
     common = common_terms(raw_texts)
+    repeated = repeated_lines(raw_texts)
+    common = common.union(*(_words(line) | _numbers(line) for line in repeated))
     edges = [_edge_lines(text) for text in raw_texts]
     terms = {}
     for index, lines in enumerate(edges):
         near = range(max(0, index - RUNNING_WINDOW), min(len(edges), index + RUNNING_WINDOW + 1))
         running = [line for line in lines if any(line in edges[j] for j in near if j != index)]
-        terms[index + 1] = common.union(*(_words(line) | _numbers(line) for line in running))
+        footers = set(repeated) | {" ".join(line.split()) for line in running}
+        terms[index + 1] = common.union(*(_words(line) | _numbers(line) for line in running), _slide_numbers(raw_texts[index], footers))
     return terms
 
 
@@ -333,6 +390,32 @@ def mark_retried(subject: Subject, key: str, pages: Iterable[int]) -> None:
     known = retried_pages(subject)
     known[key] = known.get(key, set()) | set(pages)
     atomic_write_text(subject.converted_dir / RETRIED_FILE, json.dumps({k: sorted(v) for k, v in known.items()}))
+
+
+CLAUDE_FILE = ".claude pages.json"  # document key -> page -> what Claude's submissions of it came to
+MAX_ATTEMPTS = 2  # failed submissions after which a page is accepted with a warning
+OPEN, ACCEPTED_WITH_WARNING = "open", "accepted_with_warning"
+
+
+def claude_pages(subject: Subject) -> dict[str, dict[int, dict]]:
+    """One record per page Claude submitted and the check failed: ``attempts``, ``status``
+    (:data:`OPEN` or :data:`ACCEPTED_WITH_WARNING`), the best submission so far (``best``,
+    ``score``) and what the check found (``warning``). A page that passes has no record."""
+    try:
+        data = json.loads((subject.converted_dir / CLAUDE_FILE).read_text(encoding="utf-8"))
+        return {key: {int(n): dict(record) for n, record in pages.items()} for key, pages in data.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_claude_pages(subject: Subject, records: dict[str, dict[int, dict]]) -> None:
+    data = {key: {str(n): record for n, record in sorted(pages.items())} for key, pages in records.items() if pages}
+    atomic_write_text(subject.converted_dir / CLAUDE_FILE, json.dumps(data, ensure_ascii=False))
+
+
+def check_score(check: PageCheck) -> tuple:
+    """Higher is better: passing first, then the share of words, then fewer lost numbers."""
+    return (check.ok, round(check.coverage, 4), -len(check.missing_numbers), -check.garbled)
 
 
 def weak_pages(subject: Subject, key: str, path: Path) -> list[int]:

@@ -243,29 +243,88 @@ def weak_spot_round(subject: str, kind: str = "questions") -> str:
 
 def _work(view) -> tuple[list[tuple[object, int]], list[tuple[object, int]]]:
     """``(missing, weak)``: pages without Markdown, and converted pages whose Markdown does not
-    match the PDF's own text. A scan has nothing to compare with, so it never counts as weak."""
+    match the PDF's own text. A scan has nothing to compare with, so it never counts as weak,
+    nor does a page Claude already failed on :data:`~pdf_conversion.MAX_ATTEMPTS` times."""
     from .services import pdf_conversion
 
+    accepted = {
+        (key, n) for key, pages in pdf_conversion.claude_pages(view.subject).items()
+        for n, record in pages.items() if record.get("status") == pdf_conversion.ACCEPTED_WITH_WARNING
+    }
     missing, weak = [], []
     for document in view.documents:
         if document.excluded:
             continue
         done = pdf_conversion.load_pages(view.subject, document.key)
         missing += [(document, n) for n in range(1, document.page_count + 1) if n not in done]
-        weak += [(document, p.number) for p in document.pages if p.converted and p.check is not None and not p.check.scanned and not p.check.ok]
+        weak += [
+            (document, p.number) for p in document.pages
+            if p.converted and p.check is not None and not p.check.scanned and not p.check.ok and (document.key, p.number) not in accepted
+        ]
     return missing, weak
 
 
 def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     """What only Claude can do, and how many pages this Mac converts by itself. With the local
     converters installed the app catches up on missing pages in the background, so Claude only
-    gets the pages they got wrong; without them, everything missing."""
-    from .services import local_conversion
+    gets the pages they got wrong; without them, everything missing. Pages Claude already tried
+    come after all the others, so one it cannot get right never blocks the rest."""
+    from .services import local_conversion, pdf_conversion
 
     missing, weak = _work(view)
     if local_conversion.installed():
-        return [(d, n, "weak") for d, n in weak], len(missing)
-    return [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
+        todo, local = [(d, n, "weak") for d, n in weak], len(missing)
+    else:
+        todo, local = [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
+    records = pdf_conversion.claude_pages(view.subject)
+    todo.sort(key=lambda item: records.get(item[0].key, {}).get(item[1], {}).get("attempts", 0))  # stable: file order otherwise
+    return todo, local
+
+
+def _accepted_note(view) -> str:
+    from .services import pdf_conversion
+
+    by_key = {d.key: d.ref for d in view.documents}
+    accepted = [
+        f"{by_key.get(key, key)} p.{n} ({record.get('warning', 'does not match the PDF')})"
+        for key, pages in pdf_conversion.claude_pages(view.subject).items()
+        for n, record in sorted(pages.items()) if record.get("status") == pdf_conversion.ACCEPTED_WITH_WARNING
+    ]
+    return f"Accepted with a warning, not served again: {', '.join(accepted)}." if accepted else ""
+
+
+def _record_submission(subject, view, submitted: list[tuple[int, int, str]], accept_partial: bool) -> None:
+    """Counts each submitted page that still fails its check. After
+    :data:`~pdf_conversion.MAX_ATTEMPTS` failures, or at once with ``accept_partial``, the page
+    is accepted with a warning and keeps the best of Claude's submissions."""
+    from .services import pdf_conversion
+
+    records = pdf_conversion.claude_pages(subject)
+    by_number = {d.number: d for d in view.documents}
+    restore: dict[object, dict[int, str]] = {}
+    for number, page, body in {(n, p): (n, p, b) for n, p, b in submitted}.values():  # a page stamped twice: the last one was saved
+        document = by_number.get(number)
+        view_page = document.page(page) if document else None
+        if view_page is None or view_page.check is None:
+            continue
+        check = view_page.check
+        pages = records.setdefault(document.key, {})
+        if check.ok or check.scanned:
+            pages.pop(page, None)
+            continue
+        record = pages.setdefault(page, {"attempts": 0, "status": pdf_conversion.OPEN})
+        score = list(pdf_conversion.check_score(check))
+        if "best" in record and record.get("score", []) > score:
+            restore.setdefault(document, {})[page] = record["best"]  # an earlier submission of Claude's was closer
+        else:
+            record.update(best=body, score=score, warning=check.describe())
+        record["attempts"] += 1
+        if record["attempts"] >= pdf_conversion.MAX_ATTEMPTS or accept_partial:
+            record["status"] = pdf_conversion.ACCEPTED_WITH_WARNING
+    for document, pages in restore.items():
+        stored = pdf_conversion.load_pages(subject, document.key) | pages
+        pdf_conversion.save_pages(subject, document.key, document.title, document.ref, stored)
+    pdf_conversion.save_claude_pages(subject, records)
 
 
 def _needs_image(view_page, page, tight: bool) -> bool:
@@ -297,6 +356,8 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
         entry.append({"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(pixmap.tobytes("jpeg", jpg_quality=70)).decode()})
     else:
         entry.append(_text(f"No image needed: the PDF's own text of this page follows, word for word. Turn it into the page's Markdown.\n```\n{raw}\n```"))
+    if as_image and raw:  # words hidden under a figure are in the text layer only, and the check looks for them
+        entry.append(_text(f"Text layer (may include text hidden under figures), word for word:\n```\n{raw}\n```"))
     if why == "weak" and view_page and view_page.markdown:
         entry.append(_text(f"The earlier Markdown, to correct:\n```markdown\n{view_page.markdown.strip()}\n```"))
     return entry
@@ -314,24 +375,28 @@ def pages_to_convert(subject: str, max_pages: int = PAGES_PER_CALL, tight: bool 
     if not todo:
         return [_text(" ".join(filter(None, ["Nothing for you to convert.", local_note])))]
     count = max(1, min(int(max_pages), MAX_PAGES_PER_CALL))
-    document = todo[0][0]
-    batch = [(n, why) for d, n, why in todo if d is document][:count]
+    batch = todo[:count]  # across files: one file's last page does not end the batch
     content = [_text(pdf_conversion.PROMPT)]
-    with pymupdf.open(document.path) as pdf:
-        for number, why in batch:
-            content += _page_entry(document, number, why, pdf[number - 1], tight)
-    left = len(todo) - len(batch)
-    content.append(_text(CONVERT_NOTE.format(subject=target.name) + f"\n{left} pages are left for you after these. {local_note}".rstrip()))
+    for document in dict.fromkeys(d for d, _n, _why in batch):
+        with pymupdf.open(document.path) as pdf:
+            for _d, number, why in (item for item in batch if item[0] is document):
+                content += _page_entry(document, number, why, pdf[number - 1], tight)
+    note = f"\n{len(todo)} pages are open for you, these {len(batch)} included. {local_note}".rstrip()
+    content.append(_text(CONVERT_NOTE.format(subject=target.name) + note))
     return content
 
 
-def submit_converted(subject: str, markdown: str) -> str:
+def submit_converted(subject: str, markdown: str, accept_partial: bool = False) -> str:
     from .services import pdf_conversion
 
     target = _subject(subject)
+    submitted, _preamble = pdf_conversion.parse_converted(markdown)
     report = pdf_conversion.import_converted(_load(target), markdown)
-    left, local = _for_claude(_load(target))
-    return f"{report.summary()}\n{len(left)} pages left for you" + (f", {local} more for the converters on this Mac." if local else ".")
+    _record_submission(target, _load(target), submitted, accept_partial)
+    view = _load(target)
+    left, local = _for_claude(view)
+    accepted = _accepted_note(view)
+    return f"{report.summary()}\n{len(left)} pages are open for you" + (f", {local} more for the converters on this Mac." if local else ".") + (f"\n{accepted}" if accepted else "")
 
 
 def undo_last_import(subject: str) -> str:
@@ -509,8 +574,13 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "submit_converted": (
         submit_converted,
-        "Saves Markdown for PDF pages; every page starts with its stamp, like [[SL04 p.12]]. Each page is checked against the PDF's own text.",
-        {"subject": _SUBJECT, "markdown": {"type": "string"}},
+        "Saves Markdown for PDF pages; every page starts with its stamp, like [[SL04 p.12]]. Each page is checked against the PDF's own text. "
+        "A page that still fails after 2 submissions is accepted with a warning and not served again.",
+        {
+            "subject": _SUBJECT,
+            "markdown": {"type": "string"},
+            "accept_partial": {"type": "boolean", "description": "Accept the submitted pages now, with a warning, even if they fail the check."},
+        },
         ["subject", "markdown"],
     ),
     "undo_last_import": (undo_last_import, "Undoes the last submit_reply for a subject, like Undo in the Claude tab.", {"subject": _SUBJECT}, ["subject"]),

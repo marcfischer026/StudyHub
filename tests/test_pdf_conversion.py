@@ -381,3 +381,58 @@ class EverySubjectTests(Fixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PromptFollowingCheckTests(unittest.TestCase):
+    """A conversion that follows PROMPT (rule 5: formulas in LaTeX; rule 7: no footer, page
+    number or repeated header) passes the check."""
+
+    @staticmethod
+    def file(pages: list[str]) -> dict[int, frozenset[str]]:
+        return pdf_conversion.page_terms(pages)
+
+    def test_footer_and_slide_number_may_be_left_out(self):
+        pages = [f"Thema {n}\n{n + 1}\nDr. Rudolf Schnee\nInhalt der Folie Nummer {chr(97 + n)}" for n in range(6)]
+        pages[3] = "Historie\n5\nDr. Rudolf Schnee"
+        terms = self.file(pages)
+        self.assertTrue(check_page(pages[3], "# Historie", 4, terms[4]).ok, check_page(pages[3], "# Historie", 4, terms[4]).describe())
+
+    def test_a_line_on_most_pages_is_ignored(self):
+        pages = [f"Folie über Thema{chr(97 + n)} Beispielwort{chr(97 + n)}\nBetriebliche Anwendungssysteme Kurs" for n in range(9)]
+        pages.append("Folie über Themaz Beispielwortz")  # the line is on 9 of 10 pages
+        terms = self.file(pages)
+        self.assertTrue(check_page(pages[0], f"Folie über Themaa Beispielworta", 1, terms[1]).ok)
+        self.assertIn("anwendungssysteme", pdf_conversion.page_terms(pages)[1])
+
+    def test_a_chapter_header_on_a_good_share_of_pages_is_ignored(self):
+        header = "Internet of Things: Historie und Grundlagen"
+        pages = [f"{n + 1}\nDr. Rudolf Schnee\nAufgabe{chr(97 + n)}\n" + (header + "\n" if n % 3 == 0 else "") + f"Diskutieren Sie Vorteil{chr(97 + n)}" for n in range(12)]
+        terms = self.file(pages)
+        result = check_page(pages[3], "# Aufgabed\n\nDiskutieren Sie Vorteild", 4, terms[4])
+        self.assertTrue(result.ok, result.describe())
+
+    def test_powers_of_ten_in_latex_html_or_unicode(self):
+        raw = "Sensoren Sehen Licht wahrnehmen (2 * 108 Sensoren)"
+        for written in ("$2 \\cdot 10^{8}$", "$2 \\cdot 10^8$", "2 * 10<sup>8</sup>", "2 * 10⁸"):
+            result = check_page(raw, f"Sensoren\n\nSehen: Licht wahrnehmen ({written} Sensoren)")
+            self.assertTrue(result.ok, f"{written}: {result.describe()}")
+        self.assertTrue(check_page("Adressraum 2\n32 Byte", "Adressraum $2^{32}$ Byte").ok)  # exponent on its own text line
+
+    def test_real_numbers_in_body_text_are_still_required(self):
+        pages = [f"{n + 1}\nDr. Rudolf Schnee\nKapitel{chr(97 + n)} Seite{chr(97 + n)}" for n in range(6)]
+        pages[2] += "\nLaudon et al. (2015) Kennziffer\n00391"  # last on the page, but no slide number
+        terms = self.file(pages)
+        dropped = check_page(pages[2], f"Laudon et al. Kapitelc Kennziffer Seitec", 3, terms[3])
+        self.assertEqual(set(dropped.missing_numbers), {"2015", "00391"})
+        self.assertFalse(dropped.ok)
+
+    def test_hidden_text_from_the_text_layer_passes(self):
+        raw = (
+            "114\nDr. Rudolf Schnee\nDieses EUS erlaubt es Unternehmen, ihre Kundenbasis in Segmente zu unterteilen. "
+            "Man kann sich z.B. an Stammkunden wenden, die in der Nähe eines Ladens wohnen.\nBeispiel: EUS für das CRM"
+        )
+        visible_only = "# Beispiel: EUS für das CRM\n\ndie in der Nähe eines Ladens wohnen."
+        self.assertFalse(check_page(raw, visible_only, 114, visual=True).ok)
+        with_hidden = "# Beispiel: EUS für das CRM\n\nDieses EUS erlaubt es Unternehmen, ihre Kundenbasis in Segmente zu unterteilen. Man kann sich z.B. an Stammkunden wenden, die in der Nähe eines Ladens wohnen."
+        result = check_page(raw, with_hidden, 114, frozenset({"dr", "rudolf", "schnee"}), visual=True)
+        self.assertTrue(result.ok, result.describe())
