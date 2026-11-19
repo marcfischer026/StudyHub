@@ -394,12 +394,13 @@ def mark_retried(subject: Subject, key: str, pages: Iterable[int]) -> None:
 
 CLAUDE_FILE = ".claude pages.json"  # document key -> page -> what Claude's submissions of it came to
 MAX_ATTEMPTS = 2  # failed submissions after which a page is accepted with a warning
-OPEN, ACCEPTED_WITH_WARNING = "open", "accepted_with_warning"
+OPEN, ACCEPTED_WITH_WARNING, SKIPPED = "open", "accepted_with_warning", "skipped"
+SETTLED = (ACCEPTED_WITH_WARNING, SKIPPED)  # not served to Claude again
 
 
 def claude_pages(subject: Subject) -> dict[str, dict[int, dict]]:
     """One record per page Claude submitted and the check failed: ``attempts``, ``status``
-    (:data:`OPEN` or :data:`ACCEPTED_WITH_WARNING`), the best submission so far (``best``,
+    (:data:`OPEN`, :data:`ACCEPTED_WITH_WARNING` or :data:`SKIPPED` with a ``reason``), the best submission so far (``best``,
     ``score``) and what the check found (``warning``). A page that passes has no record."""
     try:
         data = json.loads((subject.converted_dir / CLAUDE_FILE).read_text(encoding="utf-8"))

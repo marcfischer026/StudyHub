@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -249,14 +250,14 @@ def _work(view) -> tuple[list[tuple[object, int]], list[tuple[object, int]]]:
 
     accepted = {
         (key, n) for key, pages in pdf_conversion.claude_pages(view.subject).items()
-        for n, record in pages.items() if record.get("status") == pdf_conversion.ACCEPTED_WITH_WARNING
+        for n, record in pages.items() if record.get("status") in pdf_conversion.SETTLED
     }
     missing, weak = [], []
     for document in view.documents:
         if document.excluded:
             continue
         done = pdf_conversion.load_pages(view.subject, document.key)
-        missing += [(document, n) for n in range(1, document.page_count + 1) if n not in done]
+        missing += [(document, n) for n in range(1, document.page_count + 1) if n not in done and (document.key, n) not in accepted]
         weak += [
             (document, p.number) for p in document.pages
             if p.converted and p.check is not None and not p.check.scanned and not p.check.ok and (document.key, p.number) not in accepted
@@ -285,12 +286,19 @@ def _accepted_note(view) -> str:
     from .services import pdf_conversion
 
     by_key = {d.key: d.ref for d in view.documents}
-    accepted = [
-        f"{by_key.get(key, key)} p.{n} ({record.get('warning', 'does not match the PDF')})"
-        for key, pages in pdf_conversion.claude_pages(view.subject).items()
-        for n, record in sorted(pages.items()) if record.get("status") == pdf_conversion.ACCEPTED_WITH_WARNING
-    ]
-    return f"Accepted with a warning, not served again: {', '.join(accepted)}." if accepted else ""
+    records = pdf_conversion.claude_pages(view.subject)
+
+    def pages(status: str, detail: str) -> list[str]:
+        return [
+            f"{by_key.get(key, key)} p.{n} ({record.get(detail) or 'does not match the PDF'})"
+            for key, found in records.items() for n, record in sorted(found.items()) if record.get("status") == status
+        ]
+
+    accepted, skipped = pages(pdf_conversion.ACCEPTED_WITH_WARNING, "warning"), pages(pdf_conversion.SKIPPED, "reason")
+    return "\n".join(filter(None, [
+        f"Accepted with a warning, not served again: {', '.join(accepted)}." if accepted else "",
+        f"Skipped, keeping their earlier conversion: {', '.join(skipped)}." if skipped else "",
+    ]))
 
 
 def _record_submission(subject, view, submitted: list[tuple[int, int, str]], accept_partial: bool) -> None:
@@ -341,7 +349,7 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
     """The cheapest form that is still enough: a page whose PDF text says it all goes as text
     (a few hundred tokens), only scans, formulas, tables and figures as an image (about a
     thousand). With ``tight`` only a page without usable text goes as an image."""
-    from .services import local_conversion, pdf_conversion
+    from .services import pdf_conversion, pdf_tools
 
     view_page = document.page(number)
     raw = view_page.raw_text.strip() if view_page else ""
@@ -350,6 +358,9 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
     head = stamp
     if why == "weak" and view_page and view_page.check:
         head += f"  (the earlier conversion does not match the PDF: {view_page.check.describe()})"
+        where = _where_numbers(page, view_page.check.missing_numbers)
+        if where:
+            head += f"\nWhere the missing numbers are: {where}. If one is not on the page, call skip_page."
     entry = [_text(head)]
     if as_image:
         pixmap = page.get_pixmap(dpi=TIGHT_DPI if tight else IMAGE_DPI)
@@ -358,9 +369,36 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
         entry.append(_text(f"No image needed: the PDF's own text of this page follows, word for word. Turn it into the page's Markdown.\n```\n{raw}\n```"))
     if as_image and raw:  # words hidden under a figure are in the text layer only, and the check looks for them
         entry.append(_text(f"Text layer (may include text hidden under figures), word for word:\n```\n{raw}\n```"))
+    covered = pdf_tools.hidden_text(page)
+    if covered:
+        entry.append(_text(f"Covered by a shape, not visible, and not checked; leave it out: {covered[:300]}"))
     if why == "weak" and view_page and view_page.markdown:
         entry.append(_text(f"The earlier Markdown, to correct:\n```markdown\n{view_page.markdown.strip()}\n```"))
     return entry
+
+
+def _region(rect, page_rect) -> str:
+    x = (rect.x0 + rect.x1) / 2 / (page_rect.width or 1)
+    y = (rect.y0 + rect.y1) / 2 / (page_rect.height or 1)
+    row = "top" if y < 1 / 3 else "bottom" if y > 2 / 3 else "middle"
+    column = "left" if x < 1 / 3 else "right" if x > 2 / 3 else "centre"
+    return f"{row} {column}"
+
+
+def _where_numbers(page, numbers: tuple[str, ...]) -> str:
+    """Each missing number's place on the page, so it can be looked for: "2940 bottom right"."""
+    from .services import pdf_tools
+
+    hidden = pdf_tools._hidden_boxes(page)
+    found = []
+    for number in numbers[:6]:
+        rects = page.search_for(number)
+        if not rects:
+            continue
+        rect = rects[0]
+        under = " (covered by a shape)" if pdf_tools._span_hidden(rect, hidden) else ""
+        found.append(f"{number} {_region(rect, page.rect)}{under}")
+    return ", ".join(found)
 
 
 def pages_to_convert(subject: str, max_pages: int = PAGES_PER_CALL, tight: bool = False) -> list[dict]:
@@ -399,6 +437,31 @@ def submit_converted(subject: str, markdown: str, accept_partial: bool = False) 
     return f"{report.summary()}\n{len(left)} pages are open for you" + (f", {local} more for the converters on this Mac." if local else ".") + (f"\n{accepted}" if accepted else "")
 
 
+_STAMP = re.compile(r"\[*\s*(?:\S+\s+)?(\S+)\s+p\.?\s*(\d+)\s*\]*")
+
+
+def skip_page(subject: str, stamp: str, reason: str = "") -> str:
+    """Takes one page out of the queue for good, keeping whatever conversion it has: for a page
+    whose check cannot be met, such as a number that is in the PDF's text but not on the page."""
+    from .services import pdf_conversion
+
+    target = _subject(subject)
+    match = _STAMP.fullmatch(stamp.strip())
+    if not match:
+        raise ToolError(f'"{stamp}" is not a page stamp; use one like [[SL07 p.45]].')
+    ref, number = match.group(1), int(match.group(2))
+    view = _load(target)
+    document = next((d for d in view.documents if d.ref.casefold() == ref.casefold()), None)
+    if document is None or not 1 <= number <= document.page_count:
+        raise ToolError(f"No page {ref} p.{number} in {target.name}.")
+    records = pdf_conversion.claude_pages(target)
+    record = records.setdefault(document.key, {}).setdefault(number, {"attempts": 0})
+    record.update(status=pdf_conversion.SKIPPED, reason=" ".join(reason.split()) or "skipped by Claude")
+    pdf_conversion.save_claude_pages(target, records)
+    left, local = _for_claude(_load(target))
+    return f"Skipped {document.ref} p.{number}; its earlier conversion stays. {len(left)} pages are open for you."
+
+
 def undo_last_import(subject: str) -> str:
     from .services.study_store import StudyStore
 
@@ -426,7 +489,14 @@ def _advice(step: str) -> str:
 
 
 def next_step(subject: str, tight: bool = False) -> str:
-    """What to do next for a subject, and which model fits it: the first call of every chat."""
+    """What to do next for a subject, and which model fits it: the first call of every chat.
+    Pages taken out of the queue (accepted with a warning, or skipped) are named at the end."""
+    step = _next_step(subject, tight)
+    settled = _accepted_note(_load(_subject(subject)))
+    return f"{step}\n{settled}" if settled else step
+
+
+def _next_step(subject: str, tight: bool) -> str:
     import pymupdf
 
     from .services import claude_export
@@ -582,6 +652,17 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "accept_partial": {"type": "boolean", "description": "Accept the submitted pages now, with a warning, even if they fail the check."},
         },
         ["subject", "markdown"],
+    ),
+    "skip_page": (
+        skip_page,
+        "Takes one PDF page out of the pages_to_convert queue for good, keeping its earlier conversion, when its check "
+        "cannot be met (e.g. a number in the PDF's text that is nowhere on the page). todos and next_step list it as skipped.",
+        {
+            "subject": _SUBJECT,
+            "stamp": {"type": "string", "description": "The page's stamp, e.g. [[SL07 p.45]]."},
+            "reason": {"type": "string", "description": "Why, in a few words."},
+        },
+        ["subject", "stamp"],
     ),
     "undo_last_import": (undo_last_import, "Undoes the last submit_reply for a subject, like Undo in the Claude tab.", {"subject": _SUBJECT}, ["subject"]),
 }

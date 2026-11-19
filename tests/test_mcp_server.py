@@ -255,3 +255,65 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(any(c["type"] == "image" for c in result))
         self.assertIn("Text layer (may include text hidden under figures)", texts)
         self.assertIn("Rabattgutscheine", texts)
+
+
+class SkipAndHiddenTextTests(QueueTests):
+    """The rest of the stuck-page report: skipping, distinct pages per batch, hidden text."""
+
+    def test_max_pages_gives_distinct_pages(self):
+        batch = self.stamps(5)
+        self.assertEqual(len(batch), 5)
+        self.assertEqual(len(set(batch)), 5)
+
+    def test_two_failures_let_other_pages_through_and_the_count_drops(self):
+        before = len(self.queued())
+        self.fail_a()
+        self.fail_a()
+        self.assertNotIn(f"{self.a} p.1", self.stamps(10))
+        self.assertLess(len(self.queued()), before)
+
+    def test_skip_page_takes_it_out_and_todos_names_it(self):
+        self.assertIn(f"{self.a} p.1", self.queued())
+        answer = mcp_server.skip_page(self.name, f"[[{self.a} p.1]]", "2940 is not on the page")
+        self.assertIn("Skipped", answer)
+        self.assertNotIn(f"{self.a} p.1", self.queued())
+        self.assertIn(f"Skipped, keeping their earlier conversion: {self.a} p.1 (2940 is not on the page)", mcp_server.todos())
+
+    def test_skip_page_rejects_an_unknown_page(self):
+        with self.assertRaises(mcp_server.ToolError):
+            mcp_server.skip_page(self.name, f"[[{self.a} p.99]]")
+        with self.assertRaises(mcp_server.ToolError):
+            mcp_server.skip_page(self.name, "irgendwas")
+
+
+class HiddenTextTests(unittest.TestCase):
+    def test_text_under_a_white_box_is_not_checked(self):
+        import pymupdf
+
+        from universe.services import pdf_tools
+
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((50, 60), "Gewinn- und Verlustkonto Umsatz 1500")
+        page.insert_text((400, 600), "Saldo 2940")
+        page.draw_rect(pymupdf.Rect(390, 580, 520, 610), color=None, fill=(1, 1, 1))
+        page.insert_text((400, 700), "Summe 777")  # drawn after the box: visible
+        visible = pdf_tools.visible_text(page)
+        self.assertNotIn("2940", visible)
+        self.assertIn("777", visible)
+        self.assertIn("2940", pdf_tools.hidden_text(page))
+        check = pdf_conversion.check_page(visible, "Gewinn- und Verlustkonto\nUmsatz 1500\nSumme 777", 1)
+        self.assertNotIn("numbers missing", check.describe())
+        self.assertEqual(mcp_server._where_numbers(page, ("2940",)), "2940 bottom right (covered by a shape)")
+
+    def test_text_on_a_coloured_box_stays_visible(self):
+        import pymupdf
+
+        from universe.services import pdf_tools
+
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.draw_rect(pymupdf.Rect(40, 40, 200, 70), color=None, fill=(0.9, 0.9, 1))  # a background, drawn first
+        page.insert_text((50, 60), "Saldo 2940")
+        self.assertIn("2940", pdf_tools.visible_text(page))
+        self.assertEqual(pdf_tools.hidden_text(page), "")

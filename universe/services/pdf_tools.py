@@ -89,10 +89,58 @@ def guess_kind(path: Path) -> str:
     return _kind_in(first, FIRST_PAGE_WORDS) or "slides"
 
 
+HIDDEN_SHARE = 0.6  # of a piece of text's area under an opaque shape drawn after it: nobody sees it
+
+
+def _hidden_boxes(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """Where text sits under a filled, opaque shape drawn after it, such as a white box a
+    lecturer put over an old figure: in the text layer, but not on the page."""
+    covers = [
+        (d["seqno"], d["rect"]) for d in page.get_drawings()
+        if d.get("fill") is not None and (d.get("fill_opacity") if d.get("fill_opacity") is not None else 1.0) >= 0.99
+    ]
+    if not covers:
+        return []
+    hidden = []
+    for span in page.get_texttrace():
+        box = pymupdf.Rect(span["bbox"])
+        area = abs(box)
+        if area and any(seqno > span["seqno"] and abs(box & rect) >= HIDDEN_SHARE * area for seqno, rect in covers):
+            hidden.append(box)
+    return hidden
+
+
+def _span_hidden(bbox, hidden: list[pymupdf.Rect]) -> bool:
+    box = pymupdf.Rect(bbox)
+    return abs(box) > 0 and any(abs(box & h) >= HIDDEN_SHARE * abs(box) for h in hidden)
+
+
+def visible_text(page: pymupdf.Page) -> str:
+    """The page's text as it shows: without text covered by a shape drawn over it."""
+    hidden = _hidden_boxes(page)
+    if not hidden:
+        return page.get_text("text")
+    lines = []
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", ()):
+            text = "".join(s["text"] for s in line["spans"] if not _span_hidden(s["bbox"], hidden))
+            if text.strip():
+                lines.append(text)
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def hidden_text(page: pymupdf.Page) -> str:
+    """What :func:`visible_text` leaves out."""
+    hidden = _hidden_boxes(page)
+    spans = [s["text"] for b in page.get_text("dict")["blocks"] if hidden for line in b.get("lines", ()) for s in line["spans"]
+             if _span_hidden(s["bbox"], hidden) and s["text"].strip()]
+    return " ".join(" ".join(spans).split())
+
+
 def page_texts(path: Path) -> list[str]:
-    """Plain text of every page, in order."""
+    """Plain text of every page as it shows, in order."""
     with pymupdf.open(path) as doc:
-        return [page.get_text("text").strip() for page in doc]
+        return [visible_text(page).strip() for page in doc]
 
 
 def visual_pages(path: Path) -> list[bool]:
@@ -205,7 +253,7 @@ def read_pages(path: Path) -> list[PageContent]:
         template = _template_images(doc)
         return [
             PageContent(
-                number, clean_text(page.get_text("text")).strip(), _page_tables(page), _page_marks(page), _is_visual(page, template)
+                number, clean_text(visible_text(page)).strip(), _page_tables(page), _page_marks(page), _is_visual(page, template)
             )
             for number, page in enumerate(doc, start=1)
         ]

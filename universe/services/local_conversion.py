@@ -348,7 +348,7 @@ def _prepare(document: "DocumentView", earlier: dict[int, str]) -> _Document:
     visual = {p.number: p.visual for p in document.pages}
     if not raw:
         with pymupdf.open(document.path) as source:
-            raw = {n: source[n - 1].get_text() for n in range(1, source.page_count + 1)}
+            raw = {n: pdf_tools.visible_text(source[n - 1]) for n in range(1, source.page_count + 1)}
         visual = dict(enumerate(pdf_tools.visual_pages(document.path), start=1))
     texts = [raw.get(n, "") for n in range(1, document.page_count + 1)]
     return _Document(document, raw, pdf_conversion.page_terms(texts), pdf_conversion.printed_page_offsets(texts), visual, earlier)
