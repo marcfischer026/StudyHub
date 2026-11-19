@@ -380,6 +380,8 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
 def _region(rect, page_rect) -> str:
     x = (rect.x0 + rect.x1) / 2 / (page_rect.width or 1)
     y = (rect.y0 + rect.y1) / 2 / (page_rect.height or 1)
+    if y < 0.1 or y > 0.9:
+        return "header" if y < 0.1 else "footer"
     row = "top" if y < 1 / 3 else "bottom" if y > 2 / 3 else "middle"
     column = "left" if x < 1 / 3 else "right" if x > 2 / 3 else "centre"
     return f"{row} {column}"

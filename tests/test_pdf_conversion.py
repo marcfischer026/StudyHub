@@ -436,3 +436,49 @@ class PromptFollowingCheckTests(unittest.TestCase):
         with_hidden = "# Beispiel: EUS für das CRM\n\nDieses EUS erlaubt es Unternehmen, ihre Kundenbasis in Segmente zu unterteilen. Man kann sich z.B. an Stammkunden wenden, die in der Nähe eines Ladens wohnen."
         result = check_page(raw, with_hidden, 114, frozenset({"dr", "rudolf", "schnee"}), visual=True)
         self.assertTrue(result.ok, result.describe())
+
+
+class FalseAlarmTests(unittest.TestCase):
+    """Checks that flagged correct pages: footers, doubled math symbols, chart scales, chapter headers."""
+
+    def test_a_seite_footer_number_is_not_required(self):
+        raw = "MATHEMATIK\nS e i t e | 30\nDie Determinante ist 44.\n"
+        self.assertNotIn("numbers missing", pdf_conversion.check_page(raw, "Die Determinante ist 44.", 31).describe())
+
+    def test_doubled_math_digits_match_the_plain_number(self):
+        raw = "Grenzwert ab Index 𝟐𝟐𝟓𝟓𝟎𝟎 erreicht\n"
+        check = pdf_conversion.check_page(raw, "Grenzwert ab Index 250 erreicht", 3)
+        self.assertTrue(check.ok, check.describe())
+
+    def test_a_number_doubled_whole_matches(self):
+        raw = "Agenda\n1212\nORIENTIERUNG MEGATRENDS\n4747\nDATEN ENTSTEHEN\n"
+        check = pdf_conversion.check_page(raw, "Agenda\n1. ORIENTIERUNG MEGATRENDS (12)\n2. DATEN ENTSTEHEN (47)", 3)
+        self.assertNotIn("numbers missing", check.describe())
+
+    def test_a_chart_scale_summed_up_in_a_figure_line_passes(self):
+        raw = "Zustimmung Marken\n" + "\n".join(str(n) for n in range(0, 80, 5)) + "\n2025\nAnteil in Prozent\n"
+        markdown = "Zustimmung Marken\n\n[Figure: Balken, Achse Anteil in Prozent von 0 bis 75 in 5er-Schritten, Jahr 2025]"
+        self.assertNotIn("numbers missing", pdf_conversion.check_page(raw, markdown, 9).describe())
+
+    def test_a_number_only_in_a_figure_line_counts(self):
+        raw = "Marktanteil Wachstum\nWert 75\n"
+        self.assertTrue(pdf_conversion.check_page(raw, "Marktanteil Wachstum\n[Figure: Säule mit dem Wert 75]", 2).ok)
+
+    def test_a_real_missing_number_is_still_reported(self):
+        raw = "Gesamtkosten betragen 200.000 Euro\n"
+        self.assertIn("200000", pdf_conversion.check_page(raw, "Gesamtkosten betragen Euro", 2).missing_numbers)
+
+    def test_chapter_headers_and_numbered_running_headers_may_be_left_out(self):
+        pages = [
+            f"{n}   |   Ausgewählte Technologien  |  © 2026 Prof. Mitschele\nThema{chr(97 + n)} Inhalt{chr(97 + n)}\n2.1 Situationsanalyse\n{n}"
+            for n in range(1, 9)
+        ]
+        terms = pdf_conversion.page_terms(pages)
+        check = pdf_conversion.check_page(pages[4], "Themaf Inhaltf", 5, terms[5])
+        self.assertNotIn("numbers missing", check.describe())
+
+    def test_an_agenda_list_is_not_a_header(self):
+        agenda = "Semesterüberblick\n1. Einführung\n2. Binäres Rechnen\n3. Grundlagen Netzwerke\n"
+        pages = [agenda if n % 3 == 0 else f"Folie{chr(97 + n)} Inhalt{chr(97 + n)}" for n in range(10)]  # on 4 of 10, never next door
+        terms = pdf_conversion.page_terms(pages)
+        self.assertNotIn("netzwerke", terms[4])

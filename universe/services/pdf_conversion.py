@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -193,6 +194,64 @@ class PageCheck:
         return "; ".join(problems) or "matches the PDF"
 
 
+_MATH_RUN = re.compile("[\U0001D400-\U0001D7FF]{2,}")  # Mathematical Alphanumeric Symbols: 𝑎, 𝟐
+_PAGE_LABEL = re.compile(r"^\s*S\s*e\s*i\s*t\s*e\s*\|?\s*([0-9]+)\s*$", re.IGNORECASE | re.MULTILINE)  # "S e i t e | 30", "Seite 138"
+_LONE_NUMBER = re.compile(r"\s*-?([0-9]+(?:[.,][0-9]+)*)\s*%?\s*")
+AXIS_TICKS = 4  # numbers alone on their lines, in even steps, this many in a row: a chart's scale
+
+
+def undouble(text: str) -> str:
+    """Some math fonts (Cambria Math in Word PDFs) put every character into the text layer
+    twice: "𝑎𝑎𝑛𝑛" for "𝑎𝑛", "𝟐𝟐𝟓𝟓𝟎𝟎" for "250". A run of such symbols made of pairs is halved."""
+    def halve(match: re.Match) -> str:
+        run = match.group(0)
+        return run[0::2] if len(run) % 2 == 0 and run[0::2] == run[1::2] else run
+
+    return _MATH_RUN.sub(halve, text)
+
+
+def _doubled_math_numbers(text: str) -> set[str]:
+    """Numbers in runs of doubled math symbols: such a font often maps its digits wrongly too
+    ("𝟐𝟐𝟐𝟐𝟐𝟐" where the page shows 250), so they cannot be checked."""
+    runs = [m.group(0) for m in _MATH_RUN.finditer(text)]
+    return set().union(*(_numbers(run[0::2]) for run in runs if len(run) % 2 == 0 and run[0::2] == run[1::2]))
+
+
+def _axis_numbers(raw_text: str) -> set[str]:
+    """The scale of a chart: 0, 5, 10 … 50 each alone on a line, which a figure line sums up
+    as "0 to 50 in steps of 5" rather than listing. Separators are ignored, so 0.5, 1.0, 1.5
+    and 5000, 10.000 count in even steps too."""
+    found: set[str] = set()
+    run: list[tuple[int, str]] = []  # (value, text) of the current stretch in even steps
+
+    def close() -> None:
+        if len(run) >= AXIS_TICKS:
+            found.update(*(_numbers(text) for _value, text in run))
+
+    for line in raw_text.splitlines():
+        match = _LONE_NUMBER.fullmatch(line)
+        if not match:
+            if line.strip():
+                close()
+                run = []
+            continue
+        value = int(re.sub(r"[^0-9]", "", match.group(1)))
+        if len(run) >= 2 and value - run[-1][0] != run[-1][0] - run[-2][0] or run and value == run[-1][0]:
+            close()
+            run = run[-1:] if run and value != run[-1][0] else []
+        run.append((value, match.group(1)))
+    close()
+    return found
+
+
+def _doubled(number: str, written: set[str]) -> bool:
+    """A number the text layer holds twice over: "1212" for 12 (each digit or the whole)."""
+    half = len(number) // 2
+    return len(number) % 2 == 0 and (
+        number[:half] == number[half:] and number[:half] in written or number[0::2] == number[1::2] and number[0::2] in written
+    )
+
+
 def check_page(
     raw_text: str, markdown: str, page: int = 0, common: frozenset[str] = frozenset(), printed_offset: int = 0, visual: bool = False
 ) -> PageCheck:
@@ -201,6 +260,8 @@ def check_page(
     printed on the slide (``printed_offset``). ``visual``: the page shows a picture whose text a
     converter may read, so words the PDF's text layer lacks are no sign of made-up content."""
     garbled = len(GARBLED.findall(markdown))
+    unreliable = _doubled_math_numbers(raw_text)
+    raw_text = undouble(raw_text)
     raw_words = _words(raw_text)
     if not raw_words and not _numbers(raw_text):
         return PageCheck(scanned=True, garbled=garbled)
@@ -209,9 +270,11 @@ def check_page(
     expected = raw_words - common
     coverage = len(expected & _words(markdown)) / len(expected) if expected else 1.0
     added = len(words - raw_words) / len(words) if words else 0.0
-    ignored = common | {str(page), str(page + printed_offset)}
+    labels = {n for label in _PAGE_LABEL.findall(raw_text) for n in (label, str(int(label)))}
+    ignored = common | {str(page), str(page + printed_offset)} | labels | _axis_numbers(raw_text) | unreliable
     written = _numbers(markdown) | _numbers(_flat_powers(markdown))  # the text layer has 10^8 as 108, or as 10 and 8
-    missing = sorted((_numbers(raw_text) - written) - ignored, key=lambda n: (len(n), n))
+    written |= {part for n in _NUMBER.findall(unicodedata.normalize("NFKC", markdown)) for part in re.split(r"[.,]", n)}  # "0,02" may come as "0, 02"
+    missing = sorted((n for n in _numbers(raw_text) - written - ignored if not _doubled(n, written)), key=lambda n: (len(n), n))
     return PageCheck(coverage, added, tuple(missing), garbled=garbled, visual=visual)
 
 
@@ -277,20 +340,59 @@ def _slide_numbers(text: str, running: set[str]) -> set[str]:
     return found
 
 
+_OUTLINE = re.compile(r"(?:[0-9]+\.)*[0-9]+\.?\s+[^\W\d_]")  # "2.1.1 Nachfrageranalyse": the chapter a slide belongs to
+CHAPTER_PAGES = 3  # an outline heading on this many pages of a file heads them, wherever it sits
+RUNNING_NUMBERED = 0.5  # a line that differs only in its numbers on this share of pages: "129 | Course | © 2026"
+
+
+def _headings(text: str) -> set[str]:
+    """Outline headings on a page, "2.1 Situationsanalyse", but not the items of a numbered list
+    such as an agenda: three or more in a row at the same depth are a list, which the page says."""
+    lines = _lines(text)
+    depth = [len(re.findall(r"[0-9]+", _OUTLINE.match(line).group(0))) if _OUTLINE.match(line) else 0 for line in lines]
+    listed: set[int] = set()
+    start = 0
+    for i in range(1, len(lines) + 1):
+        if i == len(lines) or depth[i] != depth[start] or not depth[i]:
+            if depth[start] and i - start >= 3:
+                listed.update(range(start, i))
+            start = i
+    return {line for i, line in enumerate(lines) if depth[i] and i not in listed}
+
+
+def _mask(line: str) -> str:
+    return re.sub(r"[0-9]+", "#", line)
+
+
+def _numbered_running(raw_texts: list[str]) -> frozenset[str]:
+    """Lines that repeat through a file but for a number in them, such as a header with the
+    slide's number, "S e i t e | 30", as masks (digits as ``#``)."""
+    if len(raw_texts) < 4:
+        return frozenset()
+    counts = Counter(mask for text in raw_texts for mask in {_mask(line) for line in _lines(text)} if "#" in mask and mask != "#")
+    return frozenset(mask for mask, count in counts.items() if count >= RUNNING_NUMBERED * len(raw_texts))
+
+
 def page_terms(raw_texts: list[str]) -> dict[int, frozenset[str]]:
     """Page → words and numbers a conversion may drop: the document's running header and
     footer (:func:`common_terms`, :func:`repeated_lines`), the lines that change by chapter,
     such as a footer "1.1 Marke" on a few slides in a row, at the top or bottom of
     neighbouring pages, and the slide's own printed number. The conversion prompt tells the
     converter to leave all of these out."""
+    raw_texts = [undouble(text) for text in raw_texts]
     common = common_terms(raw_texts)
     repeated = repeated_lines(raw_texts)
     common = common.union(*(_words(line) | _numbers(line) for line in repeated))
+    numbered = _numbered_running(raw_texts)
     edges = [_edge_lines(text) for text in raw_texts]
+    headings = [_headings(text) for text in raw_texts]
+    chapters = Counter(line for found in headings for line in found)
     terms = {}
     for index, lines in enumerate(edges):
         near = range(max(0, index - RUNNING_WINDOW), min(len(edges), index + RUNNING_WINDOW + 1))
         running = [line for line in lines if any(line in edges[j] for j in near if j != index)]
+        running += [line for line in headings[index] if chapters[line] >= CHAPTER_PAGES or any(line in headings[j] for j in near if j != index)]
+        running += [line for line in _lines(raw_texts[index]) if _mask(line) in numbered]
         footers = set(repeated) | {" ".join(line.split()) for line in running}
         terms[index + 1] = common.union(*(_words(line) | _numbers(line) for line in running), _slide_numbers(raw_texts[index], footers))
     return terms
