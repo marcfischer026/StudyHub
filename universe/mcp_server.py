@@ -68,7 +68,9 @@ INSTRUCTIONS = """UniVerse is the student's study app. Keep it simple for them:
    next_step recommends and why, and how to switch. If you already are that model, say so and start right away.
    If not, ask whether they want to switch first or go on with you, and wait for their answer.
 3. Do the step, then call next_step again, and give the advice again only when the recommended model changes.
-When they say their usage limit is scarce, pass tight: true everywhere."""
+When they say their usage limit is scarce, pass tight: true everywhere.
+When they ask for everything at once and you can start subagents: give each subject its own subagent (at most 3 at a time,
+never two on one subject), let each read its own material and report one line back. Not when their limit is scarce."""
 
 
 def autopilot_prompt(tight: bool = False) -> str:
@@ -78,6 +80,8 @@ def autopilot_prompt(tight: bool = False) -> str:
         tight_arg=" mit tight: true" if tight else "",
         optional="auslassen." if tight else "nur bei weniger als 30.000 Tokens, sonst auslassen.",
         tutor="" if tight else "\n   d. Ist alles verarbeitet, einmal weak_spot_round (kind questions) und die Antwort mit submit_reply einreichen.",
+        # Each subagent reads its subject afresh: faster, but more tokens in all, so not when the limit is scarce.
+        agents="\nKeine Subagents: Sie kosten zusätzliche Tokens. Arbeite alles selbst nacheinander ab.\n" if tight else AGENTS,
     ).replace(" \n", "\n")
 
 
@@ -564,7 +568,7 @@ Ablauf:
    b. Eine Lernrunde: start_round{tight_arg}, lies jede Datei genau einmal mit read_material, schicke die Antwort in Teilen mit submit_reply. Behebe, was submit_reply meldet, höchstens zwei Korrekturrunden, dann weiter.
    c. Danach next_step für das Fach. Kommt noch eine Lernrunde, mach sie, solange der Platz in diesem Chat reicht (siehe unten).{tutor}
 4. Ein Werkzeugfehler: einmal wiederholen, sonst das Fach überspringen und am Ende nennen.
-
+{agents}
 Sparsam arbeiten:
 - Nach jedem fertigen Schritt nur eine kurze Zeile, z. B. „BWL: 12 Seiten umgewandelt“ oder „Marketing L02: 14 Lernziele, 30 Fragen“. Fasse das Material nicht für mich zusammen und erkläre nichts, was ich nicht gefragt habe.
 - Lies nichts doppelt und rufe todos nicht erneut auf; next_step reicht.
@@ -574,6 +578,15 @@ Sparsam arbeiten:
 Zum Schluss eine kurze Tabelle: Fach | erledigt | noch offen."""
 
 LIMIT_SCARCE = "Mein Nutzungslimit ist knapp: so wenig Tokens wie möglich."
+
+AGENTS = """
+Mit Subagents (nur wenn du welche starten kannst, z. B. in Claude Code oder Cowork; sonst alles selbst wie oben):
+- Du bist der Koordinator: Du rufst todos auf und verteilst. Jedes Fach mit offenen To-dos bekommt einen eigenen Subagent, der Schritt 3 und 4 für genau dieses Fach erledigt. Höchstens 3 laufen gleichzeitig, die mit der nächsten Prüfung zuerst; wird einer fertig, startet das nächste Fach.
+- Zwei Subagents arbeiten nie am selben Fach. Fächer mit nur einem kleinen Schritt (unter etwa 5.000 Tokens) machst du selbst, ein Subagent lohnt sich dafür nicht.
+- Jeder Subagent bekommt: den Fachnamen, die Schritte 3 und 4 von oben, die Regeln unter „Sparsam arbeiten“, und das Modell, das todos für das Fach empfiehlt (Seiten: das günstigere, Lernrunden: das stärkere), wenn du das Modell wählen kannst.
+- Ein Subagent liest das Material selbst; du liest es nicht mit. Er meldet nur eine Zeile zurück: „Fach: erledigt … / noch offen …“. Fehler meldet er, statt das Fach endlos zu wiederholen.
+- Du wartest, bis alle fertig sind, und schreibst dann die Tabelle.
+"""
 
 
 # --- MCP ---------------------------------------------------------------------

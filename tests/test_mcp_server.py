@@ -161,6 +161,10 @@ class ServerTests(unittest.TestCase):
         self.assertIn("tight: true", tight)
         self.assertNotIn("weak_spot_round", tight)
         self.assertNotIn("{", prompt + tight)
+        self.assertIn("Subagent", prompt)
+        self.assertIn("Höchstens 3", prompt)
+        self.assertIn("Keine Subagents", tight)
+        self.assertNotIn("Höchstens 3", tight)
 
     def test_mistakes_are_answers_not_crashes(self):
         for tool, arguments in (
