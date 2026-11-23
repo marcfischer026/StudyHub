@@ -442,6 +442,9 @@ class PdfViewer(QWidget):
         self._settle.timeout.connect(self._emit_settled)
         self._pending: int | None = None
         self._rendered: set[int] = set()
+        self._queue: list[int] = []  # pages waiting to be rendered, the most needed first
+        self._render_timer = QTimer(self, singleShot=True, interval=0)
+        self._render_timer.timeout.connect(self._render_next)
         self._words: dict[int, list[tuple]] = {}  # page -> get_text("words"), filled on demand
         self.highlight_color = "Yellow"
         # Current selection: a page plus either a word range or a dragged area.
@@ -660,6 +663,7 @@ class PdfViewer(QWidget):
             self.pages_layout.removeWidget(label)
             label.deleteLater()
         self.page_labels = []
+        self._queue.clear()
         self._rendered.clear()
         self._words.clear()
         self._fields.clear()
@@ -773,17 +777,19 @@ class PdfViewer(QWidget):
         label = self.page_labels[number - 1]
         self._jumping = True
         self.scroll.verticalScrollBar().setValue(label.y() - PAGE_GAP)
-        self._update_visible()
+        self._update_visible(now=True)
         self._jumping = False
         self._set_page_indicator(number)
 
     def _set_page_indicator(self, number: int, scrolled: bool = False) -> None:
+        moved = number != self.page.value()
         self.page.blockSignals(True)
         self.page.setValue(number)
         self.page.blockSignals(False)
         self.prev_btn.setEnabled(number > 1)
         self.next_btn.setEnabled(number < len(self.page_labels))
-        self._glass_changed()
+        if moved or not scrolled:  # every scrolled pixel refreshed the native capsule
+            self._glass_changed()
         if not self._jumping and self.path is not None and self._shown != (self.path, number):
             if scrolled:  # scrolling past pages is not turning them: emit once the page stays
                 self._pending = number
@@ -800,21 +806,29 @@ class PdfViewer(QWidget):
             self._shown = (self.path, number)
             self.pageChanged.emit(number)
 
-    def _update_visible(self) -> None:
+    def _update_visible(self, now: bool = False) -> None:
+        """Queue the pages in and near the view; ``now`` renders the ones in view at once (a jump)."""
         if self.doc is None or not self.page_labels:
             return
         top = self.scroll.verticalScrollBar().value()
         height = self.scroll.viewport().height()
-        visible = [
+        near = [
             i
             for i, label in enumerate(self.page_labels)
             if label.y() + label.height() >= top - height // 2 and label.y() <= top + height * 3 // 2
         ]
-        for i in visible:
-            self._render(i)
-        if visible:
+        in_view = [i for i in near if self.page_labels[i].y() + self.page_labels[i].height() >= top and self.page_labels[i].y() <= top + height]
+        if now:
+            for i in in_view:
+                self._render(i)
+        # Scrolling renders one page per pass of the event loop, the ones in view first:
+        # rendering them all inside the scroll event froze the scrolling on heavy slides.
+        self._queue = in_view + [i for i in near if i not in in_view and i not in self._rendered]
+        if self._queue:
+            self._render_timer.start()
+        if near:
             for i in list(self._rendered):
-                if min(abs(i - v) for v in visible) > KEEP_RENDERED:
+                if min(abs(i - v) for v in near) > KEEP_RENDERED:
                     self.page_labels[i].clear()
                     self._rendered.discard(i)
         # Current page: the last one whose top is above the upper third of the view.
@@ -823,6 +837,15 @@ class PdfViewer(QWidget):
         if top >= self.scroll.verticalScrollBar().maximum() > 0:
             current = len(self.page_labels) - 1  # scrolled to the bottom: the last slide may never reach the anchor
         self._set_page_indicator(current + 1, scrolled=True)
+
+    def _render_next(self) -> None:
+        while self._queue:
+            index = self._queue.pop(0)
+            if index < len(self.page_labels) and index not in self._rendered:
+                self._render(index)
+                break
+        if self._queue:
+            self._render_timer.start()
 
     def _render(self, index: int) -> None:
         if index in self._rendered or self.doc is None:
