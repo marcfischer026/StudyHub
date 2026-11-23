@@ -81,6 +81,9 @@ def _default_whisper_binary() -> str:
     return "whisper-cli"
 
 
+SORT_MODES = ("local", "mcp", "manual")
+
+
 @dataclass
 class Settings:
     whisper_binary: str = field(default_factory=_default_whisper_binary)
@@ -93,6 +96,9 @@ class Settings:
     battery_pause_below: int = 20  # pause background AI work on battery below this percent; 0 = never
     only_when_charging: bool = False  # run background AI work only while plugged in
     local_classify: bool = True  # sort transcripts with a local LLM after transcription, if one is running
+    sort_mode: str = "local"  # who filters out side talk: "local" (local AI), "mcp" (Claude through the connector), "manual"
+    pdf_mode: str = "local"  # who converts PDF pages: "local" (converters on this Mac), "mcp" (Claude through the connector), "manual"
+    work_ignored: list = field(default_factory=list)  # keys of open work the student left out (see services/backlog.py work_key)
     local_llm_url: str = ""  # OpenAI-compatible base URL, e.g. http://localhost:1234/v1; "" = probe usual ports
     local_llm_model: str = ""  # "" = best installed chat model (local_llm.PREFERRED_MODELS)
     ai_recheck: bool = True  # practice: a local LLM looks again at answers the automatic check marked wrong
@@ -146,4 +152,11 @@ class Settings:
         if raw.get("settings_version", 1) < 2 and known.get("whisper_model") == "ggml-base.en.bin":
             known["whisper_model"] = ""  # v1 pinned the English-only model; let multilingual ones win
         known["settings_version"] = 2
-        return cls(**known)
+        settings = cls(**known)
+        if "sort_mode" not in raw:  # before the modes existed: the old checkbox decides
+            settings.sort_mode = "local" if settings.local_classify else "manual"
+        if settings.sort_mode not in SORT_MODES:
+            settings.sort_mode = "local"
+        if settings.pdf_mode not in SORT_MODES:
+            settings.pdf_mode = "local"
+        return settings

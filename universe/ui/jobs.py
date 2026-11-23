@@ -169,6 +169,13 @@ class JobManager(QObject):
             job.control.cancel()  # the worker finishes with Cancelled → _finish
         self.changed.emit()
 
+    def prioritize(self, job: Job) -> None:
+        """Move a waiting job to the front of the queue."""
+        if job in self.queue:
+            self.queue.remove(job)
+            self.queue.insert(0, job)
+            self.changed.emit()
+
     def shutdown(self, wait_ms: int = 3000) -> None:
         for job in list(self.queue):
             self.cancel(job)
@@ -322,6 +329,8 @@ def _fmt_time(seconds: float) -> str:
 class ActivityIndicator(QWidget):
     """Status-bar field: what the local AI is doing, battery, pause."""
 
+    overviewRequested = Signal()
+
     def __init__(self, jobs: JobManager, settings: Settings, parent=None):
         super().__init__(parent)
         self.jobs, self.settings = jobs, settings
@@ -450,8 +459,12 @@ class ActivityPopup(QFrame):
         title.setObjectName("cardTitle")
         self.pause_btn = QPushButton()
         self.pause_btn.clicked.connect(lambda: (indicator.toggle_pause(), self.refresh()))
+        self.overview_btn = QPushButton("Overview…")
+        self.overview_btn.setToolTip("Everything running, waiting and still open, with controls to change it")
+        self.overview_btn.clicked.connect(lambda: (self.close(), indicator.overviewRequested.emit()))
         head = QHBoxLayout()
         head.addWidget(title, 1)
+        head.addWidget(self.overview_btn)
         head.addWidget(self.pause_btn)
 
         self.job_label = QLabel(wordWrap=True)

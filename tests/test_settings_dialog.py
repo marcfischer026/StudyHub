@@ -38,7 +38,7 @@ class SettingsDialogTests(unittest.TestCase):
         dialog.local_llm_model.setEditText("qwen3-14b-mlx")
         dialog.unload_after.setValue(0)
         dialog.battery_pause_below.setValue(40)
-        dialog.auto_transcribe.setChecked(False)
+        dialog.transcribe_mode.setCurrentIndex(1)
         dialog.accept()
         saved = Settings.load()
         self.assertEqual(saved.whisper_language, "en")

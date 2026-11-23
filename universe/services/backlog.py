@@ -18,6 +18,19 @@ from ..storage import Lecture, Subject, Workspace
 UNSORTED_SOURCES = ("", "rules")
 
 
+def transcribe_key(audio: Path) -> str:
+    """Identifies a recording still to transcribe, for Settings.work_ignored."""
+    return f"transcribe|{audio}"
+
+
+def sort_key(lecture: Lecture, stem: str) -> str:
+    return f"sort|{lecture.path}|{stem}"
+
+
+def pdf_key(subject: Subject, key: str) -> str:
+    return f"pdf|{subject.path}|{key}"
+
+
 @dataclass
 class Backlog:
     untranscribed: list[Path] = field(default_factory=list)  # audio files with no transcript

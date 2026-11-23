@@ -160,6 +160,12 @@ In the **Transcript** panel exam-relevant lines are highlighted ★, questions �
 
 ### Forgotten to stop?
 
+### Who does the work, and the work overview
+
+*Settings → Automation* sets, for transcribing, filtering out chatter and converting PDF pages, who does it: this Mac automatically, Claude through the MCP connector, or you by hand. With *Claude through MCP*, `next_step` tells Claude about it (`segments_to_sort` / `submit_sorted` for chatter, `pages_to_convert` for PDFs). Lines you sorted by hand are never changed.
+
+*Tools → Work Overview…* (or *Overview…* in the activity popup, bottom right) shows what runs and waits, with *Cancel* and *Do next*, and everything still open in all subjects. For each open item you can *Run now on this Mac*, *Leave out* (no automatic run and no request to Claude until you include it again) or *Open lecture* to sort the transcript by hand.
+
 When no speech has been heard for 10 minutes while a recording runs (or it has been paused that long), UniVerse asks whether to stop, bounces its Dock icon and sends a notification if you are in another app. It never stops a recording by itself; *Keep Recording* asks again after the same time without speech. Switch it off or change the minutes in *Settings → Recording*.
 
 ### Live check while recording

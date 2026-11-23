@@ -246,6 +246,102 @@ def weak_spot_round(subject: str, kind: str = "questions") -> str:
     return build(_load(target), knowledge, store.events()) + TUTOR_NOTE.format(subject=target.name)
 
 
+# --- filtering side talk -------------------------------------------------------
+
+SORT_BATCH = 150  # transcript lines per segments_to_sort call
+SORT_PROMPT = """Sort these lecture transcript lines for the student. Each line is "id [time] speaker: text".
+Give every line a category: lecture (course content), question (a student asks), answer (the reply to a question),
+off_topic (private chatter, breaks, organisation, jokes, anything unrelated to the course). Set "exam": true where the
+lecturer signals that it matters for the exam. When in doubt, choose lecture: losing course content is worse than keeping chatter.
+Course context: {context}
+
+Reply with submit_sorted (subject "{subject}", lecture "{lecture}"), JSON Lines, one record per line or per run of lines:
+{{"id":"S1.12","category":"lecture","exam":false,"reason":"short, optional"}}
+{{"from":"S1.13","to":"S1.20","category":"off_topic"}}
+Records for runs are fine; every line below must be covered."""
+
+
+def _unsorted_lines(lecture, limit: int) -> list[str]:
+    from .services import backlog
+    from .services.transcriber import Transcript
+
+    lines: list[str] = []
+    for t_no, path in enumerate(lecture.transcripts(), start=1):
+        if len(lines) >= limit:
+            break
+        if not backlog.needs_sorting(path):
+            continue
+        for index, seg in enumerate(Transcript.load(path).segments):
+            if not seg.category and seg.source in backlog.UNSORTED_SOURCES and len(lines) < limit:
+                minutes, seconds = divmod(int(seg.start), 60)
+                speaker = f" {seg.speaker}:" if seg.speaker else ""
+                lines.append(f"S{t_no}.{index} [{minutes}:{seconds:02d}]{speaker} {seg.text.strip()}")
+    return lines
+
+
+def _lectures_to_sort(target) -> list:
+    from .config import Settings
+    from .services import backlog
+
+    ignored = set(Settings.load().work_ignored)
+    found = []
+    for lecture in target.lectures():
+        try:
+            names = {p.stem: p for p in lecture.transcripts()}
+        except OSError:
+            continue
+        if any(backlog.needs_sorting(p) and backlog.sort_key(lecture, stem) not in ignored for stem, p in names.items()):
+            found.append(lecture)
+    return found
+
+
+def segments_to_sort(subject: str, lecture: str = "", max_lines: int = SORT_BATCH) -> str:
+    """Transcript lines nobody has sorted yet, with the instructions to sort out side talk."""
+    from .services import relevance
+
+    target = _subject(subject)
+    waiting = _lectures_to_sort(target)
+    if lecture:
+        waiting = [l for l in waiting if lecture.casefold() in (l.name.casefold(), l.path.name.casefold())]
+    if not waiting:
+        return f"Nothing to sort in {target.name}: every transcript line has a category."
+    chosen = waiting[0]
+    lines = _unsorted_lines(chosen, max(1, min(int(max_lines), 400)))
+    head = SORT_PROMPT.format(subject=target.name, lecture=chosen.name, context=relevance.course_context(chosen, 600))
+    more = f"\n{len(waiting) - 1} more lecture(s) wait after this one." if len(waiting) > 1 else ""
+    return f"{head}\n\n" + "\n".join(lines) + more
+
+
+def submit_sorted(subject: str, lecture: str, records: str) -> str:
+    """Apply category records to a lecture's transcripts; lines the student sorted by hand stay."""
+    from .services import relevance
+
+    target = _subject(subject)
+    chosen = next((l for l in target.lectures() if lecture.casefold() in (l.name.casefold(), l.path.name.casefold())), None)
+    if chosen is None:
+        raise ToolError(f'No lecture "{lecture}" in {target.name}.')
+    labels, bad = [], 0
+    for line in records.splitlines():
+        line = line.strip().strip("`")
+        if not line or line == "json":
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            bad += 1
+            continue
+        if isinstance(record, dict) and record.get("category") in relevance.CATEGORIES:
+            labels.append(record)
+        else:
+            bad += 1
+    if not labels:
+        raise ToolError('No usable records. One JSON object per line, e.g. {"id":"S1.3","category":"off_topic"}.')
+    changed = relevance.apply_labels(chosen, labels, "claude")
+    left = len(_unsorted_lines(chosen, 10_000))
+    note = f" {bad} line(s) were not valid records." if bad else ""
+    return f"Saved {changed} line(s) in {chosen.name}.{note} {left} line(s) in this lecture are still unsorted." + (" Call segments_to_sort again." if left else "")
+
+
 def _work(view) -> tuple[list[tuple[object, int]], list[tuple[object, int]]]:
     """``(missing, weak)``: pages without Markdown, and converted pages whose Markdown does not
     match the PDF's own text. A scan has nothing to compare with, so it never counts as weak,
@@ -274,10 +370,15 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     converters installed the app catches up on missing pages in the background, so Claude only
     gets the pages they got wrong; without them, everything missing. Pages Claude already tried
     come after all the others, so one it cannot get right never blocks the rest."""
-    from .services import local_conversion, pdf_conversion
+    from .config import Settings
+    from .services import backlog, local_conversion, pdf_conversion
 
+    settings = Settings.load()
+    ignored = set(settings.work_ignored)  # left out in the work overview
     missing, weak = _work(view)
-    if local_conversion.installed():
+    missing = [(d, n) for d, n in missing if backlog.pdf_key(view.subject, d.key) not in ignored]
+    weak = [(d, n) for d, n in weak if backlog.pdf_key(view.subject, d.key) not in ignored]
+    if local_conversion.installed() and settings.pdf_mode == "local":
         todo, local = [(d, n, "weak") for d, n in weak], len(missing)
     else:
         todo, local = [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
@@ -494,10 +595,25 @@ def _advice(step: str) -> str:
     return f"Recommended model: {model}, because {why}. {TIP_HOW}"
 
 
+def _sorting_note(target) -> str:
+    from .config import Settings
+
+    if Settings.load().sort_mode != "mcp":
+        return ""
+    waiting = _lectures_to_sort(target)
+    if not waiting:
+        return ""
+    names = ", ".join(l.name for l in waiting)
+    return f"Sorting side talk is yours (the student chose Claude): {len(waiting)} lecture(s) with unsorted lines ({names}). Use segments_to_sort and submit_sorted first; it is cheap (Haiku is enough)."
+
+
 def next_step(subject: str, tight: bool = False) -> str:
     """What to do next for a subject, and which model fits it: the first call of every chat.
     Pages taken out of the queue (accepted with a warning, or skipped) are named at the end."""
     step = _next_step(subject, tight)
+    sorting = _sorting_note(_subject(subject))
+    if sorting:
+        step = f"{sorting}\n{step}"
     settled = _accepted_note(_load(_subject(subject)))
     return f"{step}\n{settled}" if settled else step
 
@@ -678,6 +794,24 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "reason": {"type": "string", "description": "Why, in a few words."},
         },
         ["subject", "stamp"],
+    ),
+    "segments_to_sort": (
+        segments_to_sort,
+        "Transcript lines of one lecture that nobody has sorted yet, with instructions: mark course content, questions, answers "
+        "and off-topic chatter, and exam hints. Answer with submit_sorted.",
+        {
+            "subject": _SUBJECT,
+            "lecture": {"type": "string", "description": "A lecture's name; default: the first one with unsorted lines."},
+            "max_lines": {"type": "integer", "description": f"Lines per call, default {SORT_BATCH}, at most 400."},
+        },
+        ["subject"],
+    ),
+    "submit_sorted": (
+        submit_sorted,
+        "Saves the categories for transcript lines (JSON Lines: id or from/to, category lecture|question|answer|off_topic, "
+        "optional exam and reason). Lines the student sorted by hand are never changed.",
+        {"subject": _SUBJECT, "lecture": {"type": "string"}, "records": {"type": "string", "description": "JSON Lines."}},
+        ["subject", "lecture", "records"],
     ),
     "undo_last_import": (undo_last_import, "Undoes the last submit_reply for a subject, like Undo in the Claude tab.", {"subject": _SUBJECT}, ["subject"]),
 }

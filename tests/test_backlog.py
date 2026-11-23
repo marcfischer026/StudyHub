@@ -131,7 +131,7 @@ class CatchUpTests(unittest.TestCase):
         add_audio(self.lecture, "b")
         add_transcript(self.lecture, "b", Segment(0, 1, "Hello"))
         self.window.settings.auto_transcribe = False
-        self.window.settings.local_classify = False
+        self.window.settings.sort_mode = "manual"
         self.window.catch_up()
         self.assertEqual(self.submitted, [])
         self.window.catch_up(manual=True)  # the menu command does it anyway
@@ -201,7 +201,7 @@ class PdfCatchUpTests(unittest.TestCase):
             patch = mock.patch(f"universe.ui.main_window.{target}", return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
-        self.window.settings.local_classify = False
+        self.window.settings.sort_mode = "manual"
 
     def test_every_subject_is_queued_the_open_one_first(self):
         self.window.catch_up()

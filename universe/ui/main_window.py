@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from shiboken6 import isValid
+
 from ..config import Settings
 from ..professors import ProfessorStore
 from ..services import backlog, local_conversion, local_llm, moodle_ical, pdf_conversion, relevance, transcriber, updater
@@ -49,6 +51,7 @@ from .platform import toolbar as native_toolbar
 from .professor_dialog import AssignProfessorDialog, ProfessorManager
 from .progress_panel import ExamDialog
 from .settings_dialog import SettingsDialog
+from .work_overview import WorkOverview
 from .sidebar import Sidebar
 from .transcript_panel import TranscriptPanel
 from .jobs import ActivityIndicator, JobManager, poll_pool
@@ -187,6 +190,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.activity)
         self.activity.models.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.jobs.changed.connect(self._on_jobs_changed)
+        self.activity.overviewRequested.connect(self.show_overview)
         self.ai.claude.background_job = self._conversion_job
         self._build_menus()
         self._connect()
@@ -471,6 +475,9 @@ class MainWindow(QMainWindow):
         tools = bar.addMenu("&Tools")
         add(tools, "Rebuild Search Index (Subject)", self._rebuild_index)
         add(tools, "Check Transcription Setup", self._check_whisper)
+        add(tools, "Work Overview…", self.show_overview).setToolTip(
+            "What runs, what waits and what is still open in all subjects: cancel, reorder, run or leave out"
+        )
         add(tools, "Check for Updates…", lambda: self.check_for_updates(manual=True))
         catch_up = add(tools, "Transcribe and Sort Everything Open", lambda: self.catch_up(manual=True))
         catch_up.setToolTip(
@@ -1046,7 +1053,7 @@ class MainWindow(QMainWindow):
                 self.recordings.refresh()
                 if not automatic:
                     self.workbench.inspector.show_pane("transcript")
-            if self.settings.local_classify:
+            if self.settings.sort_mode == "local":
                 self.classify(lecture, only=audio_path.stem, automatic=True)  # stage 3; re-indexes when done
             else:
                 self.schedule_index(lecture)
@@ -1134,8 +1141,8 @@ class MainWindow(QMainWindow):
         settings = self.settings
         ready = not transcriber.check_setup(settings)
         want_transcripts = ready and (manual or settings.auto_transcribe)
-        want_sorting = manual or settings.local_classify
-        want_pdfs = local_conversion.installed()  # Marker and MinerU on this Mac: offline, so always
+        want_sorting = manual or settings.sort_mode == "local"
+        want_pdfs = local_conversion.installed() and (manual or settings.pdf_mode == "local")  # Marker and MinerU on this Mac: offline
         if not (want_transcripts or want_sorting or want_pdfs):
             if manual:
                 self.statusBar().showMessage("Transcription is not set up — see Tools → Check Transcription Setup.", 8000)
@@ -1159,17 +1166,24 @@ class MainWindow(QMainWindow):
             open_work, ai_running, pdfs = result
             tried = self._catch_up_failures
             queued = 0
+            ignored = set(settings.work_ignored)  # left out in the work overview
             for path in open_work.untranscribed:
+                if backlog.transcribe_key(path) in ignored:
+                    continue
                 if tried.get(("transcribe", str(path)), 0) < CATCH_UP_TRIES["transcribe"] and path.exists():
                     queued += self.transcribe(path, automatic=True)
             for lecture, stem in open_work.unsorted:
                 key = ("classify", str(lecture.path), stem)
+                if backlog.sort_key(lecture, stem) in ignored:
+                    continue
                 if tried.get(key, 0) < CATCH_UP_TRIES["classify"] and lecture.path.exists():
                     queued += self.classify(lecture, only=stem, automatic=True)
             # The open subject's PDFs first: those are the ones about to be studied.
             here = self.subject.path if self.subject is not None else None
             converting = 0
             for work in sorted(pdfs, key=lambda w: w.subject.path != here):
+                if backlog.pdf_key(work.subject, work.key) in ignored:
+                    continue
                 if tried.get(("convert", str(work.subject.path), work.key), 0) < CATCH_UP_TRIES["convert"]:
                     converting += self.convert_pdf(work)
             if queued or converting:
@@ -1192,6 +1206,28 @@ class MainWindow(QMainWindow):
         if self._catch_up_again:
             self._catch_up_again = False
             QTimer.singleShot(0, self.catch_up)
+
+    def show_overview(self) -> None:
+        """The work overview: queue, everything still open, and controls for both."""
+        existing = getattr(self, "_overview", None)
+        if existing is not None and isValid(existing) and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+        dialog = self._overview = WorkOverview(self.jobs, self.settings, self.workspace, self._run_open_item, self._open_open_item, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowModality(Qt.WindowModality.NonModal)
+        dialog.show()
+
+    def _run_open_item(self, item) -> bool:
+        if item.kind == "transcribe":
+            return self.transcribe(item.payload, automatic=True)
+        if item.kind == "sort":
+            return self.classify(item.lecture, only=item.payload, automatic=True)
+        return self.convert_pdf(item.payload)
+
+    def _open_open_item(self, item) -> None:
+        self.sidebar.select_by_name(item.subject.name, item.lecture.name if item.lecture else "")
 
     def convert_pdf(self, work: backlog.PdfWork) -> bool:
         """Queue Marker and MinerU for one document's pages without Markdown (one try per

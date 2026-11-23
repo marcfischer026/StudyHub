@@ -76,6 +76,7 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget()
         tabs.addTab(self._transcription_tab(), "Transcription")
         tabs.addTab(self._recording_tab(), "Recording")
+        tabs.addTab(self._automation_tab(), "Automation")
         tabs.addTab(self._local_ai_tab(), "Local AI")
         tabs.addTab(self._api_tab(), "API")
         tabs.addTab(self._moodle_tab(), "Moodle")
@@ -118,15 +119,13 @@ class SettingsDialog(QDialog):
         self.whisper_language.setCurrentIndex(max(0, self.whisper_language.findData(s.whisper_language)))
 
         self.whisper_threads = QSpinBox(minimum=1, maximum=32, value=s.whisper_threads)
-        self.auto_transcribe = QCheckBox("Transcribe automatically after recording")
-        self.auto_transcribe.setChecked(s.auto_transcribe)
         return _form(
             ("whisper.cpp CLI", binary),
             ("Model", self.whisper_model),
             ("Default language", self.whisper_language),
             (None, _hint("Each subject can override the language in the Recordings panel.")),
             ("CPU threads", self.whisper_threads),
-            (None, self.auto_transcribe),
+            (None, _hint("Whether it starts by itself is set under Automation.")),
         )
 
     def _recording_tab(self) -> QWidget:
@@ -158,10 +157,43 @@ class SettingsDialog(QDialog):
             (None, _hint("Recordings are 16 kHz mono WAV, the format whisper.cpp expects.")),
         )
 
+    def _automation_tab(self) -> QWidget:
+        """Who does each kind of work: this Mac, Claude through the MCP connector, or you by hand."""
+        s = self.settings
+        self.transcribe_mode = QComboBox()
+        self.transcribe_mode.addItem("Automatically on this Mac (whisper.cpp)", True)
+        self.transcribe_mode.addItem("Manually (Transcribe button, or the work overview)", False)
+        self.transcribe_mode.setCurrentIndex(0 if s.auto_transcribe else 1)
+
+        self.sort_mode = QComboBox()
+        self.sort_mode.addItem("Local AI, automatically (LM Studio)", "local")
+        self.sort_mode.addItem("Claude through MCP (it sorts when you ask it to)", "mcp")
+        self.sort_mode.addItem("Manually (Transcript panel, right-click)", "manual")
+        self.sort_mode.setCurrentIndex(max(0, self.sort_mode.findData(s.sort_mode)))
+
+        self.pdf_mode = QComboBox()
+        self.pdf_mode.addItem("Converters on this Mac, automatically", "local")
+        self.pdf_mode.addItem("Claude through MCP (every missing page)", "mcp")
+        self.pdf_mode.addItem("Manually (Claude tab → Convert now)", "manual")
+        self.pdf_mode.setCurrentIndex(max(0, self.pdf_mode.findData(s.pdf_mode)))
+        return _form(
+            ("Transcribing", self.transcribe_mode),
+            ("Filtering out chatter", self.sort_mode),
+            ("PDF pages → Markdown", self.pdf_mode),
+            (
+                None,
+                _hint(
+                    "“Claude through MCP”: the app leaves this work to Claude. In Claude with the UniVerse connector, "
+                    "next_step then lists it (segments_to_sort / submit_sorted for chatter, pages_to_convert for PDFs). "
+                    "“Manually”: nothing runs by itself; use the work overview (Tools → Work Overview) or the panels. "
+                    "Lines you sorted by hand are never changed by any of them."
+                ),
+            ),
+            (None, _hint("The work overview shows everything still open and lets you run, leave out or cancel each item.")),
+        )
+
     def _local_ai_tab(self) -> QWidget:
         s = self.settings
-        self.local_classify = QCheckBox("Sort new transcripts with a local AI model")
-        self.local_classify.setChecked(s.local_classify)
         self.ai_recheck = QCheckBox("Practice: let the local AI re-check answers marked wrong")
         self.ai_recheck.setChecked(s.ai_recheck)
         self.local_llm_url = QLineEdit(s.local_llm_url, placeholderText="Automatic — try ports 1234, 8080, 11434")
@@ -184,7 +216,6 @@ class SettingsDialog(QDialog):
         self.unload_after = QSpinBox(minimum=0, maximum=120, suffix=" min", specialValueText="Never")
         self.unload_after.setValue(s.local_llm_unload_after // 60)
         return _form(
-            (None, self.local_classify),
             (None, self.ai_recheck),
             ("Server URL", self.local_llm_url),
             ("Model", self.local_llm_model),
@@ -393,11 +424,13 @@ class SettingsDialog(QDialog):
         s.whisper_model = self.whisper_model.currentData()
         s.whisper_language = self.whisper_language.currentData()
         s.whisper_threads = self.whisper_threads.value()
-        s.auto_transcribe = self.auto_transcribe.isChecked()
+        s.auto_transcribe = self.transcribe_mode.currentData()
         s.input_device = self.input_device.currentData()
         s.stop_reminder = self.stop_reminder.isChecked()
         s.stop_reminder_minutes = self.stop_reminder_minutes.value()
-        s.local_classify = self.local_classify.isChecked()
+        s.sort_mode = self.sort_mode.currentData()
+        s.local_classify = s.sort_mode == "local"  # the old field, kept for older versions
+        s.pdf_mode = self.pdf_mode.currentData()
         s.ai_recheck = self.ai_recheck.isChecked()
         s.local_llm_url = self.local_llm_url.text().strip()
         s.local_llm_model = self._model_value()
