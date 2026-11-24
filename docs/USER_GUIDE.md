@@ -162,7 +162,7 @@ In the **Transcript** panel exam-relevant lines are highlighted ★, questions �
 
 ### Who does the work, and the work overview
 
-*Settings → Automation* sets, for transcribing, filtering out chatter and converting PDF pages, who does it: this Mac automatically, Claude through the MCP connector, or you by hand. With *Claude through MCP*, `next_step` tells Claude about it (`segments_to_sort` / `submit_sorted` for chatter, `pages_to_convert` for PDFs). Lines you sorted by hand are never changed.
+*Settings → Automation* sets, for transcribing, filtering out chatter and converting PDF pages, who does it: this Mac automatically, Claude through the MCP connector, or you by hand. With *Claude through MCP*, `next_step` tells Claude about it (`segments_to_sort` / `submit_sorted` for chatter, `pages_to_convert` for PDFs). Lines you sorted by hand are never changed. The switch *Use the local AI on this Mac* turns the local AI off in one go: sorting, PDF conversion and the practice re-check no longer run by themselves, and what was set to “local” goes to Claude through MCP or to you by hand, as you choose. The activity popup (bottom right) shows who is working on what, how far the local AI is with its current batch (“thinking about batch 3 of 12 for 0:20”) and what is still open.
 
 *Tools → Work Overview…* (or *Overview…* in the activity popup, bottom right) shows what runs and waits, with *Cancel* and *Do next*, and everything still open in all subjects. For each open item you can *Run now on this Mac*, *Leave out* (no automatic run and no request to Claude until you include it again) or *Open lecture* to sort the transcript by hand.
 

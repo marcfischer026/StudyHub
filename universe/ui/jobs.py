@@ -339,6 +339,7 @@ class ActivityIndicator(QWidget):
         self.monitor = SystemMonitor()
         self.snapshot = Snapshot()
         self.popup: ActivityPopup | None = None
+        self.workspace = None  # set by the main window: where the dashboard counts open work
 
         self.label = QToolButton()
         self.label.setObjectName("activityLabel")
@@ -467,6 +468,12 @@ class ActivityPopup(QFrame):
         head.addWidget(self.overview_btn)
         head.addWidget(self.pause_btn)
 
+        self.compute = QLabel(wordWrap=True)
+        self.compute.setTextFormat(Qt.TextFormat.RichText)
+        self._open_counts: dict[str, int] | None = None
+        self._scan: Worker | None = None
+        self._scanned = 0.0
+
         self.job_label = QLabel(wordWrap=True)
         self.job_bar = QProgressBar(maximum=100)
         self.cancel_btn = QPushButton("Cancel")
@@ -518,6 +525,8 @@ class ActivityPopup(QFrame):
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(8)
         layout.addLayout(head)
+        layout.addWidget(self.compute)
+        layout.addWidget(_rule())
         layout.addWidget(self.job_label)
         layout.addLayout(job_row)
         layout.addWidget(self.queue_label)
@@ -610,8 +619,68 @@ class ActivityPopup(QFrame):
             line.addWidget(button)
             self.lm_rows.addWidget(row)
 
+    def _scan_open_work(self) -> None:
+        """Count what is still open, off the UI thread and at most every 15 s while the dashboard is up."""
+        workspace = self.indicator.workspace
+        if workspace is None or self._scan is not None or time.monotonic() - self._scanned < 15:
+            return
+        from . import work_overview
+
+        def count():
+            counts: dict[str, int] = {}
+            ignored = set(self.settings.work_ignored)
+            for item in work_overview.find_open(workspace):
+                if item.key not in ignored:
+                    counts[item.kind] = counts.get(item.kind, 0) + 1
+            return counts
+
+        self._scanned = time.monotonic()
+        worker = self._scan = Worker(count)
+        worker.setAutoDelete(False)
+        worker.signals.finished.connect(self._scan_done)
+        worker.signals.failed.connect(lambda _m: setattr(self, "_scan", None))
+        QThreadPool.globalInstance().start(worker)
+
+    def _scan_done(self, counts: dict) -> None:
+        self._scan = None
+        self._open_counts = counts
+        if isValid(self) and self.isVisible():
+            self._refresh_compute()
+
+    def _refresh_compute(self) -> None:
+        """Who is working on what: the local AI (and how far its thinking is), Claude, you."""
+        settings, job, counts = self.settings, self.jobs.current, self._open_counts
+        rows = []
+        if not settings.local_ai:
+            rows.append(("Local AI", "off", "sorting and PDFs go to " + ("Claude (MCP)" if settings.local_ai_fallback == "mcp" else "you")))
+        elif job:
+            note = job.control.note if job.control else ""
+            since = f" for {_fmt_time(time.monotonic() - job.control.note_since)}" if note and job.control.note_since else ""
+            rows.append(("Local AI", f"{job.progress}%", f"{job.title}" + (f" — {note}{since}" if note else "")))
+        else:
+            rows.append(("Local AI", "idle", "nothing running"))
+        names = {"transcribe": "Recordings to transcribe", "sort": "Transcripts to sort", "pdf": "PDFs to convert"}
+        if counts is None:
+            rows.append(("Open work", "…", "counting"))
+        else:
+            from .work_overview import handler
+
+            for kind, label in names.items():
+                n = counts.get(kind, 0)
+                if not n:
+                    continue
+                rows.append((label, str(n), handler(settings, kind)))
+            if not any(counts.values()):
+                rows.append(("Open work", "none", "everything is done"))
+        html = "".join(
+            f"<tr><td><b>{a}</b>&nbsp;&nbsp;</td><td align='right'>{b}&nbsp;&nbsp;</td><td>{c}</td></tr>" for a, b, c in rows
+        )
+        self.compute.setText(f"<table cellspacing='2'>{html}</table>")
+
     def refresh(self) -> None:
         self._refresh_models()
+        self._scan_open_work()
+        self._refresh_compute()
         jobs, job = self.jobs, self.jobs.current
         self.pause_btn.setText("Resume" if jobs.paused else "Pause all")
         self.pause_btn.setIcon(icons.icon("play" if jobs.paused else "pause"))

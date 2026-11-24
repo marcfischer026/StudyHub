@@ -378,7 +378,7 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     missing, weak = _work(view)
     missing = [(d, n) for d, n in missing if backlog.pdf_key(view.subject, d.key) not in ignored]
     weak = [(d, n) for d, n in weak if backlog.pdf_key(view.subject, d.key) not in ignored]
-    if local_conversion.installed() and settings.pdf_mode == "local":
+    if local_conversion.installed() and settings.pdf_handler == "local":
         todo, local = [(d, n, "weak") for d, n in weak], len(missing)
     else:
         todo, local = [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
@@ -598,7 +598,7 @@ def _advice(step: str) -> str:
 def _sorting_note(target) -> str:
     from .config import Settings
 
-    if Settings.load().sort_mode != "mcp":
+    if Settings.load().sort_handler != "mcp":
         return ""
     waiting = _lectures_to_sort(target)
     if not waiting:

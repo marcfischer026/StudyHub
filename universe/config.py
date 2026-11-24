@@ -98,6 +98,8 @@ class Settings:
     local_classify: bool = True  # sort transcripts with a local LLM after transcription, if one is running
     sort_mode: str = "local"  # who filters out side talk: "local" (local AI), "mcp" (Claude through the connector), "manual"
     pdf_mode: str = "local"  # who converts PDF pages: "local" (converters on this Mac), "mcp" (Claude through the connector), "manual"
+    local_ai: bool = True  # master switch: off = no local AI (LM Studio, PDF converters) runs by itself; its work goes to local_ai_fallback
+    local_ai_fallback: str = "mcp"  # where sorting / PDF work goes while local_ai is off: "mcp" (Claude through the connector) or "manual"
     work_ignored: list = field(default_factory=list)  # keys of open work the student left out (see services/backlog.py work_key)
     local_llm_url: str = ""  # OpenAI-compatible base URL, e.g. http://localhost:1234/v1; "" = probe usual ports
     local_llm_model: str = ""  # "" = best installed chat model (local_llm.PREFERRED_MODELS)
@@ -125,6 +127,20 @@ class Settings:
     last_lecture: str = ""
     slide_positions: dict = field(default_factory=dict)  # PDF path -> page it was left on (PdfViewer.positions)
     settings_version: int = 2
+
+    @property
+    def sort_handler(self) -> str:
+        """Who filters out side talk right now: ``sort_mode``, with "local" replaced while the local AI is off."""
+        return self._without_local(self.sort_mode)
+
+    @property
+    def pdf_handler(self) -> str:
+        return self._without_local(self.pdf_mode)
+
+    def _without_local(self, mode: str) -> str:
+        if mode == "local" and not self.local_ai:
+            return self.local_ai_fallback if self.local_ai_fallback in ("mcp", "manual") else "mcp"
+        return mode
 
     def whisper_model_path(self) -> Path:
         if not self.whisper_model:

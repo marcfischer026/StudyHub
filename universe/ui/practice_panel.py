@@ -464,7 +464,7 @@ class PracticePanel(ScopedPanel):
     def _start_recheck(self, result: Result) -> None:
         """The machine compares strings and numbers; the local model may see that it was right after all."""
         settings = self.settings
-        if settings is None or not settings.ai_recheck:
+        if settings is None or not settings.ai_recheck or not settings.local_ai:
             return
         self.recheck_label.setText("<i>Asking the local AI whether your answer might be right after all…</i>")
         self.recheck_label.show()

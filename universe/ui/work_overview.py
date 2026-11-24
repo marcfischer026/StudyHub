@@ -49,7 +49,7 @@ def handler(settings: Settings, kind: str) -> str:
     """Who takes care of ``kind`` of work, in words."""
     if kind == "transcribe":
         return "This Mac, automatically" if settings.auto_transcribe else "Manual"
-    mode = settings.sort_mode if kind == "sort" else settings.pdf_mode
+    mode = settings.sort_handler if kind == "sort" else settings.pdf_handler
     if kind == "pdf" and mode == "local" and not local_conversion.installed():
         return "Claude (MCP) — converters not installed"
     return {"local": "This Mac, automatically" if kind == "pdf" else "Local AI, automatically", "mcp": "Claude (MCP)", "manual": "Manual"}[mode]

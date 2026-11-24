@@ -182,7 +182,11 @@ def classify(
             control.checkpoint()  # pause / cancel between batches
         lines = "\n".join(f"{segment_id(transcript_no, i)} {speakers.prompt_tag(seg, near[i])}{seg.text}" for i, seg in batch)
         prompt = PROMPT.format(subject=subject, context=context or "none", segments=lines)
+        if control:
+            control.set_note(f"thinking about batch {n} of {len(batches)} ({len(batch)} lines)")
         reply = chat(url, model, prompt, ttl=settings.local_llm_unload_after)
+        if control:
+            control.set_note("")
         ids_in_batch = {segment_id(transcript_no, i) for i, _ in batch}
         for label in _parse(reply):
             for sid in expand_ids(label):

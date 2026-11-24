@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
 
         self._build_toolbar()
         self.activity = ActivityIndicator(self.jobs, settings)
+        self.activity.workspace = self.workspace  # the compute dashboard counts open work in it
         self.statusBar().addPermanentWidget(self.activity)
         self.activity.models.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.jobs.changed.connect(self._on_jobs_changed)
@@ -1053,7 +1054,7 @@ class MainWindow(QMainWindow):
                 self.recordings.refresh()
                 if not automatic:
                     self.workbench.inspector.show_pane("transcript")
-            if self.settings.sort_mode == "local":
+            if self.settings.sort_handler == "local":
                 self.classify(lecture, only=audio_path.stem, automatic=True)  # stage 3; re-indexes when done
             else:
                 self.schedule_index(lecture)
@@ -1141,8 +1142,8 @@ class MainWindow(QMainWindow):
         settings = self.settings
         ready = not transcriber.check_setup(settings)
         want_transcripts = ready and (manual or settings.auto_transcribe)
-        want_sorting = manual or settings.sort_mode == "local"
-        want_pdfs = local_conversion.installed() and (manual or settings.pdf_mode == "local")  # Marker and MinerU on this Mac: offline
+        want_sorting = manual or settings.sort_handler == "local"
+        want_pdfs = local_conversion.installed() and (manual or settings.pdf_handler == "local")  # Marker and MinerU on this Mac: offline
         if not (want_transcripts or want_sorting or want_pdfs):
             if manual:
                 self.statusBar().showMessage("Transcription is not set up — see Tools → Check Transcription Setup.", 8000)

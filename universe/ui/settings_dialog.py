@@ -160,6 +160,14 @@ class SettingsDialog(QDialog):
     def _automation_tab(self) -> QWidget:
         """Who does each kind of work: this Mac, Claude through the MCP connector, or you by hand."""
         s = self.settings
+        self.local_ai = QCheckBox("Use the local AI on this Mac (LM Studio, PDF converters)")
+        self.local_ai.setChecked(s.local_ai)
+        self.fallback = QComboBox()
+        self.fallback.addItem("Claude through MCP", "mcp")
+        self.fallback.addItem("Manually", "manual")
+        self.fallback.setCurrentIndex(max(0, self.fallback.findData(s.local_ai_fallback)))
+        self.local_ai.toggled.connect(lambda on: self.fallback.setEnabled(not on))
+        self.fallback.setEnabled(not s.local_ai)
         self.transcribe_mode = QComboBox()
         self.transcribe_mode.addItem("Automatically on this Mac (whisper.cpp)", True)
         self.transcribe_mode.addItem("Manually (Transcribe button, or the work overview)", False)
@@ -177,6 +185,8 @@ class SettingsDialog(QDialog):
         self.pdf_mode.addItem("Manually (Claude tab → Convert now)", "manual")
         self.pdf_mode.setCurrentIndex(max(0, self.pdf_mode.findData(s.pdf_mode)))
         return _form(
+            (None, self.local_ai),
+            ("While it is off, hand sorting and PDFs to", self.fallback),
             ("Transcribing", self.transcribe_mode),
             ("Filtering out chatter", self.sort_mode),
             ("PDF pages → Markdown", self.pdf_mode),
@@ -428,8 +438,10 @@ class SettingsDialog(QDialog):
         s.input_device = self.input_device.currentData()
         s.stop_reminder = self.stop_reminder.isChecked()
         s.stop_reminder_minutes = self.stop_reminder_minutes.value()
+        s.local_ai = self.local_ai.isChecked()
+        s.local_ai_fallback = self.fallback.currentData()
         s.sort_mode = self.sort_mode.currentData()
-        s.local_classify = s.sort_mode == "local"  # the old field, kept for older versions
+        s.local_classify = s.sort_handler == "local"  # the old field, kept for older versions
         s.pdf_mode = self.pdf_mode.currentData()
         s.ai_recheck = self.ai_recheck.isChecked()
         s.local_llm_url = self.local_llm_url.text().strip()

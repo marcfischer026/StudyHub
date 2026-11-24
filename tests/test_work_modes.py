@@ -57,6 +57,42 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((saved.sort_mode, saved.pdf_mode, saved.auto_transcribe, saved.local_classify), ("mcp", "manual", False, False))
 
 
+class LocalAiSwitchTests(unittest.TestCase):
+    def test_off_hands_local_work_to_the_fallback(self):
+        settings = Settings(sort_mode="local", pdf_mode="local")
+        self.assertEqual((settings.sort_handler, settings.pdf_handler), ("local", "local"))
+        settings.local_ai = False
+        self.assertEqual((settings.sort_handler, settings.pdf_handler), ("mcp", "mcp"))
+        settings.local_ai_fallback = "manual"
+        self.assertEqual((settings.sort_handler, settings.pdf_handler), ("manual", "manual"))
+        settings.sort_mode = "mcp"  # an explicit choice is kept
+        self.assertEqual(settings.sort_handler, "mcp")
+
+    def test_dialog_saves_the_switch(self):
+        settings = Settings()
+        dialog = SettingsDialog(settings)
+        dialog.local_ai.setChecked(False)
+        dialog.fallback.setCurrentIndex(dialog.fallback.findData("manual"))
+        dialog.accept()
+        self.addCleanup(settings_path().unlink)
+        saved = Settings.load()
+        self.assertEqual((saved.local_ai, saved.local_ai_fallback, saved.sort_handler, saved.local_classify), (False, "manual", "manual", False))
+
+    def test_dashboard_shows_who_works(self):
+        from universe.ui.jobs import ActivityIndicator
+
+        settings = Settings(local_ai=False)
+        indicator = ActivityIndicator(JobManager(), settings)
+        popup = indicator.toggle_popup() or indicator.popup
+        popup._open_counts = {"sort": 2}
+        popup._refresh_compute()
+        text = popup.compute.text()
+        self.assertIn("off", text)
+        self.assertIn("Transcripts to sort", text)
+        self.assertIn("Claude (MCP)", text)
+        popup.close()
+
+
 class McpSortingTests(unittest.TestCase):
     def setUp(self):
         self.subject = Workspace().create_subject(f"Sort {self.id().rsplit('.', 1)[-1]}")

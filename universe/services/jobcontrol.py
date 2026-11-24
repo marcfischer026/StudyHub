@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 
 
 class Cancelled(Exception):
@@ -25,10 +26,15 @@ class JobControl:
         self._lock = threading.Lock()
         self._processes: set[subprocess.Popen] = set()
         self.cancelled = False
+        self.note = ""  # what the job is doing right now, for the compute dashboard
+        self.note_since = 0.0  # time.monotonic() when the note was set
 
     @property
     def paused(self) -> bool:
         return not self._running.is_set()
+
+    def set_note(self, note: str) -> None:
+        self.note, self.note_since = note, time.monotonic()
 
     def checkpoint(self) -> None:
         """Call between steps: waits while paused, raises :class:`Cancelled` if cancelled."""
