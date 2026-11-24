@@ -1110,6 +1110,10 @@ class MainWindowTests(Base):
         elapsed = mock.patch.object(recorder, "elapsed", return_value=12.34)
         elapsed.start()
         self.addCleanup(elapsed.stop)
+        # a pretend recording must not look stalled: the UI timer would reopen the real microphone
+        stalled = mock.patch.object(recorder, "stalled", return_value=False)
+        stalled.start()
+        self.addCleanup(stalled.stop)
         return recorder
 
     def status(self) -> str:
