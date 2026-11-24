@@ -1516,6 +1516,9 @@ class MainWindow(QMainWindow):
             self.activity.refresh()
             self.ai.claude.show_api_mode()
             self.catch_up()  # auto-transcribe or the local AI may just have been switched on
+            overview = getattr(self, "_overview", None)
+            if overview is not None and isValid(overview) and overview.isVisible():
+                overview._fill()  # an open work overview shows who does what: bring it up to date
             if not self.settings.moodle_calendar_url:
                 self._set_events([])
             self.refresh_moodle()
