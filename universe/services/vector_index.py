@@ -73,7 +73,7 @@ class SentenceTransformerEmbedder:
 _embedder: Embedder | None = None
 
 
-def get_embedder(model_name: str = "all-MiniLM-L6-v2") -> Embedder:
+def get_embedder(model_name: str = "paraphrase-multilingual-MiniLM-L12-v2") -> Embedder:
     global _embedder
     if _embedder is None:
         try:
@@ -204,8 +204,12 @@ class SubjectIndex:
 
     def search(self, query: str, limit: int = 8, lecture: str | None = None) -> list[Hit]:
         table = self._table()
-        if table.count_rows() == 0 or not query.strip():
+        if not query.strip():
             return []
+        if table.count_rows() == 0:  # e.g. a new embedding model: build its index on first use
+            self.index_all()
+            if table.count_rows() == 0:
+                return []
         vector = self.embedder.embed([query])[0]
         search = table.search(vector.tolist()).limit(limit)
         if lecture:

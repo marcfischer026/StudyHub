@@ -25,10 +25,10 @@ psutil>=5.9
 lancedb>=0.13
 pyarrow>=15
 
-# Optional: better semantic search embeddings. Without it UniVerse uses a
-# built-in offline hashing embedder. The model downloads once (~90 MB), then
-# runs offline.
-# sentence-transformers>=3.0
+# Semantic search embeddings (multilingual, so German material is found by
+# meaning). Without it UniVerse falls back to a built-in offline hashing
+# embedder. The model downloads once (~470 MB), then runs offline.
+sentence-transformers>=3.0
 
 # Optional: speaker recognition (who spoke: lecturer vs. students). Also needs a
 # model file, see README → Speaker recognition.

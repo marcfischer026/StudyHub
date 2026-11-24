@@ -119,7 +119,7 @@ class Settings:
     pdf_tool: str = "gemini"  # where Export PDFs is meant for (pdf_conversion.TOOLS)
     files_per_chat: dict = field(default_factory=dict)  # tool -> files per chat; missing = pdf_conversion.TOOLS default
     auto_update: bool = True  # the installed stable app updates itself at start (services/updater.py); Dev never does
-    embedding_model: str = "all-MiniLM-L6-v2"  # used only if sentence-transformers is installed
+    embedding_model: str = "paraphrase-multilingual-MiniLM-L12-v2"
     appearance: str = "dark"  # "dark", "light" or "system" (follow macOS); View → Appearance
     design: str = "glass"  # "glass" (New) or "heritage" (the look before glass); Dev only, View → Appearance
     window_geometry: str = ""
