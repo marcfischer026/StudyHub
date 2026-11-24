@@ -1165,8 +1165,11 @@ class MainWindow(QMainWindow):
         settings = self.settings
         ready = not transcriber.check_setup(settings)
         want_transcripts = ready and (manual or settings.auto_transcribe)
-        want_sorting = manual or settings.sort_handler == "local"
-        want_pdfs = local_conversion.installed() and (manual or settings.pdf_handler == "local")  # Marker and MinerU on this Mac: offline
+        # Work handed to Claude (or switched off) never runs here, not even from the menu.
+        want_sorting = settings.sort_handler == "local" or (manual and settings.local_ai and settings.sort_handler == "manual")
+        want_pdfs = local_conversion.installed() and (  # Marker and MinerU on this Mac: offline
+            settings.pdf_handler == "local" or (manual and settings.local_pdf and settings.pdf_handler == "manual")
+        )
         if not (want_transcripts or want_sorting or want_pdfs):
             if manual:
                 self.statusBar().showMessage("Transcription is not set up — see Tools → Check Transcription Setup.", 8000)
@@ -1252,6 +1255,14 @@ class MainWindow(QMainWindow):
 
     def _open_open_item(self, item) -> None:
         self.sidebar.select_by_name(item.subject.name, item.lecture.name if item.lecture else "")
+
+    def stop_local_work_switched_off(self) -> int:
+        """Cancel sorting and conversion jobs whose work is no longer this Mac's (Settings → Automation)."""
+        off = {"classify": self.settings.sort_handler != "local", "convert": self.settings.pdf_handler != "local"}
+        jobs = [j for j in [self.jobs.current, *self.jobs.queue] if j is not None and off.get(j.kind)]
+        for job in jobs:
+            self.jobs.cancel(job)
+        return len(jobs)
 
     def convert_pdf(self, work: backlog.PdfWork) -> bool:
         """Queue Marker and MinerU for one document's pages without Markdown (one try per
@@ -1515,6 +1526,7 @@ class MainWindow(QMainWindow):
             self.activity._apply_battery_rules()
             self.activity.refresh()
             self.ai.claude.show_api_mode()
+            self.stop_local_work_switched_off()
             self.catch_up()  # auto-transcribe or the local AI may just have been switched on
             overview = getattr(self, "_overview", None)
             if overview is not None and isValid(overview) and overview.isVisible():

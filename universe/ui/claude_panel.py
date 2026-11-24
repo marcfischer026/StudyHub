@@ -796,6 +796,8 @@ class ClaudePanel(ScopedPanel):
         """The field's status, its next line and its one button, from the subject and what runs."""
         view = self.view if self.subject is not None else None
         installed = local_conversion.installed()
+        handler = self.settings.pdf_handler
+        local = installed and handler == "local"  # converts by itself in the background
         running_here = self._local_control is not None
         job = self.background_job(self.subject) if self.background_job is not None and not running_here else None
         found = material(view) if view is not None and view.documents_for_export else None
@@ -809,8 +811,17 @@ class ClaudePanel(ScopedPanel):
             self.local_bar.setValue(job.progress * 10)
         elif found is None:
             self.pdf_next.setText("Import slides, past exams or exercise sheets; they are converted for Claude by themselves.")
-        elif found.missing and installed:
+        elif found.missing and local:
             self.pdf_next.setText("Converts by itself on this Mac in the background, this subject first. Or start it now.")
+            action = ("Convert now", lambda: self.convert_local(local_conversion.WEAK))
+        elif found.missing and handler == "mcp":
+            self.pdf_next.setText(
+                f"{_pages(found.missing)} wait for Claude (Settings → Automation): paste the prompt into Claude Desktop "
+                "with the UniVerse connector. Nothing converts on this Mac."
+            )
+            action = (f"Copy: let Claude convert {_pages(found.missing)}", self.copy_claude_fix)
+        elif found.missing and installed:
+            self.pdf_next.setText("Converting is up to you (Settings → Automation): nothing runs by itself. Start it here when you want.")
             action = ("Convert now", lambda: self.convert_local(local_conversion.WEAK))
         elif found.missing:
             self.pdf_next.setText(
@@ -818,7 +829,7 @@ class ClaudePanel(ScopedPanel):
                 "Meanwhile Gemini or Copilot can convert the PDFs: export them, then paste the answer here under More."
             )
             action = (f"Export PDFs for {pdf_conversion.TOOLS.get(self.settings.pdf_tool, ('Gemini',))[0]}", lambda: self.export_pdfs())
-        elif found.recheck and installed:
+        elif found.recheck and local:
             self.pdf_next.setText(
                 f"{_pages(found.recheck)} did not match the PDF. This Mac reads them once more in the background; "
                 "what still does not match then goes to Claude."

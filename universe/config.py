@@ -98,8 +98,9 @@ class Settings:
     local_classify: bool = True  # sort transcripts with a local LLM after transcription, if one is running
     sort_mode: str = "local"  # who filters out side talk: "local" (local AI), "mcp" (Claude through the connector), "manual"
     pdf_mode: str = "local"  # who converts PDF pages: "local" (converters on this Mac), "mcp" (Claude through the connector), "manual"
-    local_ai: bool = True  # master switch: off = no local AI (LM Studio, PDF converters) runs by itself; its work goes to local_ai_fallback
-    local_ai_fallback: str = "mcp"  # where sorting / PDF work goes while local_ai is off: "mcp" (Claude through the connector) or "manual"
+    local_ai: bool = True  # off = the local LLM (LM Studio) never sorts or re-checks by itself; sorting goes to local_ai_fallback
+    local_pdf: bool = True  # off = the PDF converters (Marker, MinerU) never run by themselves; PDF pages go to local_ai_fallback
+    local_ai_fallback: str = "mcp"  # where that work goes while switched off: "mcp" (Claude through the connector) or "manual"
     work_ignored: list = field(default_factory=list)  # keys of open work the student left out (see services/backlog.py work_key)
     local_llm_url: str = ""  # OpenAI-compatible base URL, e.g. http://localhost:1234/v1; "" = probe usual ports
     local_llm_model: str = ""  # "" = best installed chat model (local_llm.PREFERRED_MODELS)
@@ -131,14 +132,15 @@ class Settings:
     @property
     def sort_handler(self) -> str:
         """Who filters out side talk right now: ``sort_mode``, with "local" replaced while the local AI is off."""
-        return self._without_local(self.sort_mode)
+        return self._without_local(self.sort_mode, self.local_ai)
 
     @property
     def pdf_handler(self) -> str:
-        return self._without_local(self.pdf_mode)
+        """Who converts PDF pages right now: ``pdf_mode``, with "local" replaced while the converters are off."""
+        return self._without_local(self.pdf_mode, self.local_pdf)
 
-    def _without_local(self, mode: str) -> str:
-        if mode == "local" and not self.local_ai:
+    def _without_local(self, mode: str, allowed: bool) -> str:
+        if mode == "local" and not allowed:
             return self.local_ai_fallback if self.local_ai_fallback in ("mcp", "manual") else "mcp"
         return mode
 
@@ -169,6 +171,8 @@ class Settings:
             known["whisper_model"] = ""  # v1 pinned the English-only model; let multilingual ones win
         known["settings_version"] = 2
         settings = cls(**known)
+        if "local_pdf" not in raw:  # the first switch covered the converters too
+            settings.local_pdf = settings.local_ai
         if "sort_mode" not in raw:  # before the modes existed: the old checkbox decides
             settings.sort_mode = "local" if settings.local_classify else "manual"
         if settings.sort_mode not in SORT_MODES:

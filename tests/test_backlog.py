@@ -217,6 +217,30 @@ class PdfCatchUpTests(unittest.TestCase):
         self.window.catch_up(manual=True)
         self.assertEqual(len(self.submitted), 2)
 
+    def test_pdfs_handed_to_claude_never_convert_here_not_even_from_the_menu(self):
+        for change in ({"pdf_mode": "mcp"}, {"pdf_mode": "local", "local_pdf": False}):
+            for name, value in change.items():
+                setattr(self.window.settings, name, value)
+            self.window._catch_up_failures.clear()
+            self.window.catch_up(manual=True)
+            self.assertEqual(self.submitted, [], change)
+
+    def test_switching_off_stops_waiting_local_work(self):
+        from universe.ui.jobs import JobManager
+
+        window = self.window
+        real = window.jobs
+        window.jobs = JobManager()
+        window.jobs.pause()  # nothing starts: they stay in the queue
+        window.jobs.submit("convert", "Converting X", lambda p, c: None, key="c")
+        window.jobs.submit("classify", "Sorting Y", lambda p, c: None, key="s")
+        window.jobs.submit("transcribe", "Transcribing Z", lambda p, c: None, key="t")
+        window.settings.sort_mode = "local"
+        window.settings.local_pdf = False
+        self.assertEqual(window.stop_local_work_switched_off(), 1)
+        self.assertEqual([j.kind for j in window.jobs.queue], ["classify", "transcribe"])
+        window.jobs = real
+
     def test_nothing_without_the_converters(self):
         with mock.patch("universe.ui.main_window.local_conversion.installed", return_value=False):
             self.window.catch_up()

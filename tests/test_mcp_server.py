@@ -114,6 +114,20 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn(f"[[{ref} p.2]]", texts)  # missing, so left to this Mac
         self.assertEqual([c for c in content if c["type"] == "image"], [])
 
+    def test_converters_switched_off_hand_every_missing_page_to_claude(self):
+        from universe.config import Settings, settings_path
+
+        Settings(pdf_mode="local", local_pdf=False).save()
+        self.addCleanup(settings_path().unlink)
+        with mock.patch.object(local_conversion, "installed", return_value=True):
+            texts = "\n".join(c.get("text", "") for c in self.pages())
+        ref = self.ref()
+        self.assertIn(f"[[{ref} p.1]]", texts)
+        self.assertIn(f"[[{ref} p.2]]", texts)
+        self.assertNotIn("leave those alone", texts)
+        description = next(t for t in self.rpc("tools/list")["result"]["tools"] if t["name"] == "pages_to_convert")["description"]
+        self.assertNotIn("only you can convert", description)
+
     def test_tight_rounds_are_smaller(self):
         prompt, error = self.call("start_round", subject=self.name, scope="all", tight=True)
         self.assertFalse(error, prompt)

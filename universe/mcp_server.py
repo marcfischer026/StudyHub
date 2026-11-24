@@ -6,9 +6,10 @@ Claude Desktop (or Claude Code) starts it as a local connector. The tools are th
 the Claude tab, through the same functions: ``start_round`` writes the export and hands back the
 prompt, ``read_material`` the files, ``submit_reply`` sends the JSON Lines through
 ``claude_reply``'s checks into the study store and answers with what to fix, so Claude can fix it
-in the same conversation. PDFs are converted on this Mac by the app's own converters;
-``pages_to_convert`` / ``submit_converted`` give Claude only what they got wrong (or everything,
-without them), each page as text where its PDF text is enough and as an image only where not.
+in the same conversation. PDFs are converted on this Mac by the app's own converters unless the
+student hands them to Claude (Settings → Automation); ``pages_to_convert`` / ``submit_converted``
+give Claude every missing page then, otherwise only what the converters got wrong, each page as
+text where its PDF text is enough and as an image only where not.
 
 No SDK: the protocol is JSON-RPC 2.0, one message per line, and this file needs nothing beyond
 what the app already has. stdout belongs to the protocol, so anything printed goes to stderr.
@@ -86,10 +87,10 @@ def autopilot_prompt(tight: bool = False) -> str:
 
 
 def fix_pages_prompt(subject: str) -> str:
-    """For Claude Desktop: only the PDF pages of one subject that this Mac could not get right."""
+    """For Claude Desktop: the PDF pages of one subject that are Claude's to convert."""
     return (
         f"Nutze UniVerse für das Fach „{subject}“. Rufe zuerst next_step auf und sag mir in einem Satz, welches Modell passt. "
-        f"Dann hole mit pages_to_convert die Seiten, die die Konverter auf dem Mac nicht richtig hinbekommen haben, "
+        f"Dann hole mit pages_to_convert die offenen PDF-Seiten, die UniVerse dir gibt, "
         f"und reiche sie mit submit_converted ein, bis keine mehr offen sind. Pro Schritt nur eine kurze Zeile."
     )
 
@@ -763,9 +764,10 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "pages_to_convert": (
         pages_to_convert,
-        "The PDF pages only you can convert: the ones UniVerse's own converters on this Mac got wrong (or every missing "
-        "page, when they are not installed). Each comes in the cheapest form that is enough: the PDF's text, or an image "
-        "only for scans, formulas, tables and figures. Convert them and send the Markdown with submit_converted.",
+        "The PDF pages that are yours to convert: every page it returns, whether it has no Markdown yet or the "
+        "converters on this Mac got it wrong. When the student hands PDFs to Claude (or the converters are off or not "
+        "installed) that is every missing page. Each comes in the cheapest form that is enough: the PDF's text, or an "
+        "image only for scans, formulas, tables and figures. Convert them and send the Markdown with submit_converted.",
         {
             "subject": _SUBJECT,
             "max_pages": {"type": "integer", "description": f"Pages per call, 1 to {MAX_PAGES_PER_CALL}, default {PAGES_PER_CALL}."},

@@ -651,9 +651,11 @@ class ActivityPopup(QFrame):
         """Who is working on what: the local AI (and how far its thinking is), Claude, you."""
         settings, job, counts = self.settings, self.jobs.current, self._open_counts
         rows = []
-        if not settings.local_ai:
-            rows.append(("Local AI", "off", "sorting and PDFs go to " + ("Claude (MCP)" if settings.local_ai_fallback == "mcp" else "you")))
-        elif job:
+        off = [name for name, on in (("sorting", settings.local_ai), ("PDFs", settings.local_pdf)) if not on]
+        if off:
+            to = "Claude (MCP)" if settings.local_ai_fallback == "mcp" else "you"
+            rows.append(("Switched off", "", f"{' and '.join(off)} on this Mac — goes to {to}"))
+        if job:
             note = job.control.note if job.control else ""
             since = f" for {_fmt_time(time.monotonic() - job.control.note_since)}" if note and job.control.note_since else ""
             rows.append(("Local AI", f"{job.progress}%", f"{job.title}" + (f" — {note}{since}" if note else "")))

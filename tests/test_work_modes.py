@@ -61,22 +61,31 @@ class LocalAiSwitchTests(unittest.TestCase):
     def test_off_hands_local_work_to_the_fallback(self):
         settings = Settings(sort_mode="local", pdf_mode="local")
         self.assertEqual((settings.sort_handler, settings.pdf_handler), ("local", "local"))
-        settings.local_ai = False
+        settings.local_ai = False  # the LLM only
+        self.assertEqual((settings.sort_handler, settings.pdf_handler), ("mcp", "local"))
+        settings.local_pdf = False
         self.assertEqual((settings.sort_handler, settings.pdf_handler), ("mcp", "mcp"))
         settings.local_ai_fallback = "manual"
         self.assertEqual((settings.sort_handler, settings.pdf_handler), ("manual", "manual"))
         settings.sort_mode = "mcp"  # an explicit choice is kept
         self.assertEqual(settings.sort_handler, "mcp")
 
+    def test_a_file_from_the_single_switch_turns_both_off(self):
+        settings_path().write_text(json.dumps({"local_ai": False}), encoding="utf-8")
+        self.addCleanup(settings_path().unlink)
+        loaded = Settings.load()
+        self.assertEqual((loaded.local_ai, loaded.local_pdf, loaded.pdf_handler), (False, False, "mcp"))
+
     def test_dialog_saves_the_switch(self):
         settings = Settings()
         dialog = SettingsDialog(settings)
         dialog.local_ai.setChecked(False)
+        dialog.local_pdf.setChecked(False)
         dialog.fallback.setCurrentIndex(dialog.fallback.findData("manual"))
         dialog.accept()
         self.addCleanup(settings_path().unlink)
         saved = Settings.load()
-        self.assertEqual((saved.local_ai, saved.local_ai_fallback, saved.sort_handler, saved.local_classify), (False, "manual", "manual", False))
+        self.assertEqual((saved.local_ai, saved.local_pdf, saved.local_ai_fallback, saved.sort_handler, saved.pdf_handler, saved.local_classify), (False, False, "manual", "manual", "manual", False))
 
     def test_dashboard_shows_who_works(self):
         from universe.ui.jobs import ActivityIndicator

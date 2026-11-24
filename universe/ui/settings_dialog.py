@@ -160,14 +160,21 @@ class SettingsDialog(QDialog):
     def _automation_tab(self) -> QWidget:
         """Who does each kind of work: this Mac, Claude through the MCP connector, or you by hand."""
         s = self.settings
-        self.local_ai = QCheckBox("Use the local AI on this Mac (LM Studio, PDF converters)")
+        self.local_ai = QCheckBox("Local AI on this Mac sorts chatter and re-checks answers (LM Studio)")
         self.local_ai.setChecked(s.local_ai)
+        self.local_pdf = QCheckBox("Converters on this Mac turn PDFs into Markdown (Marker, MinerU)")
+        self.local_pdf.setChecked(s.local_pdf)
         self.fallback = QComboBox()
         self.fallback.addItem("Claude through MCP", "mcp")
         self.fallback.addItem("Manually", "manual")
         self.fallback.setCurrentIndex(max(0, self.fallback.findData(s.local_ai_fallback)))
-        self.local_ai.toggled.connect(lambda on: self.fallback.setEnabled(not on))
-        self.fallback.setEnabled(not s.local_ai)
+
+        def enable_fallback(_=None):
+            self.fallback.setEnabled(not (self.local_ai.isChecked() and self.local_pdf.isChecked()))
+
+        self.local_ai.toggled.connect(enable_fallback)
+        self.local_pdf.toggled.connect(enable_fallback)
+        enable_fallback()
         self.transcribe_mode = QComboBox()
         self.transcribe_mode.addItem("Automatically on this Mac (whisper.cpp)", True)
         self.transcribe_mode.addItem("Manually (Transcribe button, or the work overview)", False)
@@ -186,7 +193,10 @@ class SettingsDialog(QDialog):
         self.pdf_mode.setCurrentIndex(max(0, self.pdf_mode.findData(s.pdf_mode)))
         return _form(
             (None, self.local_ai),
-            ("While it is off, hand sorting and PDFs to", self.fallback),
+            (None, self.local_pdf),
+            ("What is switched off goes to", self.fallback),
+            (None, _hint("Switched off, it never runs by itself, not even from Tools → Transcribe and Sort Everything Open; "
+                         "work already waiting for it is stopped.")),
             ("Transcribing", self.transcribe_mode),
             ("Filtering out chatter", self.sort_mode),
             ("PDF pages → Markdown", self.pdf_mode),
@@ -439,6 +449,7 @@ class SettingsDialog(QDialog):
         s.stop_reminder = self.stop_reminder.isChecked()
         s.stop_reminder_minutes = self.stop_reminder_minutes.value()
         s.local_ai = self.local_ai.isChecked()
+        s.local_pdf = self.local_pdf.isChecked()
         s.local_ai_fallback = self.fallback.currentData()
         s.sort_mode = self.sort_mode.currentData()
         s.local_classify = s.sort_handler == "local"  # the old field, kept for older versions
