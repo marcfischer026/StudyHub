@@ -679,7 +679,30 @@ class MainWindow(QMainWindow):
             return None
         return subject.dir(kind)
 
+    def _title_strip_height(self) -> int:
+        """Height of the title bar / native toolbar band that the content runs up under (macOS)."""
+        toolbar = self._native_toolbar
+        if toolbar is None:
+            return 0
+        window = toolbar.nswindow
+        return max(0, round(window.frame().size.height - window.contentLayoutRect().size.height))
+
+    def _drag_window_from_title_strip(self, obj, event) -> bool:
+        """The content covers the title bar, so Qt swallows the press and the window cannot be
+        moved. A press on empty space in that band starts a system move instead."""
+        if not isinstance(obj, QWidget) or obj.window() is not self:
+            return False
+        if event.button() != Qt.MouseButton.LeftButton:
+            return False
+        strip = self._title_strip_height()
+        if strip <= 0 or self.mapFromGlobal(event.globalPosition().toPoint()).y() >= strip:
+            return False
+        handle = self.windowHandle()
+        return bool(handle and handle.startSystemMove())
+
     def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.MouseButtonPress and self._drag_window_from_title_strip(obj, event):
+            return True
         if event.type() not in DRAG_EVENTS or not isinstance(obj, QWidget):
             return False
         window = obj.window()
