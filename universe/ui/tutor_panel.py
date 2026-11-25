@@ -50,6 +50,12 @@ class TutorPanel(ScopedPanel):
         self.mode.setToolTip("How the tutor teaches: explain, quiz as it goes, or start from zero")
         for key, label in tutor.MODES.items():
             self.mode.addItem(label, key)
+        self.language = QComboBox()
+        self.language.setToolTip("The tutor's language: auto follows your course material")
+        for key, label in tutor.LANGUAGES.items():
+            self.language.addItem(label, key)
+        self.language.setCurrentIndex(max(0, self.language.findData(getattr(self.settings, "tutor_language", "auto"))))
+        self.language.currentIndexChanged.connect(self._save_language)
         self.topic = QComboBox(editable=True)
         self.topic.lineEdit().setPlaceholderText("Topic, or leave it at the whole course")
         self.start_btn = QPushButton("Start", objectName="primaryButton")
@@ -86,6 +92,7 @@ class TutorPanel(ScopedPanel):
         setup = QHBoxLayout()
         setup.addWidget(self.mode)
         setup.addWidget(self.topic, 1)
+        setup.addWidget(self.language)
         ask = QHBoxLayout()
         ask.addWidget(self.input, 1)
         ask.addWidget(self.send_btn)
@@ -211,7 +218,7 @@ class TutorPanel(ScopedPanel):
         subject, chat_id, mode, topic = self.subject, self.chat_id, self.mode_key, self.topic_text
         path = self.path if mode == "zero" else None
         snapshot = LearningPath(path.topic, [learning_path.Step(s.title, s.importance, s.done) for s in path.steps], path.current) if path else None
-        worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), self.settings, self._search_for(subject), snapshot)
+        worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), self.settings, self._search_for(subject), snapshot, self.language.currentData())
         worker.setAutoDelete(False)
         self._workers.add(worker)
 
@@ -245,10 +252,21 @@ class TutorPanel(ScopedPanel):
         except OSError as exc:
             self.status.emit(f"Could not save the tutor chat: {exc}")
 
+    def _save_language(self) -> None:
+        self.settings.tutor_language = self.language.currentData()
+        try:
+            self.settings.save()
+        except OSError as exc:
+            self.status.emit(f"Could not save the tutor language: {exc}")
+
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
-        for widget in (self.send_btn, self.start_btn, self.input):
+        # The answer field stays enabled while the tutor thinks: a disabled field loses the
+        # keyboard focus to the topic box, and the student wants to type the next answer right away.
+        for widget in (self.send_btn, self.start_btn):
             widget.setEnabled(not busy)
+        if not busy and self.isVisible():
+            self.input.setFocus()
         self.hint.setText("The tutor is thinking…" if busy else "Local AI, grounded in your material: check key points against the sources.")
         self._render_progress()
 
