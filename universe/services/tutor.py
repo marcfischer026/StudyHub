@@ -70,6 +70,19 @@ a yes/no with a reason), never just "does that make sense?". Only move on once t
 again differently. Now and then show where they are on the path (e.g. "Step 2 of 5: …").""",
 }
 
+# Multiple choice: recognising the right answer is easier than recalling it, so it helps someone
+# starting out or telling two similar things apart; recall in one's own words is what makes it stick.
+CHOICE_FORMAT = """A multiple-choice question goes in a block the app shows as buttons: three backticks and "choice", \
+then "question: …", the options as "A) …", "B) …", "C) …" (three or four; every wrong one a typical mistake, \
+never a joke), "answer: B" and "why: one sentence", then three backticks. Write nothing after the block."""
+CHOICE_USE = {
+    "explain": "Use a multiple-choice block only when the student asks to be tested.",
+    "quiz": """Mostly ask free questions: answering in one's own words sticks better. Use a multiple-choice block \
+at most every third question, best where two ideas are easy to mix up.""",
+    "zero": """For the first check of a new idea you may use a multiple-choice block: it is easier to start with. \
+Once the student picked the right option, ask about the same idea again as a short free question in their own words.""",
+}
+
 MATERIAL = """Course material (search results for this turn; may be incomplete):
 {passages}"""
 
@@ -90,6 +103,62 @@ _ENGLISH = re.compile(r"\b(the|and|is|not|with|for|an?|are|on|to|of|this|that)\b
 
 
 @dataclass
+class Choice:
+    question: str
+    options: list[tuple[str, str]]  # (letter, text)
+    answer: str = ""  # the right letter, "" when the tutor did not say
+    why: str = ""
+
+    def option(self, letter: str) -> str:
+        return next((text for key, text in self.options if key == letter), "")
+
+
+_CHOICE_BLOCK = re.compile(r"^[ \t]*```+[ \t]*(?:choice|mc|multiple[ -]?choice|quiz)[ \t]*\n(.*?)^[ \t]*```+[ \t]*$", re.S | re.M | re.I)
+_OPTION = re.compile(r"^\s*(?:[-*]\s*)?\(?([A-Fa-f])[).:]\s+(.+)$")
+_FIELD = re.compile(r"^\s*(question|frage|answer|antwort|richtig|correct|why|warum|weil|explanation|erklärung)\s*:\s*(.*)$", re.I)
+
+
+def parse_choice(text: str) -> tuple[str, Choice | None]:
+    """The reply without its multiple-choice block, and the block; (text, None) without a usable one."""
+    match = _CHOICE_BLOCK.search(text)
+    if not match:
+        return text, None
+    question, why, answer, options = "", "", "", []
+    for line in match.group(1).splitlines():
+        if m := _FIELD.match(line):
+            key, value = m.group(1).lower(), m.group(2).strip()
+            if key in ("question", "frage"):
+                question = value
+            elif key in ("answer", "antwort", "richtig", "correct"):
+                letter = re.match(r"\(?([A-Fa-f])\b", value)
+                answer = letter.group(1).upper() if letter else ""
+            else:
+                why = value
+        elif m := _OPTION.match(line):
+            options.append((m.group(1).upper(), m.group(2).strip()))
+        elif line.strip() and not options and not question:
+            question = line.strip()
+    if len(options) < 2:
+        return text, None
+    if answer not in {letter for letter, _ in options}:
+        answer = ""
+    rest = (text[: match.start()] + text[match.end() :]).strip()
+    return rest, Choice(question, options, answer, why)
+
+
+def choice_answer(choice: Choice, letter: str) -> str:
+    """What the student "says" by clicking: their option, and whether it is right, so a small model does not misjudge it."""
+    if letter == "?":
+        return "I don't know."
+    said = f"{letter}) {choice.option(letter)}"
+    if not choice.answer:
+        return said
+    if letter == choice.answer:
+        return f"{said} ✓ (right)"
+    return f"{said} ✗ (wrong; right is {choice.answer}) {choice.option(choice.answer)})"
+
+
+@dataclass
 class Turn:
     role: str  # "user" or "assistant"
     text: str
@@ -97,6 +166,11 @@ class Turn:
     auto: bool = False  # written by the app's Start button, not typed by the student
     german: str = ""  # an automatic turn's wording for German material
     step_done: bool = False  # the tutor said the current step of the learning path is learned
+    picked: str = ""  # a multiple-choice reply: the option letter the student clicked
+
+    @property
+    def choice(self) -> Choice | None:
+        return parse_choice(self.text)[1] if self.role == "assistant" else None
 
     def cited(self) -> list[int]:
         """The passage numbers the reply points at; all of them when it cites none."""
@@ -145,7 +219,7 @@ def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[H
 
 def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None, language: str = "auto") -> str:
     topic_sentence = f' Today\'s topic: "{topic}".' if topic else ""
-    parts = [BASE.format(subject=subject, topic_sentence=topic_sentence), STYLE[mode]]
+    parts = [BASE.format(subject=subject, topic_sentence=topic_sentence), STYLE[mode], CHOICE_FORMAT + " " + CHOICE_USE[mode]]
     if language in _FORCE_LANGUAGE:
         parts.append(_FORCE_LANGUAGE[language])
     if mode == "zero" and path is not None and path.steps:

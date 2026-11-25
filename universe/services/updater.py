@@ -113,3 +113,18 @@ def update(folder: Path | None = None) -> Update | None:
     if found is not None:
         apply(folder)
     return found
+
+
+def app_bundle(executable: str) -> Path | None:
+    """The ``.app`` the running program lives in, or None (started from a terminal)."""
+    for parent in Path(executable).resolve().parents:
+        if parent.suffix == ".app":
+            return parent
+    return None
+
+
+def reopen_after_exit(bundle: Path, pid: int) -> None:
+    """Open ``bundle`` again once process ``pid`` has ended, from a shell that outlives it."""
+    script = f'while kill -0 {pid} 2>/dev/null; do sleep 0.3; done; open "$1"'
+    subprocess.Popen(["/bin/sh", "-c", script, "reopen", str(bundle)], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

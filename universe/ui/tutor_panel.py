@@ -12,9 +12,11 @@ links in that overview jump to a step. Replies show formulas and graphs (``ui.ri
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QVBoxLayout
 from shiboken6 import isValid
 
@@ -24,6 +26,7 @@ from ..services.learning_path import LearningPath
 from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
 from ..storage import Lecture, Subject
+from . import style
 from .claude_panel import ScopedPanel, button_row, same_subject, text_label
 from .guide_panel import markdown_html
 from .rich_text import RichBrowser
@@ -273,32 +276,125 @@ class TutorPanel(ScopedPanel):
     # --- rendering ----------------------------------------------------------
 
     def _render(self) -> None:
+        c = self._colors()
         if not self.history:
+            rows = "".join(
+                f"<tr><td width='4' bgcolor='{c['accent']}'></td><td bgcolor='{c['card']}' style='padding: 8px 12px'>"
+                f"<b>{name}</b><br><span style='color:{c['muted']}'>{what}</span></td></tr>"
+                for name, what in (
+                    ("Explain", "Ask anything about the course."),
+                    ("Quiz me as we go", "Short explanations, each followed by a question."),
+                    ("Start from zero", "A learning path through the exam topics, step by step from the very basics."),
+                )
+            )
             self.browser.setHtml(
-                "<p><b>Ask a question below, or pick a way to learn and press Start.</b></p>"
-                "<p><i>Explain</i>: ask anything about the course.<br>"
-                "<i>Quiz me as we go</i>: short explanations, each followed by a question.<br>"
-                "<i>Start from zero</i>: step by step from the very basics.</p>"
-                "<p>Explaining it back in your own words is what makes it stick.</p>"
+                "<p style='font-size:large'><b>Pick a way to learn and press Start, or just ask below.</b></p>"
+                f"<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse: separate; border-spacing: 0 6px'>{rows}</table>"
+                f"<p style='color:{c['muted']}'>Explaining it back in your own words is what makes it stick.</p>"
             )
             return
         parts = []
         for index, turn in enumerate(self.history):
-            if turn.role == "user":
-                parts.append(f"<p><b>You:</b> {html.escape(turn.text)}</p>")
-                continue
-            body = self.browser.reply_html(turn.text, markdown_html)
-            parts.append(f"<p><b>Tutor:</b></p>{body}")
-            if turn.sources:
-                links = " · ".join(
-                    f"<a href='src:{index}:{n}'>[{n}] {html.escape(turn.sources[n - 1].ref or turn.sources[n - 1].source)}</a>" for n in turn.cited()
-                )
-                parts.append(f"<p><small>Sources: {links}</small></p>")
+            if turn.role == "user" and turn.auto:
+                parts.append(f"<p align='center' style='color:{c['muted']}; margin: 14px 0 10px 0'><small>— {html.escape(turn.text)} —</small></p>")
+            elif turn.role == "user":
+                parts.append(self._user_bubble(turn, c))
+            else:
+                parts.append(self._tutor_card(index, turn, c))
         if self.busy:
-            parts.append("<p><i>…</i></p>")
+            parts.append(f"<p style='color:{c['muted']}; margin-left: 16px'><i>The tutor is thinking…</i></p>")
         self.browser.setHtml("".join(parts))
         bar = self.browser.verticalScrollBar()
         bar.setValue(bar.maximum())
+
+    def _colors(self) -> dict[str, str]:
+        """Chat colours as solid hex: Qt's rich text has no transparency, so the tints are mixed with the page."""
+        palette = self.browser.palette()
+        base, text = palette.color(QPalette.ColorRole.Base), palette.color(QPalette.ColorRole.Text)
+        t = style.tokens()
+        accent = QColor(t.accent_fill)
+
+        def mix(color: QColor | str, amount: float) -> str:
+            color = QColor(color)
+            r, g, b = (round(base_c + (col - base_c) * amount) for col, base_c in ((color.red(), base.red()), (color.green(), base.green()), (color.blue(), base.blue())))
+            return QColor(r, g, b).name()
+
+        return {
+            "accent": QColor(t.accent).name(),
+            "user": mix(accent, 0.16 if t.dark else 0.11),
+            "card": mix(text, 0.06 if t.dark else 0.035),
+            "muted": mix(text, 0.55),
+            "right": style.SUCCESS,
+            "right_bg": mix(style.SUCCESS, 0.2 if t.dark else 0.12),
+            "wrong": style.ATTENTION,
+            "wrong_bg": mix(style.ATTENTION, 0.2 if t.dark else 0.12),
+            "option": mix(accent, 0.1 if t.dark else 0.06),
+        }
+
+    def _user_bubble(self, turn: tutor.Turn, c: dict) -> str:
+        return (
+            "<table width='100%' cellspacing='0' cellpadding='0' style='margin: 4px 0 12px 0'><tr><td width='18%'></td>"
+            f"<td bgcolor='{c['user']}' style='padding: 9px 13px'>{html.escape(_CHOICE_MARK.sub('', turn.text))}</td></tr></table>"
+        )
+
+    def _tutor_card(self, index: int, turn: tutor.Turn, c: dict) -> str:
+        text, choice = tutor.parse_choice(turn.text)
+        verdict = _verdict(text)
+        bar = {"right": c["right"], "wrong": c["wrong"]}.get(verdict, c["accent"])
+        inner = [f"<p style='color:{c['accent']}; margin-bottom: 4px'><small><b>● Tutor</b></small></p>", self.browser.reply_html(text, markdown_html)]
+        if choice is not None:
+            inner.append(self._choice_html(index, turn, choice, c))
+        if turn.step_done:
+            inner.append(f"<p style='color:{c['right']}'><b>✓ Step learned</b></p>")
+        if turn.sources:
+            links = " · ".join(
+                f"<a href='src:{index}:{n}' style='color:{c['muted']}'>[{n}] {html.escape(turn.sources[n - 1].ref or turn.sources[n - 1].source)}</a>" for n in turn.cited()
+            )
+            inner.append(f"<p style='color:{c['muted']}; margin-top: 6px'><small>Sources: {links}</small></p>")
+        return (
+            "<table width='100%' cellspacing='0' cellpadding='0' style='margin: 2px 0 14px 0'><tr>"
+            f"<td width='4' bgcolor='{bar}'></td><td bgcolor='{c['card']}' style='padding: 8px 14px 4px 14px'>{''.join(inner)}</td>"
+            "</tr></table>"
+        )
+
+    def _choice_html(self, index: int, turn: tutor.Turn, choice: tutor.Choice, c: dict) -> str:
+        picked = self._picked(index)
+        rows = []
+        for letter, text in choice.options:
+            label = f"<b>{letter}</b>&nbsp;&nbsp;{self.browser.reply_html(text, _inline)}"
+            if not picked:
+                cell = f"<a href='choice:{index}:{letter}' style='text-decoration:none; color:{c['accent']}'>{label}</a>"
+                rows.append((c["option"], cell))
+                continue
+            right = letter == choice.answer
+            mark = " ✓" if right else (" ✗" if letter == picked else "")
+            bg = c["right_bg"] if right else (c["wrong_bg"] if letter == picked else c["card"])
+            rows.append((bg, f"{label}<b>{mark}</b>"))
+        table = "".join(f"<tr><td bgcolor='{bg}' style='padding: 7px 12px'>{cell}</td></tr>" for bg, cell in rows)
+        parts = []
+        if choice.question:
+            parts.append(f"<p><b>{self.browser.reply_html(choice.question, _inline)}</b></p>")
+        parts.append(f"<table width='100%' cellspacing='5' cellpadding='0' style='margin-left: -5px'>{table}</table>")
+        if not picked:
+            parts.append(f"<p><small><a href='choice:{index}:?' style='color:{c['muted']}'>Not sure: explain it to me</a></small></p>")
+        elif choice.why and picked != "?":
+            parts.append(f"<p style='color:{c['muted']}'><small>{html.escape(choice.why)}</small></p>")
+        return "".join(parts)
+
+    def _picked(self, index: int) -> str:
+        """The option the student clicked for the choice in turn ``index``: kept on the turn, so the buttons stay answered."""
+        return self.history[index].picked if 0 <= index < len(self.history) else ""
+
+    def answer_choice(self, index: int, letter: str) -> None:
+        """A click on an option: the answer goes to the tutor as the student's reply, right or wrong marked."""
+        if self.busy or not (0 <= index < len(self.history)):
+            return
+        turn = self.history[index]
+        choice = turn.choice
+        if choice is None or turn.picked or (letter != "?" and not choice.option(letter)):
+            return
+        turn.picked = letter
+        self._ask(tutor.choice_answer(choice, letter))
 
     # --- learning path --------------------------------------------------------
 
@@ -410,6 +506,11 @@ class TutorPanel(ScopedPanel):
             if rest.isdigit():
                 self.go_to_step(int(rest))
             return
+        if kind == "choice":
+            turn, _, letter = rest.partition(":")
+            if turn.isdigit():
+                self.answer_choice(int(turn), letter)
+            return
         if kind != "src":
             return
         turn, _, n = rest.partition(":")
@@ -418,3 +519,26 @@ class TutorPanel(ScopedPanel):
         except (ValueError, IndexError):
             return
         self.hitActivated.emit(hit)
+
+
+_RIGHT = re.compile(r"^(richtig|genau|korrekt|stimmt|super|sehr gut|perfekt|exakt|correct|exactly|right|yes|great|perfect|excellent|well done)\b", re.I)
+_WRONG = re.compile(r"^(nicht ganz|fast|leider|falsch|nein|nicht richtig|not quite|almost|close|incorrect|wrong|no\b|unfortunately)", re.I)
+
+
+_CHOICE_MARK = re.compile(r"\s+[✓✗] \((?:right|wrong; right is .*)\)$")  # the hint for the tutor, not for the student's eyes
+
+
+def _verdict(text: str) -> str:
+    """Whether a reply opens by saying the student was right or wrong: the card's edge shows it."""
+    start = re.sub(r"^[\W_]+", "", text.strip())[:40]
+    if _WRONG.match(start):
+        return "wrong"
+    if _RIGHT.match(start):
+        return "right"
+    return ""
+
+
+def _inline(markdown: str) -> str:
+    """Markdown for one line inside a table cell: without the paragraph around it."""
+    body = markdown_html(markdown)
+    return re.sub(r"^\s*<p[^>]*>|</p>\s*$", "", body.strip())

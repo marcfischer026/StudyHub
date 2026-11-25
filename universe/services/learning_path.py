@@ -157,7 +157,8 @@ Now: step {path.current + 1} of {len(path.steps)}: "{step.title if step else ''}
 Stay on this step. If the student asks about something off the path, answer in one sentence and lead back. \
 Do not go into side topics, history or details the course does not need. Once the student has answered your \
 check questions for this step correctly, praise briefly and end your reply with a line that only says \
-{DONE_MARK}. Do not start the next step in that reply."""
+{DONE_MARK}. A right multiple-choice pick alone is not enough: the student must also have answered a free \
+question about it. Do not start the next step in that reply."""
 
 
 def next_step_opener(path: LearningPath, german: bool) -> str:

@@ -1,0 +1,140 @@
+"""Tests for the tutor chat's look and its multiple-choice questions."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import universe  # noqa: E402,F401
+from universe.config import Settings  # noqa: E402
+from universe.ui.main_window import MainWindow  # noqa: E402,F401  (before PySide6: lancedb fails to import after it on Python 3.15)
+
+from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from tests.test_ai_panels import wait_until  # noqa: E402
+from universe.services import learning_path, tutor, updater  # noqa: E402
+from universe.storage import Workspace  # noqa: E402
+from universe.ui import tutor_panel  # noqa: E402
+from universe.ui.tutor_panel import TutorPanel  # noqa: E402
+
+app = QApplication.instance() or QApplication([])
+
+CHOICE = """Die Bilanz hat zwei Seiten.
+
+```choice
+question: Welche Seite zeigt die Mittelherkunft?
+A) Aktiva
+B) Passiva
+C) Anhang
+answer: B
+why: Die Passivseite zeigt, woher das Kapital kommt.
+```"""
+
+
+class ChoiceTests(unittest.TestCase):
+    def test_a_block_becomes_question_options_and_answer(self):
+        text, choice = tutor.parse_choice(CHOICE)
+        self.assertEqual(text, "Die Bilanz hat zwei Seiten.")
+        self.assertEqual(choice.question, "Welche Seite zeigt die Mittelherkunft?")
+        self.assertEqual(choice.options, [("A", "Aktiva"), ("B", "Passiva"), ("C", "Anhang")])
+        self.assertEqual((choice.answer, choice.why), ("B", "Die Passivseite zeigt, woher das Kapital kommt."))
+
+    def test_loose_formats_and_a_missing_answer(self):
+        _, choice = tutor.parse_choice("```mc\nWas ist 2+2?\n- (a) 3\n- (b) 4\nAntwort: (b)\n```")
+        self.assertEqual((choice.question, choice.options, choice.answer), ("Was ist 2+2?", [("A", "3"), ("B", "4")], "B"))
+        _, choice = tutor.parse_choice("```choice\nquestion: ?\nA) x\nB) y\nanswer: E\n```")
+        self.assertEqual(choice.answer, "")
+        self.assertEqual(tutor.parse_choice("```choice\nnur Text\n```")[1], None)
+
+    def test_the_click_tells_the_tutor_whether_it_was_right(self):
+        choice = tutor.parse_choice(CHOICE)[1]
+        self.assertEqual(tutor.choice_answer(choice, "B"), "B) Passiva ✓ (right)")
+        self.assertEqual(tutor.choice_answer(choice, "A"), "A) Aktiva ✗ (wrong; right is B) Passiva)")
+        self.assertEqual(tutor.choice_answer(choice, "?"), "I don't know.")
+
+    def test_each_mode_says_how_often_to_use_it(self):
+        for mode in tutor.MODES:
+            self.assertIn(tutor.CHOICE_USE[mode], tutor.system_prompt(mode, "BWL", "", []))
+        path = learning_path.LearningPath("Bilanz", [learning_path.Step("Seiten")])
+        self.assertIn("multiple-choice pick alone is not enough", tutor.system_prompt("zero", "BWL", "", [], path))
+
+    def test_verdict_from_the_first_words(self):
+        self.assertEqual(tutor_panel._verdict("**Richtig!** Die Passiva …"), "right")
+        self.assertEqual(tutor_panel._verdict("Nicht ganz: …"), "wrong")
+        self.assertEqual(tutor_panel._verdict("Die Bilanz …"), "")
+
+
+class ChatTabTests(unittest.TestCase):
+    def setUp(self):
+        self.subject = Workspace(Path(tempfile.mkdtemp())).create_subject("BWL")
+        self.panel = TutorPanel(settings=Settings())
+        self.panel.set_scope(self.subject, None)
+        self.panel.show()
+        self.addCleanup(self.panel.close)
+
+    def ask(self, *replies: str) -> None:
+        answers = iter(replies)
+        return mock.patch.object(tutor, "reply", side_effect=lambda *a, **k: tutor.Turn("assistant", next(answers)))
+
+    def test_clicking_an_option_answers_once_and_shows_the_result(self):
+        with self.ask(CHOICE, "Genau!"):
+            self.panel.input.setText("Erklär mir die Bilanz")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            page = self.panel.browser.toHtml()
+            self.assertIn("choice:1:B", page)
+            self.assertIn("choice:1:?", page)
+            self.panel.open_link(QUrl("choice:1:A"))
+            wait_until(lambda: not self.panel.busy)
+            self.panel.open_link(QUrl("choice:1:B"))  # already answered: nothing happens
+        self.assertEqual(self.panel.history[1].picked, "A")
+        self.assertEqual(self.panel.history[2].text, "A) Aktiva ✗ (wrong; right is B) Passiva)")
+        self.assertEqual(len(self.panel.history), 4)
+        page = self.panel.browser.toHtml()
+        self.assertNotIn("choice:1:", page)
+        self.assertIn("✗", page)
+        self.assertIn("woher das Kapital kommt", page)  # the why, once answered
+        self.assertNotIn("(wrong; right is", self.panel.browser.toPlainText())  # the hint is for the tutor only
+
+    def test_the_answer_field_keeps_the_focus(self):
+        self.panel.activateWindow()
+        with self.ask("Was weißt du schon?"):
+            self.panel.input.setFocus()
+            self.panel.input.setText("Hallo")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+        self.assertIs(app.focusWidget(), self.panel.input)
+
+    def test_the_apps_own_turns_are_dividers_not_bubbles(self):
+        with self.ask("Was weißt du schon?"):
+            self.panel.start()
+            wait_until(lambda: not self.panel.busy)
+        self.assertIn("— Explain this course to me. —", self.panel.browser.toPlainText())
+
+
+class RestartTests(unittest.TestCase):
+    def test_the_bundle_is_found_from_its_executable(self):
+        self.assertEqual(updater.app_bundle("/Users/x/Applications/UniVerse.app/Contents/MacOS/UniVerse"), Path("/Users/x/Applications/UniVerse.app"))
+        self.assertIsNone(updater.app_bundle("/opt/homebrew/bin/python3"))
+
+    def test_reopen_waits_for_the_old_process(self):
+        with mock.patch.object(updater.subprocess, "Popen") as popen:
+            updater.reopen_after_exit(Path("/A/UniVerse.app"), 4242)
+        args = popen.call_args.args[0]
+        self.assertIn("kill -0 4242", args[2])
+        self.assertEqual(args[-1], "/A/UniVerse.app")
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+
+if __name__ == "__main__":
+    unittest.main()

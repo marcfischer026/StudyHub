@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import base64
 import json
 import subprocess
@@ -1126,6 +1128,7 @@ class MainWindow(QMainWindow):
                 return
             what = f"UniVerse {found.version}" if found.version and found.version != __version__ else "An update"
             self.statusBar().showMessage(f"{what} is installed — quit and open UniVerse again to use it.")
+            self._offer_restart(what)
             if manual:
                 notes = "\n".join(f"• {line}" for line in found.notes)
                 QMessageBox.information(
@@ -1142,6 +1145,28 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"No update check: {message}", 6000)
 
         self._start(Worker(updater.update), done, failed)
+
+    def _offer_restart(self, what: str) -> None:
+        """A button that stays in the status bar: a message alone is gone with the next one, and the
+        new version only runs after a restart."""
+        if getattr(self, "_restart_btn", None) is not None:
+            return
+        self._restart_btn = QPushButton("Restart to update")
+        self._restart_btn.setObjectName("primaryButton")
+        self._restart_btn.setToolTip(f"{what} is installed. Quit UniVerse and open it again with the new version.")
+        self._restart_btn.clicked.connect(self.restart_app)
+        self.statusBar().addPermanentWidget(self._restart_btn)
+
+    def restart_app(self) -> None:
+        """Quit (with the usual questions about a running recording) and open the app again."""
+        bundle = updater.app_bundle(QApplication.applicationFilePath())
+        if bundle is None:
+            QMessageBox.information(self, "Updates", "Quit UniVerse and open it again to use the new version.")
+            return
+        if not self.close():  # a running recording or AI job, and the student said no
+            return
+        updater.reopen_after_exit(bundle, os.getpid())
+        QApplication.quit()
 
     def start_catching_up(self) -> None:
         """Whatever was left open (imported audio, a quit in mid-queue, the local AI not running
