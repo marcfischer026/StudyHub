@@ -123,9 +123,17 @@ def is_german(hits: list[Hit]) -> bool:
     return len(_GERMAN.findall(text)) > len(_ENGLISH.findall(text))
 
 
-def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[Hit]) -> list[Turn]:
-    """The app's own turns, reworded in German when the material is German."""
-    if not (hits and is_german(hits)):
+LANGUAGES = {"auto": "Language: auto", "de": "Deutsch", "en": "English"}
+_FORCE_LANGUAGE = {
+    "de": "Always answer in German, whatever language the material or the student uses.",
+    "en": "Always answer in English, whatever language the material or the student uses.",
+}
+
+
+def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[Hit], language: str = "auto") -> list[Turn]:
+    """The app's own turns, reworded in German when the material is German (or German is chosen)."""
+    german = language == "de" or (language == "auto" and hits and is_german(hits))
+    if not german:
         return history
     out = []
     for index, turn in enumerate(history):
@@ -135,9 +143,11 @@ def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[H
     return out
 
 
-def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None) -> str:
+def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None, language: str = "auto") -> str:
     topic_sentence = f' Today\'s topic: "{topic}".' if topic else ""
     parts = [BASE.format(subject=subject, topic_sentence=topic_sentence), STYLE[mode]]
+    if language in _FORCE_LANGUAGE:
+        parts.append(_FORCE_LANGUAGE[language])
     if mode == "zero" and path is not None and path.steps:
         parts.append(learning_path.prompt_part(path))
     if hits:
@@ -148,7 +158,9 @@ def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: Le
     return "\n\n".join(parts)
 
 
-def messages_for(mode: str, subject: str, topic: str, history: list[Turn], hits: list[Hit], path: LearningPath | None = None) -> list[dict]:
+def messages_for(
+    mode: str, subject: str, topic: str, history: list[Turn], hits: list[Hit], path: LearningPath | None = None, language: str = "auto",
+) -> list[dict]:
     """The system prompt with this turn's passages, then as many recent turns as fit."""
     kept: list[dict] = []
     room = HISTORY_CHARS
@@ -160,7 +172,7 @@ def messages_for(mode: str, subject: str, topic: str, history: list[Turn], hits:
     kept.reverse()
     while kept and kept[0]["role"] != "user":  # a conversation starts with the student
         kept.pop(0)
-    return [{"role": "system", "content": system_prompt(mode, subject, topic, hits, path)}, *kept]
+    return [{"role": "system", "content": system_prompt(mode, subject, topic, hits, path, language)}, *kept]
 
 
 def search_query(subject: str, topic: str, history: list[Turn], path: LearningPath | None = None) -> str:
@@ -176,7 +188,7 @@ def search_query(subject: str, topic: str, history: list[Turn], path: LearningPa
 
 def reply(
     mode: str, subject: str, topic: str, history: list[Turn], settings: Settings,
-    search: Callable[[str], list[Hit]] | None = None, path: LearningPath | None = None,
+    search: Callable[[str], list[Hit]] | None = None, path: LearningPath | None = None, language: str = "auto",
 ) -> Turn:
     """The tutor's next turn. Raises ``local_llm.LocalLLMUnavailable`` when no local model runs."""
     path = path if mode == "zero" else None
@@ -187,7 +199,7 @@ def reply(
         except Exception:  # no index yet: the tutor still talks, just without citations
             hits = []
     url, model = local_llm.find_server(settings)
-    messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits), hits, path)
+    messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits, language), hits, path, language)
     text = local_llm.complete(url, model, messages, timeout=300, ttl=settings.local_llm_unload_after, temperature=0.4, max_tokens=MAX_TOKENS)
     text, step_done = learning_path.strip_done(text) if path is not None else (text, False)
     text = _drop_unknown_citations(text, len(hits)) or "(The local AI sent an empty reply. Try asking again.)"

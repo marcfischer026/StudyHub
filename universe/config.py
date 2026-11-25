@@ -89,6 +89,7 @@ class Settings:
     whisper_binary: str = field(default_factory=_default_whisper_binary)
     whisper_model: str = ""  # "" = best installed model; else a file in models_dir() or an absolute path
     whisper_language: str = "auto"  # default; each subject can override it
+    tutor_language: str = "auto"  # "auto" (the material's language), "de" or "en"
     whisper_threads: int = 8
     sample_rate: int = 16_000  # whisper.cpp expects 16 kHz mono
     input_device: str = ""  # microphone name; "" = system default
