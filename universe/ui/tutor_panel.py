@@ -186,6 +186,14 @@ class TutorPanel(ScopedPanel):
         worker.signals.failed.connect(failed)
         run(worker)
 
+    def start_mode(self, key: str) -> None:
+        """A click on one of the ways to learn on the empty page: choose it and start."""
+        index = self.mode.findData(key)
+        if index < 0 or self.busy or self.subject is None:
+            return
+        self.mode.setCurrentIndex(index)
+        self.start()
+
     def _begin_path(self, path: LearningPath) -> None:
         self.path = path
         self._save_path()
@@ -279,17 +287,19 @@ class TutorPanel(ScopedPanel):
     def _render(self) -> None:
         c = self._colors()
         if not self.history:
+            topic = html.escape(self.topic_text or "the whole course")
             rows = "".join(
                 f"<tr><td width='4' bgcolor='{c['accent']}'></td><td bgcolor='{c['card']}' style='padding: 8px 12px'>"
-                f"<b>{name}</b><br><span style='color:{c['muted']}'>{what}</span></td></tr>"
-                for name, what in (
-                    ("Explain", "Ask anything about the course."),
-                    ("Quiz me as we go", "Short explanations, each followed by a question."),
-                    ("Start from zero", "A learning path through the exam topics, step by step from the very basics."),
+                f"<a href='mode:{key}' style='text-decoration:none; color:{c['accent']}'><b>{tutor.MODES[key]} →</b></a>"
+                f"<br><span style='color:{c['muted']}'>{what}</span></td></tr>"
+                for key, what in (
+                    ("explain", "Ask anything about the course."),
+                    ("quiz", "Short explanations, each followed by a question."),
+                    ("zero", "A learning path through the exam topics, step by step from the very basics."),
                 )
             )
             self.browser.setHtml(
-                "<p style='font-size:large'><b>Pick a way to learn and press Start, or just ask below.</b></p>"
+                f"<p style='font-size:large'><b>Click a way to learn to start with {topic}, or just ask below.</b></p>"
                 f"<table width='100%' cellspacing='0' cellpadding='0' style='border-collapse: separate; border-spacing: 0 6px'>{rows}</table>"
                 f"<p style='color:{c['muted']}'>Explaining it back in your own words is what makes it stick.</p>"
             )
@@ -436,6 +446,8 @@ class TutorPanel(ScopedPanel):
         """Before Start, the overview shows how far a saved path for this topic got."""
         if not self.history:
             self.path = learning_path.load(self.subject, self.topic_text) if self.subject and self.mode_key == "zero" else None
+            if hasattr(self, "browser"):
+                self._render()
         self._render_progress()
 
     def _render_progress(self) -> None:
@@ -506,6 +518,9 @@ class TutorPanel(ScopedPanel):
         if kind == "step":
             if rest.isdigit():
                 self.go_to_step(int(rest))
+            return
+        if kind == "mode":
+            self.start_mode(rest)
             return
         if kind == "choice":
             turn, _, letter = rest.partition(":")

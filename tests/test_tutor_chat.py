@@ -122,6 +122,22 @@ class ChatTabTests(unittest.TestCase):
         self.assertIn("— Explain this course to me. —", self.panel.browser.toPlainText())
 
 
+class StartCardTests(unittest.TestCase):
+    def test_clicking_a_way_to_learn_starts_it(self):
+        subject = Workspace(Path(tempfile.mkdtemp())).create_subject("BWL")
+        panel = TutorPanel(settings=Settings())
+        panel.set_scope(subject, None)
+        panel.show()
+        self.addCleanup(panel.close)
+        self.assertIn("mode:quiz", panel.browser.toHtml())
+        with mock.patch.object(tutor, "reply", return_value=tutor.Turn("assistant", "Erste Frage?")):
+            panel.browser.anchorClicked.emit(QUrl("mode:quiz"))
+            wait_until(lambda: not panel.busy)
+        self.assertEqual(panel.mode_key, "quiz")
+        self.assertEqual([t.role for t in panel.history], ["user", "assistant"])
+        self.assertTrue(panel.history[0].auto)
+
+
 class RestartTests(unittest.TestCase):
     def test_the_bundle_is_found_from_its_executable(self):
         self.assertEqual(updater.app_bundle("/Users/x/Applications/UniVerse.app/Contents/MacOS/UniVerse"), Path("/Users/x/Applications/UniVerse.app"))
