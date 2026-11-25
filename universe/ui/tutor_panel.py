@@ -158,7 +158,8 @@ class TutorPanel(ScopedPanel):
         path = learning_path.load(subject, topic)
         if path is None:
             knowledge = StudyStore(subject).knowledge()
-            path = learning_path.from_study_data(knowledge.topics, knowledge.objectives, topic)
+            order = {lecture.uid: n for n, lecture in enumerate(subject.lectures())}
+            path = learning_path.from_study_data(knowledge.topics, knowledge.objectives, topic, order)
         if path is not None:
             self._begin_path(path)
             return

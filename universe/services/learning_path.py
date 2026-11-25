@@ -77,13 +77,17 @@ class LearningPath:
 # --- building ---------------------------------------------------------------
 
 
-def from_study_data(topics: dict, objectives: dict, topic: str) -> LearningPath | None:
-    """The steps the study data gives for ``topic`` ("" = whole course), or None when it has none."""
+def from_study_data(topics: dict, objectives: dict, topic: str, lecture_order: dict[str, int] | None = None) -> LearningPath | None:
+    """The steps the study data gives for ``topic`` ("" = whole course), or None when it has none.
+
+    ``lecture_order`` maps a lecture's id to its place in the course: the whole course is taught
+    in that order, and within a lecture in the order it came up (recording time, else slide page)."""
     if not topic:
+        order = lecture_order or {}
         ranked = [t for t in topics.values() if _keep(t) and t.get("title")]
-        ranked.sort(key=lambda t: (-_importance(t), _first_lecture(t), str(t["title"])))
+        ranked.sort(key=lambda t: (-_importance(t), _place(t, order), str(t["title"])))
         chosen = ranked[:MAX_STEPS]
-        chosen.sort(key=lambda t: (_first_lecture(t), -_importance(t), str(t["title"])))
+        chosen.sort(key=lambda t: (_place(t, order), str(t["title"])))
         steps = [Step(str(t["title"]), _importance(t)) for t in chosen]
     else:
         ids = {tid for tid, t in topics.items() if _same(str(t.get("title", "")), topic)}
@@ -258,6 +262,15 @@ def _keep(item: dict) -> bool:
     return not item.get("retired") and _importance(item) >= 2
 
 
-def _first_lecture(item: dict) -> str:
+_PAGE = re.compile(r"\.p(\d+)$")
+
+
+def _place(item: dict, lecture_order: dict[str, int]) -> tuple:
+    """Where a topic sits in the course: its first lecture, then where in that lecture it came up."""
     lectures = [str(x) for x in item.get("lectures") or []]
-    return min(lectures) if lectures else "~"
+    first = min((lecture_order.get(x, 10_000) for x in lectures), default=10_000)
+    name = min(lectures) if lectures and first == 10_000 else ""
+    times = [float(s["t"]) for s in item.get("sources") or [] if s.get("kind") == "line" and isinstance(s.get("t"), (int, float))]
+    pages = [int(m.group(1)) for s in item.get("sources") or [] if s.get("kind") == "page" and (m := _PAGE.search(str(s.get("label", ""))))]
+    within = (0, min(times)) if times else ((1, float(min(pages))) if pages else (2, 0.0))
+    return (first, name, *within)

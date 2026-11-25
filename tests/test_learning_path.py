@@ -53,6 +53,15 @@ class BuildTests(unittest.TestCase):
         path = learning_path.from_study_data(TOPICS, OBJECTIVES, "")
         self.assertEqual([s.title for s in path.steps], ["Konten", "Bilanz"])
 
+    def test_the_course_order_follows_the_lectures_and_the_recording(self):
+        topics = {
+            "a": {"title": "Später in Woche 1", "lectures": ["l_x"], "sources": [{"kind": "line", "t": 900.0}]},
+            "b": {"title": "Woche 2", "lectures": ["l_a"], "sources": [{"kind": "line", "t": 10.0}]},
+            "c": {"title": "Früh in Woche 1", "lectures": ["l_x"], "sources": [{"kind": "page", "label": "SL01.p3"}, {"kind": "line", "t": 60.0}]},
+        }
+        path = learning_path.from_study_data(topics, {}, "", {"l_x": 0, "l_a": 1})
+        self.assertEqual([s.title for s in path.steps], ["Früh in Woche 1", "Später in Woche 1", "Woche 2"])
+
     def test_unknown_topic_or_no_objectives_gives_none(self):
         self.assertIsNone(learning_path.from_study_data(TOPICS, OBJECTIVES, "Kostenrechnung"))
         self.assertIsNone(learning_path.from_study_data(TOPICS, {}, "Bilanz"))
