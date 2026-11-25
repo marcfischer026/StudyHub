@@ -32,6 +32,7 @@ from ..config import Settings
 from ..services import answer_check, practice
 from ..services.study_store import StudyStore
 from ..storage import Lecture, Subject
+from .rich_text import set_label_text
 from .claude_panel import ScopedPanel, WrapButton, button_row, exam_date, same_subject, scrolling, text_label
 from .style import DANGER, SUCCESS
 from .workers import Worker, run
@@ -374,7 +375,7 @@ class PracticePanel(ScopedPanel):
         self.hints, self.answered_current, self._confidence = 0, False, ""
         self._shown_at = time.monotonic()
         self.meta.setText(self._meta_text())
-        self.stem.setText(str(question.get("stem", "")))
+        set_label_text(self.stem, str(question.get("stem", "")))
         texts = [str(o.get("text", "")) for o in question.get("options") or []] if kind == "mc" else ["True", "False"] if kind == "tf" else []
         for text in texts:
             choice = WrapButton(QRadioButton(), text)
@@ -672,7 +673,7 @@ class PracticePanel(ScopedPanel):
         result = self._reviewing[0]
         self.session, self.position = [result.question], 0
         self.meta.setText(f"Grade your free answers · {len(self._reviewing)} left")
-        self.stem.setText(str(result.question.get("stem", "")))
+        set_label_text(self.stem, str(result.question.get("stem", "")))
         self.answer_text.setPlainText(result.answer)
         self.answer_text.setVisible(result.question.get("type") != "card")
         self.answer_line.hide()

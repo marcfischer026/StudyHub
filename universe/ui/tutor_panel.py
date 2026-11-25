@@ -26,7 +26,7 @@ from ..services.vector_index import Hit, SubjectIndex, get_embedder
 from ..storage import Lecture, Subject
 from .claude_panel import ScopedPanel, button_row, same_subject, text_label
 from .guide_panel import markdown_html
-from .rich_text import RichBrowser, reply_html
+from .rich_text import RichBrowser
 from .workers import Worker, run
 
 WHOLE_COURSE = "Whole course"
@@ -269,8 +269,7 @@ class TutorPanel(ScopedPanel):
             if turn.role == "user":
                 parts.append(f"<p><b>You:</b> {html.escape(turn.text)}</p>")
                 continue
-            body, plots = reply_html(turn.text, markdown_html)
-            self.browser.add_plots(plots)
+            body = self.browser.reply_html(turn.text, markdown_html)
             parts.append(f"<p><b>Tutor:</b></p>{body}")
             if turn.sources:
                 links = " · ".join(

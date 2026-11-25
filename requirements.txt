@@ -18,6 +18,10 @@ sounddevice>=0.4.6
 pygame-ce>=2.4
 numpy>=1.26
 
+# Typeset formulas (fractions, roots, sums) in the Tutor and Guide tabs. Without it
+# formulas fall back to plain text with Unicode symbols.
+matplotlib>=3.9
+
 # CPU, GPU, memory and battery readings for the activity indicator
 psutil>=5.9
 

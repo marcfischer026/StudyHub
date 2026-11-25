@@ -1,9 +1,11 @@
-"""Formulas and graphs in AI replies, without extra packages.
+"""Formulas, graphs and diagrams in AI replies and study sheets.
 
 ``$…$`` and ``$$…$$`` hold LaTeX. It becomes HTML that Qt's text view can show: Greek letters
 and symbols as Unicode, ``^``/``_`` as raised and lowered text, fractions and roots written out.
 A fenced ``plot`` block draws function graphs, one ``y = …`` per line and an optional
-``x = -3..5`` range; :func:`plot_image` paints them with Qt itself. Anything that does not parse
+``x = -3..5`` range; :func:`plot_image` paints them with Qt itself. Diagram blocks
+(flowcharts, mind maps, comparisons, timelines, …) come from :mod:`diagrams`, and in a
+:class:`RichBrowser` formulas are typeset as pictures by :mod:`formulas`. Anything that does not parse
 stays visible as plain code, so nothing the AI wrote is lost.
 """
 
@@ -21,6 +23,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPalette, QPen, QTextDocument
 from PySide6.QtWidgets import QTextBrowser
+
+from . import diagrams, formulas
 
 # --- formulas -------------------------------------------------------------------
 
@@ -51,6 +55,7 @@ BLACKBOARD = {"R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ", "P": "
 ACCENTS = {"vec": "⃗", "hat": "̂", "tilde": "̃", "dot": "̇", "ddot": "̈"}
 IGNORED = {"left", "right", "big", "Big", "bigg", "Bigg", "displaystyle", "textstyle", "limits", "nolimits"}
 _SIMPLE = re.compile(r"^[\w′.,]{1,6}$")
+_SPACED = set("≤≥≠≈∼≡∝→←⇒⇐⇔↦∈∉⊂⊆⊃∪∩·×÷±∓∧∨")
 _ATOM = re.compile(r"^(\d+(?:[.,]\d+)?|[^\W\d_]′?)$")
 
 
@@ -169,7 +174,8 @@ class _Latex:
         if name in FUNCTIONS:
             return f"<span style='font-style:normal'>{name}</span> "
         if name in SYMBOLS:
-            return SYMBOLS[name]
+            symbol = SYMBOLS[name]
+            return f"\u2009{symbol}\u2009" if symbol in _SPACED else symbol
         return html.escape("\\" + name)
 
     @staticmethod
@@ -186,6 +192,8 @@ class _Latex:
             return "′"
         if ch == "~":
             return " "
+        if ch.isspace():
+            return ""  # spaces in LaTeX maths mean nothing; the spacing comes from the symbols
         return html.escape(ch)
 
 
@@ -415,34 +423,53 @@ def _fmt(value: float) -> str:
 
 # --- a whole reply ----------------------------------------------------------------
 
-_PLOT_BLOCK = re.compile(r"^[ \t]*```+[ \t]*(?:plot|graph|graphik|grafik)[ \t]*\n(.*?)^[ \t]*```+[ \t]*$", re.S | re.M | re.I)
+PLOT_NAMES = {"plot", "graph", "graphik", "grafik", "funktion", "function"}
+_BLOCK = re.compile(r"^[ \t]*```+[ \t]*([A-Za-zäöüÄÖÜ][\w -]*?)[ \t]*\n(.*?)^[ \t]*```+[ \t]*$", re.S | re.M)
 _DISPLAY = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.S)
 _INLINE = re.compile(r"(?<![\\$\w])\$(?!\s)([^$\n]{1,300}?)(?<![\s\\])\$(?![\d$])|\\\((.+?)\\\)")
 _CODE = re.compile(r"^[ \t]*```.*?^[ \t]*```[ \t]*$|`[^`\n]+`", re.S | re.M)
 TOKEN = "zqxformula{}zqx"
 
 
-def prepare(markdown: str) -> tuple[str, dict[str, str], list[Plot]]:
-    """Markdown with formulas and graphs swapped for tokens a Markdown reader leaves alone.
+def _unicode_formula(latex: str, display: bool) -> str:
+    body = latex_html(latex)
+    return f"<span style='font-size:large'>{body}</span>" if display else body
 
-    Returns the text, token → HTML, and the graphs (their tokens map to ``<img src="plot:<key>">``).
+
+def _plain_picture(visual) -> str:
+    if isinstance(visual, Plot):
+        return f"<img src='plot:{visual.key}' width='{PLOT_SIZE[0]}' height='{PLOT_SIZE[1]}'>"
+    return f"<img src='diagram:{visual.key}'>"
+
+
+def prepare(markdown: str, formula=_unicode_formula, picture=_plain_picture) -> tuple[str, dict[str, str], list]:
+    """Markdown with formulas, graphs and diagrams swapped for tokens a Markdown reader leaves alone.
+
+    ``formula(latex, display)`` and ``picture(plot_or_diagram)`` give the HTML for each.
+    Returns the text, token → HTML, and the graphs and diagrams found.
     """
     pieces: dict[str, str] = {}
-    plots: list[Plot] = []
+    visuals: list = []
 
     def keep(fragment: str) -> str:
         token = TOKEN.format(len(pieces))
         pieces[token] = fragment
         return token
 
-    def graph(match: re.Match) -> str:
-        plot = parse_plot(match.group(1))
-        if plot is None:
+    def block(match: re.Match) -> str:
+        name = match.group(1).strip().lower()
+        if name in PLOT_NAMES:
+            visual = parse_plot(match.group(2))
+        elif name == "mermaid" or name in diagrams.BLOCK_NAMES:
+            visual = diagrams.parse(match.group(2), name)
+        else:
             return match.group(0)
-        plots.append(plot)
-        return "\n\n" + keep(f"<img src='plot:{plot.key}' width='{PLOT_SIZE[0]}' height='{PLOT_SIZE[1]}'>") + "\n\n"
+        if visual is None:
+            return match.group(0)
+        visuals.append(visual)
+        return "\n\n" + keep(picture(visual)) + "\n\n"
 
-    markdown = _PLOT_BLOCK.sub(graph, markdown)
+    markdown = _BLOCK.sub(block, markdown)
     # Code stays code: set it aside so a "$" inside it is not taken for a formula.
     code: dict[str, str] = {}
 
@@ -452,15 +479,15 @@ def prepare(markdown: str) -> tuple[str, dict[str, str], list[Plot]]:
         return token
 
     markdown = _CODE.sub(hide, markdown)
-    markdown = _DISPLAY.sub(lambda m: "\n\n" + keep(f"<span style='font-size:large'>{latex_html(m.group(1) or m.group(2))}</span>") + "\n\n", markdown)
-    markdown = _INLINE.sub(lambda m: keep(latex_html(m.group(1) or m.group(2))), markdown)
+    markdown = _DISPLAY.sub(lambda m: "\n\n" + keep(formula(m.group(1) or m.group(2), True)) + "\n\n", markdown)
+    markdown = _INLINE.sub(lambda m: keep(formula(m.group(1) or m.group(2), False)), markdown)
     for token, original in code.items():
         markdown = markdown.replace(token, original)
-    return markdown, pieces, plots
+    return markdown, pieces, visuals
 
 
 def finish(rendered: str, pieces: dict[str, str]) -> str:
-    """The Markdown reader's HTML with the formulas and graphs put back; a formula alone in its
+    """The Markdown reader's HTML with the formulas and pictures put back; one alone in its
     paragraph is centred, like a displayed equation."""
     for token, fragment in pieces.items():
         alone = re.compile(rf"<p([^>]*)>(\s*<span[^>]*>)?{token}(</span>)?\s*</p>")
@@ -470,34 +497,119 @@ def finish(rendered: str, pieces: dict[str, str]) -> str:
     return rendered
 
 
-def reply_html(markdown: str, to_html) -> tuple[str, list[Plot]]:
-    """A reply as HTML with formulas and graphs; ``to_html`` is the plain Markdown reader."""
-    text, pieces, plots = prepare(markdown)
-    return finish(to_html(text), pieces), plots
+def formula_label_html(text: str) -> str | None:
+    """Plain text with formulas (a question, an answer option) as label HTML; None without any."""
+    pattern = re.compile(f"{_DISPLAY.pattern}|{_INLINE.pattern}", re.S)
+    out, last, found = [], 0, False
+    for match in pattern.finditer(text):
+        latex = next((g for g in match.groups() if g), None)
+        if latex is None:
+            continue
+        found = True
+        out.append(html.escape(text[last : match.start()]).replace("\n", "<br>"))
+        out.append(latex_html(latex))
+        last = match.end()
+    if not found:
+        return None
+    out.append(html.escape(text[last:]).replace("\n", "<br>"))
+    return "".join(out)
+
+
+def set_label_text(label, text: str) -> None:
+    """A QLabel shows ``text`` as it is, or with its formulas readable when it has any."""
+    from PySide6.QtCore import Qt as _Qt
+
+    rich = formula_label_html(text)
+    label.setTextFormat(_Qt.TextFormat.RichText if rich else _Qt.TextFormat.PlainText)
+    label.setText(rich or text)
+
+
+def reply_html(markdown: str, to_html) -> tuple[str, list]:
+    """A reply as HTML, formulas as Unicode text; ``to_html`` is the plain Markdown reader.
+    :meth:`RichBrowser.reply_html` typesets formulas and paints the pictures."""
+    text, pieces, visuals = prepare(markdown)
+    return finish(to_html(text), pieces), visuals
 
 
 class RichBrowser(QTextBrowser):
-    """A text view that can show the graphs of :func:`reply_html` (``plot:<key>`` images)."""
+    """A text view that shows typeset formulas (``math:``), graphs (``plot:``) and diagrams (``diagram:``)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._plots: dict[str, Plot] = {}
+        self._sources: dict[str, object] = {}  # url → Formula, Plot or (Diagram, width)
         self._images: dict[str, QImage] = {}
 
-    def add_plots(self, plots: list[Plot]) -> None:
-        for plot in plots:
-            self._plots.setdefault(plot.key, plot)
+    @property
+    def scale(self) -> float:
+        """Device pixels per point: pictures drawn at the screen's own density, so Qt never shrinks
+        them (shrinking loses the thin strokes of "=" and "+")."""
+        return max(1.0, self.devicePixelRatioF())
+
+    def content_width(self) -> float:
+        margin = self.document().documentMargin()
+        return max(300.0, min(float(diagrams.MAX_WIDTH), self.viewport().width() - 2 * margin - 28))
+
+    def reply_html(self, markdown: str, to_html) -> str:
+        text, pieces, _ = prepare(markdown, self._formula, self._picture)
+        return finish(to_html(text), pieces)
+
+    def add_plots(self, visuals: list) -> None:
+        """For HTML built by the module's :func:`reply_html`."""
+        for visual in visuals:
+            self._picture(visual)
+
+    def _formula(self, latex: str, display: bool) -> str:
+        # Computer Modern looks smaller than the interface font at the same size.
+        # mathtext counts 72 points per inch; Qt's text follows the screen's logical dpi.
+        size = self.font().pointSizeF() * self.logicalDpiY() / 72 * (1.5 if display else 1.22)
+        typeset = formulas.typeset(latex, round(size, 1), self.scale)
+        if typeset is None:
+            return _unicode_formula(latex, display)
+        url = "math:" + hashlib.sha1(f"{latex}|{size:.1f}|{self.scale}".encode()).hexdigest()[:14]
+        self._sources[url] = typeset
+        alt = html.escape(latex, quote=True)
+        return f"<img src='{url}' width='{typeset.width:.0f}' height='{typeset.height:.0f}' style='vertical-align: middle' alt='{alt}'>"
+
+    def _picture(self, visual) -> str:
+        if isinstance(visual, Plot):
+            url = f"plot:{visual.key}"
+            self._sources[url] = visual
+            return f"<img src='{url}' width='{PLOT_SIZE[0]}' height='{PLOT_SIZE[1]}'>"
+        width = self.content_width()
+        url = f"diagram:{visual.key}-{int(width)}"
+        self._sources[url] = (visual, width)
+        image = self._image(url)
+        if image is None:
+            return ""
+        return f"<img src='{url}' width='{image.width() / image.devicePixelRatio():.0f}' height='{image.height() / image.devicePixelRatio():.0f}'>"
+
+    def _image(self, url: str) -> QImage | None:
+        if url in self._images:
+            return self._images[url]
+        source = self._sources.get(url)
+        text = self.palette().color(QPalette.ColorRole.Text)
+        if isinstance(source, formulas.Formula):
+            image = source.image(text)
+        elif isinstance(source, Plot):
+            image = plot_image(source, text, self.scale)
+        elif isinstance(source, tuple):
+            diagram, width = source
+            image = diagrams.paint(diagram, width, text, self.palette().color(QPalette.ColorRole.Base), self.scale)
+        else:
+            return None
+        self._images[url] = image
+        return image
 
     def changeEvent(self, event) -> None:
         if event.type() == event.Type.PaletteChange:
-            self._images.clear()  # light/dark switch: repaint the graphs in the new text colour
+            self._images.clear()  # light/dark switch: repaint in the new colours
+        if event.type() == event.Type.DevicePixelRatioChange:
+            self._images.clear()
         super().changeEvent(event)
 
     def loadResource(self, kind: int, url: QUrl):
-        if url.scheme() == "plot" and kind == QTextDocument.ResourceType.ImageResource.value:
-            key = url.path()
-            if key not in self._images and key in self._plots:
-                self._images[key] = plot_image(self._plots[key], self.palette().color(QPalette.ColorRole.Text))
-            if key in self._images:
-                return self._images[key]
+        if url.scheme() in ("plot", "math", "diagram") and kind == QTextDocument.ResourceType.ImageResource.value:
+            image = self._image(url.toString())
+            if image is not None:
+                return image
         return super().loadResource(kind, url)

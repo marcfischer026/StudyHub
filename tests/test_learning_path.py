@@ -201,7 +201,7 @@ class TutorTabPathTests(unittest.TestCase):
             wait_until(lambda: not self.panel.busy)
         page = self.panel.browser.toHtml()
         self.assertIn("plot:", page)
-        self.assertIn("≥", page)
+        self.assertIn("math:", page)  # the formula is typeset as a picture
         self.assertNotIn("```", self.panel.browser.toPlainText())
 
 

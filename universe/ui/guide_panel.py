@@ -13,13 +13,14 @@ from datetime import datetime
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap, QTextDocument
-from PySide6.QtWidgets import QListWidget, QListWidgetItem, QTextBrowser, QVBoxLayout
+from PySide6.QtWidgets import QListWidget, QListWidgetItem, QVBoxLayout
 
 from ..professors import ProfessorStore
 from ..services import fsrs, practice
 from ..services.study_store import Knowledge, StudyStore
 from ..services.subject_model import SubjectView, load_subject
 from ..storage import Lecture, Subject
+from .rich_text import RichBrowser
 from .claude_panel import ScopedPanel, exam_date
 from .style import DANGER, NEUTRAL, SUCCESS, WARNING
 
@@ -121,7 +122,7 @@ class GuidePanel(ScopedPanel):
         self.list.setMaximumHeight(MAX_LIST_HEIGHT)
         self.list.setWordWrap(True)
         self.list.currentItemChanged.connect(self._selected)
-        self.browser = QTextBrowser()
+        self.browser = RichBrowser()  # formulas, graphs and diagrams in Claude's sheets
         self.browser.setOpenLinks(False)
         self.browser.anchorClicked.connect(self.open_link)
 
@@ -281,7 +282,7 @@ class GuidePanel(ScopedPanel):
         parts = [f"<h2>{_e(topic.get('title', key))}</h2>"]
         if topic.get("why"):
             parts.append(f"<p>{_e(topic['why'])} <small>{self._sources(topic.get('sources'))}</small></p>")
-        parts.append(markdown_html(link_citations(guide["md"], self.citations)) if guide.get("md") else "<p><i>No sheet for this topic yet.</i></p>")
+        parts.append(self.browser.reply_html(link_citations(guide["md"], self.citations), markdown_html) if guide.get("md") else "<p><i>No sheet for this topic yet.</i></p>")
         if topic.get("misconceptions"):
             parts.append("<h3>Typical traps</h3><ul>" + "".join(f"<li>{_e(m)}</li>" for m in topic["misconceptions"]) + "</ul>")
         if objectives:

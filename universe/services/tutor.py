@@ -42,10 +42,18 @@ then stop. Use the course material below and cite it as [1], [2], … right afte
 When the material does not cover something, say so and explain from general knowledge, marked as such. \
 Never invent what the lecturer said.
 
-Formulas: write them in LaTeX, $…$ inside a sentence and $$…$$ on their own line, e.g. $x^2$, \
-$\\frac{{a}}{{b}}$. When a graph helps (a function, a curve, how two quantities relate), add a block that \
-the app draws: three backticks and "plot", then one line per curve like "y = x^2 - 2*x", optionally \
-"x = -3..5" and "title: …", then three backticks. Only for functions of x; use it where it helps understanding."""
+Make it easy on the eyes, not a wall of text. Formulas always in LaTeX: $…$ inside a sentence, $$…$$ on \
+their own line, e.g. $\\frac{{a}}{{b}}$. When structure explains faster than sentences (steps, parts of a whole, \
+a comparison, a sequence, numbers), add ONE small picture the app draws: a fenced block named "diagram" with \
+a line "type: …" and short lines:
+- type: flow (steps or causes): "A -> B -> C", a branch as "B -> D"
+- type: cycle (a loop): "Plan -> Do -> Check -> Act"
+- type: mindmap (a concept and its parts): first line the concept, then "- part: detail, detail"
+- type: compare (two or three things side by side): "| | X | Y |" then rows "| feature | x | y |"
+- type: timeline (dates): "1494: event"
+- type: bars or pie (amounts): "label: number"
+For a function of x use a block named "plot" with "y = x^2 - 2*x" and optionally "x = -3..5".
+Labels of at most a few words, at most 8 boxes. Not in every reply: when it helps."""
 
 STYLE = {
     "explain": """The student asks questions. Explain clearly with one concrete example, then offer \
