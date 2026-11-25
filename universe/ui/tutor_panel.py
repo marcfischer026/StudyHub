@@ -3,6 +3,10 @@
 Answers lean on the subject's search index and cite its passages; a cited passage is a link
 that jumps to the slide or audio like a search result. ``src:<turn>:<n>`` is the n-th source
 of that turn.
+
+*Start from zero* follows a learning path: fixed steps from the study data (see
+``services.learning_path``), shown above the chat with how far the student got. ``step:<n>``
+links in that overview jump to a step. Replies show formulas and graphs (``ui.rich_text``).
 """
 
 from __future__ import annotations
@@ -10,17 +14,19 @@ from __future__ import annotations
 import html
 from datetime import datetime
 
-from PySide6.QtCore import QUrl, Signal
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QVBoxLayout
 from shiboken6 import isValid
 
 from ..config import Settings
-from ..services import tutor
+from ..services import learning_path, tutor
+from ..services.learning_path import LearningPath
 from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
 from ..storage import Lecture, Subject
 from .claude_panel import ScopedPanel, button_row, same_subject, text_label
 from .guide_panel import markdown_html
+from .rich_text import RichBrowser, reply_html
 from .workers import Worker, run
 
 WHOLE_COURSE = "Whole course"
@@ -35,6 +41,7 @@ class TutorPanel(ScopedPanel):
         super().__init__(parent)
         self.settings = settings or Settings()
         self.history: list[tutor.Turn] = []
+        self.path: LearningPath | None = None  # the learning path of a "Start from zero" chat
         self.chat_id = ""
         self.busy = False
         self._workers: set[Worker] = set()
@@ -53,7 +60,11 @@ class TutorPanel(ScopedPanel):
         self.podcast_btn.setEnabled(False)
         self.podcast_btn.setToolTip("Coming soon: turn a topic into a short audio episode to listen to on the go.")
 
-        self.browser = QTextBrowser()
+        self.progress = self._build_progress()
+        self.mode.currentIndexChanged.connect(self._show_saved_path)
+        self.topic.currentTextChanged.connect(self._show_saved_path)
+
+        self.browser = RichBrowser()
         self.browser.setOpenLinks(False)
         # A page to read, not a log: larger type, air around it and between the turns.
         font = self.browser.font()
@@ -80,6 +91,7 @@ class TutorPanel(ScopedPanel):
         ask.addWidget(self.send_btn)
         layout.addLayout(setup)
         layout.addWidget(button_row(self.start_btn, self.new_btn, self.podcast_btn))
+        layout.addWidget(self.progress)
         layout.addWidget(self.browser, 1)
         layout.addLayout(ask)
         layout.addWidget(self.hint)
@@ -102,6 +114,7 @@ class TutorPanel(ScopedPanel):
         self.topic.addItems([WHOLE_COURSE, *titles])
         self.topic.setCurrentText(current or WHOLE_COURSE)
         self.topic.blockSignals(False)
+        self._show_saved_path()
 
     # --- conversation -------------------------------------------------------
 
@@ -118,13 +131,67 @@ class TutorPanel(ScopedPanel):
         self.history = []
         self.chat_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.busy = False
+        self.path = None
         self._render()
         self._set_busy(False)
+        self._show_saved_path()
 
     def start(self) -> None:
-        """A fresh chat that opens with the chosen way of learning."""
+        """A fresh chat that opens with the chosen way of learning; from zero, on a learning path."""
         self.new_chat()
-        self._ask(tutor.opener(self.mode_key, self.topic_text), auto=True)
+        if self.subject is None:
+            return
+        if self.mode_key != "zero":
+            self._ask(tutor.opener(self.mode_key, self.topic_text), auto=True)
+            return
+        subject, topic, chat_id = self.subject, self.topic_text, self.chat_id
+        path = learning_path.load(subject, topic)
+        if path is None:
+            knowledge = StudyStore(subject).knowledge()
+            path = learning_path.from_study_data(knowledge.topics, knowledge.objectives, topic)
+        if path is not None:
+            self._begin_path(path)
+            return
+        # Nothing in the study data for this topic: the local AI drafts the steps from the material.
+        self._set_busy(True)
+        self.hint.setText("Planning the learning path from your material…")
+        worker = Worker(learning_path.draft_with_ai, subject.name, topic, self.settings, self._search_for(subject))
+        worker.setAutoDelete(False)
+        self._workers.add(worker)
+
+        def drafted(path: LearningPath) -> None:
+            self._workers.discard(worker)
+            if isValid(self) and self.chat_id == chat_id and same_subject(self.subject, subject):
+                self._set_busy(False)
+                self._begin_path(path)
+
+        def failed(message: str) -> None:
+            self._workers.discard(worker)
+            if isValid(self) and self.chat_id == chat_id:
+                self._set_busy(False)
+                self._begin_path(LearningPath(topic, [learning_path.Step(topic or subject.name)], origin="ai"))
+
+        worker.signals.finished.connect(drafted)
+        worker.signals.failed.connect(failed)
+        run(worker)
+
+    def _begin_path(self, path: LearningPath) -> None:
+        self.path = path
+        self._save_path()
+        self._render_progress()
+        fresh = path.done_count == 0 and path.current == 0
+        if fresh:
+            self._ask(tutor.opener("zero", self.topic_text), auto=True)
+        else:  # pick up where the student stopped
+            self._ask(learning_path.next_step_opener(path, False), auto=True, german=learning_path.next_step_opener(path, True))
+
+    def _search_for(self, subject: Subject):
+        settings = self.settings
+
+        def search(query: str) -> list[Hit]:
+            return SubjectIndex(subject, get_embedder(settings.embedding_model)).search(query, limit=tutor.SOURCES)
+
+        return search
 
     def send(self) -> None:
         text = self.input.text().strip()
@@ -132,22 +199,19 @@ class TutorPanel(ScopedPanel):
             self.input.clear()
             self._ask(text)
 
-    def _ask(self, text: str, auto: bool = False) -> None:
+    def _ask(self, text: str, auto: bool = False, german: str = "") -> None:
         if self.subject is None:
             return
-        turn = tutor.Turn("user", text, auto=auto)
+        turn = tutor.Turn("user", text, auto=auto, german=german)
         self.history.append(turn)
         self._log(turn)
         self._set_busy(True)
         self._render()
 
         subject, chat_id, mode, topic = self.subject, self.chat_id, self.mode_key, self.topic_text
-        settings = self.settings
-
-        def search(query: str) -> list[Hit]:
-            return SubjectIndex(subject, get_embedder(settings.embedding_model)).search(query, limit=tutor.SOURCES)
-
-        worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), settings, search)
+        path = self.path if mode == "zero" else None
+        snapshot = LearningPath(path.topic, [learning_path.Step(s.title, s.importance, s.done) for s in path.steps], path.current) if path else None
+        worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), self.settings, self._search_for(subject), snapshot)
         worker.setAutoDelete(False)
         self._workers.add(worker)
 
@@ -161,6 +225,9 @@ class TutorPanel(ScopedPanel):
                 self._log(answer)
                 self._set_busy(False)
                 self._render()
+                answered = len(self.history) >= 2 and not self.history[-2].auto  # the student said something
+                if answer.step_done and answered and self.path is not None and not self.path.finished:
+                    self.complete_step()
 
         def failed(message: str) -> None:
             self._workers.discard(worker)
@@ -183,6 +250,7 @@ class TutorPanel(ScopedPanel):
         for widget in (self.send_btn, self.start_btn, self.input):
             widget.setEnabled(not busy)
         self.hint.setText("The tutor is thinking…" if busy else "Local AI, grounded in your material: check key points against the sources.")
+        self._render_progress()
 
     # --- rendering ----------------------------------------------------------
 
@@ -201,7 +269,9 @@ class TutorPanel(ScopedPanel):
             if turn.role == "user":
                 parts.append(f"<p><b>You:</b> {html.escape(turn.text)}</p>")
                 continue
-            parts.append(f"<p><b>Tutor:</b></p>{markdown_html(turn.text)}")
+            body, plots = reply_html(turn.text, markdown_html)
+            self.browser.add_plots(plots)
+            parts.append(f"<p><b>Tutor:</b></p>{body}")
             if turn.sources:
                 links = " · ".join(
                     f"<a href='src:{index}:{n}'>[{n}] {html.escape(turn.sources[n - 1].ref or turn.sources[n - 1].source)}</a>" for n in turn.cited()
@@ -213,8 +283,116 @@ class TutorPanel(ScopedPanel):
         bar = self.browser.verticalScrollBar()
         bar.setValue(bar.maximum())
 
+    # --- learning path --------------------------------------------------------
+
+    def _build_progress(self) -> QFrame:
+        box = QFrame(objectName="tutorProgress")
+        box.setFrameShape(QFrame.StyledPanel)
+        self.progress_bar = QProgressBar(textVisible=False)
+        self.progress_bar.setFixedHeight(6)
+        self.progress_title = QLabel(wordWrap=True)
+        self.toggle_steps = QToolButton(text="All steps", checkable=True)
+        self.toggle_steps.setToolTip("Show or hide every step of the learning path")
+        self.toggle_steps.toggled.connect(lambda on: self.steps_label.setVisible(on))
+        self.steps_label = QLabel(wordWrap=True)
+        self.steps_label.setTextFormat(Qt.RichText)
+        self.steps_label.linkActivated.connect(lambda link: self.open_link(QUrl(link)))
+        self.steps_label.setVisible(False)
+        self.done_btn = QPushButton("Step learned ✓")
+        self.done_btn.setToolTip("Tick the current step and go on to the next one")
+        self.done_btn.clicked.connect(self.complete_step)
+        self.reset_btn = QPushButton("Restart path")
+        self.reset_btn.setToolTip("Untick every step and build the path again from the study data")
+        self.reset_btn.clicked.connect(self.reset_path)
+        head = QHBoxLayout()
+        head.addWidget(self.progress_title, 1)
+        head.addWidget(self.toggle_steps)
+        head.addWidget(self.done_btn)
+        head.addWidget(self.reset_btn)
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        layout.addLayout(head)
+        layout.addWidget(self.progress_bar)
+        layout.addWidget(self.steps_label)
+        box.setVisible(False)
+        return box
+
+    def _show_saved_path(self, *_args) -> None:
+        """Before Start, the overview shows how far a saved path for this topic got."""
+        if not self.history:
+            self.path = learning_path.load(self.subject, self.topic_text) if self.subject and self.mode_key == "zero" else None
+        self._render_progress()
+
+    def _render_progress(self) -> None:
+        path = self.path if self.mode_key == "zero" else None
+        self.progress.setVisible(path is not None)
+        if path is None:
+            return
+        total, done = len(path.steps), path.done_count
+        self.progress_bar.setRange(0, total)
+        self.progress_bar.setValue(done)
+        where = f"<b>{html.escape(path.topic or WHOLE_COURSE)}</b> · {done} of {total} steps learned"
+        if path.finished:
+            where += " · <b>path complete</b>, now a review across all steps"
+        elif path.step is not None:
+            where += f"<br>Now: step {path.current + 1}: {html.escape(path.step.title)}"
+        if path.origin == "ai":
+            where += "<br><small>Drafted by the local AI from your material: the study data had no objectives for this topic yet.</small>"
+        self.progress_title.setText(where)
+        rows = []
+        for n, step in enumerate(path.steps):
+            mark = "✓" if step.done else ("▶" if n == path.current else "○")
+            star = " ★" if step.importance >= 3 else ""
+            title = html.escape(step.title) + star
+            title = f"<b>{title}</b>" if n == path.current else title
+            rows.append(f"{mark} <a href='step:{n}'>{n + 1}. {title}</a>")
+        self.steps_label.setText("<br>".join(rows) + "<br><small>★ central for the exam · click a step to work on it</small>")
+        has_chat = bool(self.history)
+        self.done_btn.setEnabled(has_chat and not self.busy and not path.finished)
+        self.reset_btn.setEnabled(not self.busy)
+
+    def _save_path(self) -> None:
+        if self.path is not None and self.subject is not None:
+            try:
+                learning_path.save(self.subject, self.path)
+            except OSError as exc:
+                self.status.emit(f"Could not save the learning path: {exc}")
+
+    def complete_step(self) -> None:
+        """Tick the current step; in a running chat the tutor goes straight on to the next one."""
+        if self.path is None or self.busy:
+            return
+        self.path.complete_current()
+        self._save_path()
+        self._render_progress()
+        if self.history:
+            self._ask(learning_path.next_step_opener(self.path, False), auto=True, german=learning_path.next_step_opener(self.path, True))
+
+    def go_to_step(self, index: int) -> None:
+        if self.path is None or self.busy:
+            return
+        self.path.go_to(index)
+        self._save_path()
+        self._render_progress()
+        if self.history:
+            self._ask(learning_path.next_step_opener(self.path, False), auto=True, german=learning_path.next_step_opener(self.path, True))
+
+    def reset_path(self) -> None:
+        if self.subject is None or self.busy:
+            return
+        answer = QMessageBox.question(self, "Restart learning path", "Untick every step of this learning path and start it again?")
+        if answer != QMessageBox.Yes:
+            return
+        learning_path.forget(self.subject, self.topic_text)
+        self.start()
+
     def open_link(self, url: QUrl) -> None:
         kind, _, rest = url.toString().partition(":")
+        if kind == "step":
+            if rest.isdigit():
+                self.go_to_step(int(rest))
+            return
         if kind != "src":
             return
         turn, _, n = rest.partition(":")

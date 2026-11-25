@@ -175,7 +175,8 @@ class TutorTabTests(unittest.TestCase):
     def test_start_opens_the_chosen_way_and_logs_both_turns(self):
         self.panel.mode.setCurrentIndex(self.panel.mode.findData("zero"))
         self.panel.topic.setCurrentText("Bilanz")
-        with self.answer():
+        no_ai = mock.patch.object(local_llm, "find_server", side_effect=local_llm.LocalLLMUnavailable("off"))  # no study data: the path draft must not reach a real server
+        with self.answer(), no_ai:
             self.panel.start()
             wait_until(lambda: not self.panel.busy)
         self.assertEqual([t.role for t in self.panel.history], ["user", "assistant"])

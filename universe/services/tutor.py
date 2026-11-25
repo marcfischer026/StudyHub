@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Callable
 
 from ..config import Settings
 from ..storage import Subject
-from . import local_llm
+from . import learning_path, local_llm
+from .learning_path import LearningPath
 
 if TYPE_CHECKING:  # lancedb is heavy, and the export only renders the log
     from .vector_index import Hit
@@ -39,7 +40,12 @@ Speak the language of the course material below, unless the student types their 
 another language; then follow them. Keep each reply short: a few sentences or a short list, \
 then stop. Use the course material below and cite it as [1], [2], … right after what it supports. \
 When the material does not cover something, say so and explain from general knowledge, marked as such. \
-Never invent what the lecturer said."""
+Never invent what the lecturer said.
+
+Formulas: write them in LaTeX, $…$ inside a sentence and $$…$$ on their own line, e.g. $x^2$, \
+$\\frac{{a}}{{b}}$. When a graph helps (a function, a curve, how two quantities relate), add a block that \
+the app draws: three backticks and "plot", then one line per curve like "y = x^2 - 2*x", optionally \
+"x = -3..5" and "title: …", then three backticks. Only for functions of x; use it where it helps understanding."""
 
 STYLE = {
     "explain": """The student asks questions. Explain clearly with one concrete example, then offer \
@@ -81,6 +87,8 @@ class Turn:
     text: str
     sources: list[Hit] = field(default_factory=list)  # the passages the tutor saw, numbered from 1
     auto: bool = False  # written by the app's Start button, not typed by the student
+    german: str = ""  # an automatic turn's wording for German material
+    step_done: bool = False  # the tutor said the current step of the learning path is learned
 
     def cited(self) -> list[int]:
         """The passage numbers the reply points at; all of them when it cites none."""
@@ -108,15 +116,22 @@ def is_german(hits: list[Hit]) -> bool:
 
 
 def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[Hit]) -> list[Turn]:
-    """The Start button's opener, reworded in German when the material is German."""
-    if history and history[0].auto and hits and is_german(hits):
-        return [replace(history[0], text=opener(mode, topic, german=True)), *history[1:]]
-    return history
+    """The app's own turns, reworded in German when the material is German."""
+    if not (hits and is_german(hits)):
+        return history
+    out = []
+    for index, turn in enumerate(history):
+        if turn.auto and (turn.german or index == 0):
+            turn = replace(turn, text=turn.german or opener(mode, topic, german=True))
+        out.append(turn)
+    return out
 
 
-def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit]) -> str:
+def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None) -> str:
     topic_sentence = f' Today\'s topic: "{topic}".' if topic else ""
     parts = [BASE.format(subject=subject, topic_sentence=topic_sentence), STYLE[mode]]
+    if mode == "zero" and path is not None and path.steps:
+        parts.append(learning_path.prompt_part(path))
     if hits:
         passages = "\n\n".join(f"[{n}] ({_label(hit)})\n{_clip(hit.text)}" for n, hit in enumerate(hits, start=1))
         parts.append(MATERIAL.format(passages=passages))
@@ -125,7 +140,7 @@ def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit]) -> str:
     return "\n\n".join(parts)
 
 
-def messages_for(mode: str, subject: str, topic: str, history: list[Turn], hits: list[Hit]) -> list[dict]:
+def messages_for(mode: str, subject: str, topic: str, history: list[Turn], hits: list[Hit], path: LearningPath | None = None) -> list[dict]:
     """The system prompt with this turn's passages, then as many recent turns as fit."""
     kept: list[dict] = []
     room = HISTORY_CHARS
@@ -137,29 +152,38 @@ def messages_for(mode: str, subject: str, topic: str, history: list[Turn], hits:
     kept.reverse()
     while kept and kept[0]["role"] != "user":  # a conversation starts with the student
         kept.pop(0)
-    return [{"role": "system", "content": system_prompt(mode, subject, topic, hits)}, *kept]
+    return [{"role": "system", "content": system_prompt(mode, subject, topic, hits, path)}, *kept]
 
 
-def search_query(subject: str, topic: str, history: list[Turn]) -> str:
+def search_query(subject: str, topic: str, history: list[Turn], path: LearningPath | None = None) -> str:
     """What to look up: the topic (or the course) and the latest exchange, so "why?" still finds the
-    right passages. The Start button's own words would only find pages that say "start"."""
+    right passages. The Start button's own words would only find pages that say "start". On a
+    learning path the current step leads, so the passages stay with it and not with a tangent."""
+    if path is not None and (step := path.step) is not None:
+        recent = [t.text for t in history[-1:] if not t.auto and t.role == "user"]
+        return " ".join(part for part in (step.title, topic, *recent) if part)[-1000:]
     recent = [t.text for t in history[-2:] if not t.auto]
     return " ".join(part for part in (topic or subject, *recent) if part)[-1000:]
 
 
-def reply(mode: str, subject: str, topic: str, history: list[Turn], settings: Settings, search: Callable[[str], list[Hit]] | None = None) -> Turn:
+def reply(
+    mode: str, subject: str, topic: str, history: list[Turn], settings: Settings,
+    search: Callable[[str], list[Hit]] | None = None, path: LearningPath | None = None,
+) -> Turn:
     """The tutor's next turn. Raises ``local_llm.LocalLLMUnavailable`` when no local model runs."""
+    path = path if mode == "zero" else None
     hits: list[Hit] = []
     if search is not None:
         try:
-            hits = search(search_query(subject, topic, history))[:SOURCES]
+            hits = search(search_query(subject, topic, history, path))[:SOURCES]
         except Exception:  # no index yet: the tutor still talks, just without citations
             hits = []
     url, model = local_llm.find_server(settings)
-    messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits), hits)
+    messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits), hits, path)
     text = local_llm.complete(url, model, messages, timeout=300, ttl=settings.local_llm_unload_after, temperature=0.4, max_tokens=MAX_TOKENS)
+    text, step_done = learning_path.strip_done(text) if path is not None else (text, False)
     text = _drop_unknown_citations(text, len(hits)) or "(The local AI sent an empty reply. Try asking again.)"
-    return Turn("assistant", text, hits)
+    return Turn("assistant", text, hits, step_done=step_done)
 
 
 def log_path(subject: Subject) -> Path:
@@ -217,7 +241,9 @@ def render_chats(subject: Subject, limit: int) -> str:
     for record in read_log(subject):
         chats.setdefault(str(record.get("chat", "")), []).append(record)
     blocks: list[str] = []
-    used = len(EXPORT_HEAD)
+    progress = learning_path.render_progress(subject)  # which steps of "Start from zero" are learned
+    progress = progress + "\n" if progress and len(EXPORT_HEAD) + len(progress) <= limit // 2 else ""
+    used = len(EXPORT_HEAD) + len(progress)
     for turns in reversed(list(chats.values())):
         if not any(t["role"] == "assistant" for t in turns):
             continue  # a chat that never got an answer says nothing
@@ -237,11 +263,11 @@ def render_chats(subject: Subject, limit: int) -> str:
             break
         blocks.append(block)
         used += len(block)
-    if not blocks:
+    if not blocks and not progress:
         return ""
     left = len(chats) - len(blocks)
-    tail = f"({left} older chat{'s' * (left != 1)} left out to keep this short.)\n" if left > 0 else ""
-    return EXPORT_HEAD + "\n" + "".join(blocks) + tail
+    tail = f"({left} older chat{'s' * (left != 1)} left out to keep this short.)\n" if left > 0 and blocks else ""
+    return EXPORT_HEAD + "\n" + progress + "".join(blocks) + tail
 
 
 def _drop_unknown_citations(text: str, count: int) -> str:
