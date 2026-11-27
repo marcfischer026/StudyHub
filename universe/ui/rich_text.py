@@ -425,6 +425,12 @@ def _fmt(value: float) -> str:
 
 PLOT_NAMES = {"plot", "graph", "graphik", "grafik", "funktion", "function"}
 _BLOCK = re.compile(r"^[ \t]*```+[ \t]*([A-Za-zäöüÄÖÜ][\w -]*?)[ \t]*\n(.*?)^[ \t]*```+[ \t]*$", re.S | re.M)
+_LOOSE = re.compile(
+    r"^[ \t]*(?:[-*•][ \t]+)?(?:\*\*)?(?:type|typ)(?:\*\*)?[ \t]*:[ \t]*("
+    + "|".join(sorted((re.escape(k) for k in (*diagrams.KINDS, *diagrams.ALIASES)), key=len, reverse=True))
+    + r")[ \t]*\n((?:[ \t]*\S[^\n]*(?:\n|$))+)",
+    re.I | re.M,
+)
 _DISPLAY = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.S)
 _INLINE = re.compile(r"(?<![\\$\w])\$(?!\s)([^$\n]{1,300}?)(?<![\s\\])\$(?![\d$])|\\\((.+?)\\\)")
 _CODE = re.compile(r"^[ \t]*```.*?^[ \t]*```[ \t]*$|`[^`\n]+`", re.S | re.M)
@@ -470,6 +476,18 @@ def prepare(markdown: str, formula=_unicode_formula, picture=_plain_picture) -> 
         return "\n\n" + keep(picture(visual)) + "\n\n"
 
     markdown = _BLOCK.sub(block, markdown)
+
+    def loose(match: re.Match) -> str:
+        visual = diagrams.parse(f"type: {match.group(1)}\n{match.group(2)}")
+        if visual is None:
+            return match.group(0)
+        visuals.append(visual)
+        return "\n\n" + keep(picture(visual)) + "\n\n"
+
+    # A model now and then forgets the fence and writes "- type: compare" with the lines under it:
+    # still a picture, but only outside code blocks.
+    parts = re.split(r"(^[ \t]*```.*?^[ \t]*```[ \t]*$)", markdown, flags=re.S | re.M)
+    markdown = "".join(part if i % 2 else _LOOSE.sub(loose, part) for i, part in enumerate(parts))
     # Code stays code: set it aside so a "$" inside it is not taken for a formula.
     code: dict[str, str] = {}
 

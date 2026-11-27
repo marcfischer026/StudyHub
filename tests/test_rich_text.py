@@ -149,6 +149,16 @@ class DiagramTests(unittest.TestCase):
         self.assertEqual(visuals, [])
         self.assertIn("sequenceDiagram", page)
 
+    def test_a_diagram_without_its_fence_is_still_drawn(self):
+        reply = ("Hier eine Übersicht:\n- type: compare\n  | | Operativ | Analytisch |\n  |---|---|---|\n"
+                 "  | Fokus | Handeln | Auswerten |\n\n**Nächster Schritt:** weiter")
+        page, visuals = rich_text.reply_html(reply, markdown_html)
+        self.assertEqual([v.kind for v in visuals], ["compare"])
+        self.assertNotIn("type: compare", page)
+        self.assertIn("Nächster Schritt", page)
+        page, visuals = rich_text.reply_html("```text\ntype: flow\nA -> B\n```", markdown_html)
+        self.assertEqual(visuals, [])
+
     def test_the_browser_shows_a_diagram_as_a_picture(self):
         browser = rich_text.RichBrowser()
         browser.resize(500, 400)

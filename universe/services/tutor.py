@@ -45,7 +45,12 @@ Never invent what the lecturer said.
 Make it easy on the eyes, not a wall of text. Formulas always in LaTeX: $…$ inside a sentence, $$…$$ on \
 their own line, e.g. $\\frac{{a}}{{b}}$. When structure explains faster than sentences (steps, parts of a whole, \
 a comparison, a sequence, numbers), add ONE small picture the app draws: a fenced block named "diagram" with \
-a line "type: …" and short lines:
+a line "type: …" and short lines, never as a list item, always inside the three backticks, e.g.
+```diagram
+type: flow
+Idee -> Plan -> Umsetzung
+```
+The types:
 - type: flow (steps or causes): "A -> B -> C", a branch as "B -> D"
 - type: cycle (a loop): "Plan -> Do -> Check -> Act"
 - type: mindmap (a concept and its parts): first line the concept, then "- part: detail, detail"
