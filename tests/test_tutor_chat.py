@@ -18,13 +18,13 @@ import universe  # noqa: E402,F401
 from universe.config import Settings  # noqa: E402
 from universe.ui.main_window import MainWindow  # noqa: E402,F401  (before PySide6: lancedb fails to import after it on Python 3.15)
 
-from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtCore import QEvent, QUrl  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from tests.test_ai_panels import wait_until  # noqa: E402
 from universe.services import learning_path, tutor, updater  # noqa: E402
 from universe.storage import Workspace  # noqa: E402
-from universe.ui import tutor_panel  # noqa: E402
+from universe.ui import style, tutor_panel  # noqa: E402
 from universe.ui.tutor_panel import TutorPanel  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
@@ -105,6 +105,20 @@ class ChatTabTests(unittest.TestCase):
         self.assertIn("✗", page)
         self.assertIn("woher das Kapital kommt", page)  # the why, once answered
         self.assertNotIn("(wrong; right is", self.panel.browser.toPlainText())  # the hint is for the tutor only
+
+    def test_a_light_dark_switch_draws_the_chat_in_the_new_colours(self):
+        with self.ask(CHOICE):
+            self.panel.input.setText("Erklär mir die Bilanz")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+        dark, light = style.tokens(dark=True), style.tokens(dark=False)
+        with mock.patch.object(style, "tokens", return_value=dark):
+            self.panel._render()
+        self.assertIn(dark.accent.lower(), self.panel.browser.toHtml().lower())
+        with mock.patch.object(style, "tokens", return_value=light):
+            QApplication.sendEvent(self.panel, QEvent(QEvent.Type.PaletteChange))
+            wait_until(lambda: light.accent.lower() in self.panel.browser.toHtml().lower())
+        self.assertNotIn(dark.accent.lower(), self.panel.browser.toHtml().lower())
 
     def test_the_answer_field_keeps_the_focus(self):
         self.panel.activateWindow()

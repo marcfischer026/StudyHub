@@ -15,8 +15,8 @@ import html
 import re
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPalette
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QVBoxLayout
 from shiboken6 import isValid
 
@@ -105,7 +105,26 @@ class TutorPanel(ScopedPanel):
         layout.addWidget(self.browser, 1)
         layout.addLayout(ask)
         layout.addWidget(self.hint)
+        # The chat's colours are written into its HTML: a light/dark switch draws it again in the new ones.
+        self._recolour = QTimer(self, singleShot=True, interval=0, timeout=self._render_in_place)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._scheme_changed)  # a method: dropped with us
         self.new_chat()
+
+    def _scheme_changed(self, _scheme) -> None:
+        self._recolour.start()
+
+    def _render_in_place(self) -> None:
+        """Draw the chat again where the student is reading, not at its end."""
+        bar = self.browser.verticalScrollBar()
+        at_end, position = bar.value() >= bar.maximum(), bar.value()
+        self._render()
+        bar.setValue(bar.maximum() if at_end else position)
+
+    def changeEvent(self, event) -> None:
+        # The palette follows the scheme a moment later: draw again once it has arrived.
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.StyleChange) and hasattr(self, "_recolour"):
+            self._recolour.start()
+        super().changeEvent(event)
 
     # --- binding ------------------------------------------------------------
 
@@ -332,14 +351,15 @@ class TutorPanel(ScopedPanel):
 
         return {
             "accent": QColor(t.accent).name(),
-            "user": mix(accent, 0.16 if t.dark else 0.11),
-            "card": mix(text, 0.06 if t.dark else 0.035),
+            # On the white sheet the tints need a little more to stand apart than on the dark one.
+            "user": mix(accent, 0.16 if t.dark else 0.14),
+            "card": mix(text, 0.06 if t.dark else 0.05),
             "muted": mix(text, 0.55),
             "right": style.SUCCESS,
             "right_bg": mix(style.SUCCESS, 0.2 if t.dark else 0.12),
             "wrong": style.ATTENTION,
             "wrong_bg": mix(style.ATTENTION, 0.2 if t.dark else 0.12),
-            "option": mix(accent, 0.1 if t.dark else 0.06),
+            "option": mix(accent, 0.1 if t.dark else 0.09),
         }
 
     def _user_bubble(self, turn: tutor.Turn, c: dict) -> str:
