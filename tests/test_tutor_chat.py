@@ -62,6 +62,10 @@ class ChoiceTests(unittest.TestCase):
         self.assertEqual(tutor.choice_answer(choice, "A"), "A) Aktiva ✗ (wrong; right is B) Passiva)")
         self.assertEqual(tutor.choice_answer(choice, "?"), "I don't know.")
 
+    def test_every_mode_keeps_hints_from_giving_the_answer_away(self):
+        for mode in tutor.MODES:
+            self.assertIn(tutor.HINTS, tutor.system_prompt(mode, "BWL", "", []))
+
     def test_each_mode_says_how_often_to_use_it(self):
         for mode in tutor.MODES:
             self.assertIn(tutor.CHOICE_USE[mode], tutor.system_prompt(mode, "BWL", "", []))

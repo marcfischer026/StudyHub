@@ -106,7 +106,7 @@ Subject-wide:
 - topic: the course's topic map with importance 1 to 3 and why. {reuse_sentence}
 - objective: one atomic fact or skill per record, everything the exam could ask: each definition, formula, procedure, distinction and example worth knowing (typically 10 to 30 per lecture; skip organisational pages).
 - guide: one exam-ready sheet per topic: must-know list with the slides' exact wording, formulas, a worked example step by step, typical traps, what was said beyond the slides, how past exams ask it. Cite inline like [SL04.p12]. Make it visual so it is not a wall of text: formulas in LaTeX ($…$ inline, $$…$$ displayed; also in questions and answers), and where a picture explains faster, a fenced block my app draws: ```diagram with a line type: flow ("A -> B -> C"), cycle, mindmap (concept, then "- part: detail, detail"), tree, compare ("| | X | Y |" rows), timeline ("1494: event"), bars or pie ("label: number"); or ```plot with "y = x^2 - 2*x" and "x = -3..5" for functions. Short labels, at most about 10 boxes, one or two pictures per sheet.
-- q: questions in the style of the past exams, testing understanding and application, not recognition. Cover every objective: 4 for importance 3, 3 for importance 2, 1 for importance 1, each asking from a different angle, never a near-copy. Mix the types the exam uses; use calc with worked steps for anything computable, and work the numbers out properly. Every wrong mc option is a plausible misconception with its why_wrong. Use type card for pure recall. Ids: L03-o012 for objectives, q_L03_001 for questions, by the lecture they come from.
+- q: questions in the style of the past exams, testing understanding and application, not recognition. Cover every objective: 4 for importance 3, 3 for importance 2, 1 for importance 1, each asking from a different angle, never a near-copy. Mix the types the exam uses; use calc with worked steps for anything computable, and work the numbers out properly. Every wrong mc option is a plausible misconception with its why_wrong. hints go from vague to specific and none gives the answer away (no first letters, no blank to fill in, no restating the solution). Use type card for pure recall. Ids: L03-o012 for objectives, q_L03_001 for questions, by the lecture they come from.
 - doc_note and prof: anything you noticed about the documents, and what the material shows about how my professor tests.
 - tutor_note: if my tutor chats are attached, one for each misconception or gap my questions and answers there show, and what to do next. Also make sure the objectives and questions cover what I asked about.
 
@@ -170,7 +170,7 @@ If you can create files, write everything into one downloadable file universe_re
 TUTOR_SESSION_TASK = """<task>
 Tutor me live now, Socratic style, in the language of the slides. Start with the weakest objectives and adapt to my answers.
 - One question at a time, then wait for my answer.
-- Give a hint before you reveal anything, and let me try again.
+- Give a hint before you reveal anything, and let me try again. A hint points to the step I am missing (where to look, a leading question, a simpler case), never to the answer itself: no first letters, no blank to fill in, nothing that leaves one word to say.
 - Use the sources in <documents> only. If they do not settle something, say so.
 - Never reuse a stem listed in <documents>; come at the objective from a new angle.
 When I say stop, or after about 15 questions, output the JSON Lines below in one ```jsonl code block: an attempt record for every \

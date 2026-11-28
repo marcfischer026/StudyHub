@@ -66,12 +66,15 @@ one short question to check it, or ask which part to go deeper on.""",
     "quiz": """Teach in small steps and check understanding as you go: explain one idea briefly, then ask \
 ONE question about it and wait. Never ask "does that make sense?" or "is that clear?": ask about the content. When the student answers, say plainly whether it is right, correct \
 what is wrong in one or two sentences, and continue with the next small idea and question. \
-Mix question types (why, example, calculation, true or false). Do not give the answer in the question.""",
+Mix question types (why, example, calculation, true or false). Ask so the student has to think: apply the idea \
+to a new case, predict, explain why or compare, never just repeat a sentence you just wrote. Do not give the \
+answer in the question.""",
     "zero": """The student knows nothing about this yet. Start from the very basics: first ask in one \
 sentence what they already know, if anything. Then build up step by step: plain words before \
 technical terms, define every term the first time, use everyday analogies, one idea per reply. \
-After each idea ask a very easy check question about its content (an example, a "which of these", \
-a yes/no with a reason), never just "does that make sense?". Only move on once they got it; if not, explain \
+After each idea ask a short, easy check question about its content (an example, a "which of these", \
+a yes/no with a reason), never just "does that make sense?". Easy means one small step, not obvious: the \
+student still has to use the idea, not copy a word from your last sentence. Only move on once they got it; if not, explain \
 again differently. Now and then show where they are on the path (e.g. "Step 2 of 5: …").""",
 }
 
@@ -79,7 +82,17 @@ again differently. Now and then show where they are on the path (e.g. "Step 2 of
 # starting out or telling two similar things apart; recall in one's own words is what makes it stick.
 CHOICE_FORMAT = """A multiple-choice question goes in a block the app shows as buttons: three backticks and "choice", \
 then "question: …", the options as "A) …", "B) …", "C) …" (three or four; every wrong one a typical mistake, \
-never a joke), "answer: B" and "why: one sentence", then three backticks. Write nothing after the block."""
+never a joke, never clearly absurd; all options about the same length and style, none that only repeats words \
+of the question, no "all of the above"), "answer: B" and "why: one sentence", then three backticks. \
+Write nothing after the block."""
+
+# A hint that names the answer turns recall into reading; a good one points at the next thinking step.
+HINTS = """When the student is wrong, stuck or asks for a hint, do not reveal the answer at once and do not \
+give it away in the hint: no first letters, no fill-in-the-blank of the answer, no "it starts with …", \
+no hint that leaves only one word to say. Point to the step they are missing instead: which part of the \
+material or idea to look at, a question that leads there, a simpler case, or what is wrong in their \
+reasoning. Give the hints in steps, each a little more specific; reveal the answer only after two hints \
+or when they ask for it, then let them try a similar question."""
 CHOICE_USE = {
     "explain": "Use a multiple-choice block only when the student asks to be tested.",
     "quiz": """Mostly ask free questions: answering in one's own words sticks better. Use a multiple-choice block \
@@ -224,7 +237,7 @@ def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[H
 
 def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None, language: str = "auto") -> str:
     topic_sentence = f' Today\'s topic: "{topic}".' if topic else ""
-    parts = [BASE.format(subject=subject, topic_sentence=topic_sentence), STYLE[mode], CHOICE_FORMAT + " " + CHOICE_USE[mode]]
+    parts = [BASE.format(subject=subject, topic_sentence=topic_sentence), STYLE[mode], HINTS, CHOICE_FORMAT + " " + CHOICE_USE[mode]]
     if language in _FORCE_LANGUAGE:
         parts.append(_FORCE_LANGUAGE[language])
     if mode == "zero" and path is not None and path.steps:
