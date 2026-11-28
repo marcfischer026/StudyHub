@@ -583,6 +583,10 @@ class TutorPanel(ScopedPanel):
 
     def _choice_html(self, index: int, turn: tutor.Turn, choice: tutor.Choice, c: dict) -> str:
         picked = self._picked(index)
+        verdict = self._pick_verdict(index, choice, picked) if picked and picked != "?" else ""
+        # What the tutor's reply says wins over the answer key: a key it later contradicts would show a false red.
+        shown_right = picked if verdict == "right" else (choice.answer if choice.answer != picked else "")
+        waiting = picked not in ("", "?") and verdict in ("", "unknown")
         rows = []
         for letter, text in choice.options:
             label = f"<b>{letter}</b>&nbsp;&nbsp;{self.browser.reply_html(text, _inline)}"
@@ -590,7 +594,10 @@ class TutorPanel(ScopedPanel):
                 cell = f"<a href='choice:{index}:{letter}' style='text-decoration:none; color:{c['accent']}'>{label}</a>"
                 rows.append((c["option"], cell))
                 continue
-            right = letter == choice.answer
+            if waiting:  # the tutor has not judged it (yet): no colour that may turn out wrong
+                rows.append((c["option"] if letter == picked else c["card"], f"{label}<b>{' ●' if letter == picked else ''}</b>"))
+                continue
+            right = letter == shown_right
             mark = " ✓" if right else (" ✗" if letter == picked else "")
             bg = c["right_bg"] if right else (c["wrong_bg"] if letter == picked else c["card"])
             rows.append((bg, f"{label}<b>{mark}</b>"))
@@ -601,9 +608,22 @@ class TutorPanel(ScopedPanel):
         parts.append(f"<table width='100%' cellspacing='5' cellpadding='0' style='margin-left: -5px'>{table}</table>")
         if not picked:
             parts.append(f"<p><small><a href='choice:{index}:?' style='color:{c['muted']}'>Not sure: explain it to me</a></small></p>")
-        elif choice.why and picked != "?":
+        elif choice.why and picked != "?" and not waiting:
             parts.append(f"<p style='color:{c['muted']}'><small>{html.escape(choice.why)}</small></p>")
         return "".join(parts)
+
+    def _pick_verdict(self, index: int, choice: tutor.Choice, picked: str) -> str:
+        """Whether the clicked option was right, as the tutor's next reply judged it ("" while it is still coming).
+        A reply that opens without a clear word falls back to the answer key."""
+        reply = next((t for t in self.history[index + 1 :] if t.role == "assistant"), None)
+        if reply is None or not reply.text.strip():
+            return ""
+        said = _verdict(tutor.parse_choice(reply.text)[0])
+        if said:
+            return said
+        if choice.answer:
+            return "right" if picked == choice.answer else "wrong"
+        return "unknown"
 
     def _picked(self, index: int) -> str:
         """The option the student clicked for the choice in turn ``index``: kept on the turn, so the buttons stay answered."""

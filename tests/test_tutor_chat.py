@@ -106,7 +106,7 @@ class ChatTabTests(unittest.TestCase):
         return mock.patch.object(tutor, "reply", side_effect=lambda *a, **k: tutor.Turn("assistant", next(answers)))
 
     def test_clicking_an_option_answers_once_and_shows_the_result(self):
-        with self.ask(CHOICE, "Genau!"):
+        with self.ask(CHOICE, "Nicht ganz: die Passiva zeigen die Herkunft."):
             self.panel.input.setText("Erklär mir die Bilanz")
             self.panel.send()
             wait_until(lambda: not self.panel.busy)
@@ -124,6 +124,20 @@ class ChatTabTests(unittest.TestCase):
         self.assertIn("✗", page)
         self.assertIn("woher das Kapital kommt", page)  # the why, once answered
         self.assertNotIn("(wrong; right is", self.panel.browser.toPlainText())  # the hint is for the tutor only
+
+    def test_the_pick_follows_the_tutors_verdict_not_a_red_guess(self):
+        with self.ask(CHOICE, "Genau, das passt!"):  # the tutor calls A right although the key said B
+            self.panel.input.setText("Erklär mir die Bilanz")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            self.panel.open_link(QUrl("choice:1:A"))
+            waiting = self.panel.browser.toPlainText()
+            wait_until(lambda: not self.panel.busy)
+        self.assertNotIn("✗", waiting)  # no red while the tutor is still judging
+        self.assertNotIn("✓", waiting)
+        judged = self.panel.browser.toPlainText()
+        self.assertIn("✓", judged)
+        self.assertNotIn("✗", judged)
 
     def test_plain_options_are_clicked_not_typed(self):
         with self.ask("Was zeigt die Passivseite?\na) Mittelverwendung\nb) Mittelherkunft", "Genau!"):
