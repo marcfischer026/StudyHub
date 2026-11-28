@@ -78,6 +78,7 @@ class SettingsDialog(QDialog):
         tabs.addTab(self._recording_tab(), "Recording")
         tabs.addTab(self._automation_tab(), "Automation")
         tabs.addTab(self._local_ai_tab(), "Local AI")
+        tabs.addTab(self._tutor_tab(), "Tutor")
         tabs.addTab(self._api_tab(), "API")
         tabs.addTab(self._moodle_tab(), "Moodle")
         tabs.addTab(self._power_tab(), "Battery")
@@ -242,6 +243,21 @@ class SettingsDialog(QDialog):
             (None, test),
             ("Unload model after", self.unload_after),
             (None, _hint("Minutes without AI work before UniVerse unloads the model it used.")),
+        )
+
+    def _tutor_tab(self) -> QWidget:
+        self.tutor_spelling = QCheckBox("Fix spelling as I type my answer (capitals and typos)")
+        self.tutor_spelling.setChecked(self.settings.tutor_spelling)
+        return _form(
+            (None, self.tutor_spelling),
+            (
+                None,
+                _hint(
+                    "When a word is finished it gets its capital (German nouns, the start of a sentence) and an obvious "
+                    "typo is fixed. ⌘Z takes a fix back. Formulas and single letters stay as typed."
+                ),
+            ),
+            (None, _hint("The calculator (type 10*5= and the result appears) is switched on per subject, next to Send in the Tutor tab.")),
         )
 
     def _api_tab(self) -> QWidget:
@@ -455,6 +471,7 @@ class SettingsDialog(QDialog):
         s.local_classify = s.sort_handler == "local"  # the old field, kept for older versions
         s.pdf_mode = self.pdf_mode.currentData()
         s.ai_recheck = self.ai_recheck.isChecked()
+        s.tutor_spelling = self.tutor_spelling.isChecked()
         s.local_llm_url = self.local_llm_url.text().strip()
         s.local_llm_model = self._model_value()
         s.local_llm_unload_after = self.unload_after.value() * 60

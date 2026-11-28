@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLab
 from shiboken6 import isValid
 
 from ..config import Settings
-from ..services import focus_timer, learning_path, tutor
+from ..services import calculator, focus_timer, learning_path, spelling, tutor
 from ..services.learning_path import LearningPath
 from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
@@ -87,6 +87,11 @@ class TutorPanel(ScopedPanel):
         self.browser.anchorClicked.connect(self.open_link)
         self.input = QLineEdit(placeholderText="Ask a question or answer the tutor…", objectName="searchField")
         self.input.returnPressed.connect(self.send)
+        self.input.textEdited.connect(self._typed)
+        self._fixing = False
+        self.calc_btn = QToolButton(text="🧮 Calculator", checkable=True)
+        self.calc_btn.setToolTip("Calculator: type a sum with = at its end, e.g. 10*5=, and the result appears.\nRemembered for each subject: handy for maths.")
+        self.calc_btn.toggled.connect(self._calculator_toggled)
         self.send_btn = QPushButton("Send")
         self.send_btn.clicked.connect(self.send)
         self.hint = text_label(muted=True)
@@ -101,6 +106,7 @@ class TutorPanel(ScopedPanel):
         setup.addWidget(self.language)
         ask = QHBoxLayout()
         ask.addWidget(self.input, 1)
+        ask.addWidget(self.calc_btn)
         ask.addWidget(self.send_btn)
         layout.addLayout(setup)
         layout.addWidget(button_row(self.start_btn, self.new_btn, self.podcast_btn))
@@ -136,6 +142,7 @@ class TutorPanel(ScopedPanel):
         if not same_subject(subject, self.subject):
             self.subject = subject
             self.resume_chat()
+            self._show_calculator()
         super().set_scope(subject, lecture)
 
     def refresh(self) -> None:
@@ -255,6 +262,7 @@ class TutorPanel(ScopedPanel):
         return search
 
     def send(self) -> None:
+        self._fix_last_word()
         text = self.input.text().strip()
         if text and not self.busy and self.subject is not None:
             self.input.clear()
@@ -311,6 +319,72 @@ class TutorPanel(ScopedPanel):
             tutor.log_turn(self.subject, self.chat_id, self.mode_key, self.topic_text, turn)
         except OSError as exc:
             self.status.emit(f"Could not save the tutor chat: {exc}")
+
+    # --- answer field: spelling and calculator -----------------------------------
+
+    def _typed(self, text: str) -> None:
+        """A key in the answer field: a finished sum gets its result, a finished word its spelling."""
+        cursor = self.input.cursorPosition()
+        if self._fixing or cursor == 0:
+            return
+        last = text[cursor - 1]
+        if last == "=" and self.calc_btn.isChecked():
+            result = calculator.result_for(text[:cursor])
+            if result is not None:
+                self._replace(cursor, cursor, result)
+            return
+        if last.isspace() or last in ".,!?;:)":
+            self._fix_word_before(cursor - 1)
+
+    def _fix_last_word(self) -> None:
+        """Send fixes the word the student did not finish with a space."""
+        self._fix_word_before(len(self.input.text()))
+
+    def _fix_word_before(self, end: int) -> None:
+        if not getattr(self.settings, "tutor_spelling", True):
+            return
+        before = self.input.text()[:end]
+        match = _LAST_WORD.search(before)
+        if match is None:
+            return
+        start = match.start()
+        if start > 0 and (before[start - 1].isdigit() or before[start - 1] in "_\\") or before.count("$") % 2:
+            return  # part of a formula (x2, \frac, $…$): math stays as typed
+        word = match.group()
+        fixed = spelling.fix_word(word, before[:start], self.language.currentData() or "auto", spelling.default_checker())
+        if fixed != word:
+            self._replace(start, end, fixed)
+
+    def _replace(self, start: int, end: int, text: str) -> None:
+        """Put ``text`` over start..end as an edit of its own: ⌘Z takes it back."""
+        cursor = self.input.cursorPosition()
+        self._fixing = True
+        try:
+            if end > start:
+                self.input.setSelection(start, end - start)
+            else:
+                self.input.setCursorPosition(start)
+            self.input.insert(text)
+            self.input.setCursorPosition(cursor + len(text) - (end - start))
+        finally:
+            self._fixing = False
+
+    def _show_calculator(self) -> None:
+        on = self.subject is not None and self.subject.name in getattr(self.settings, "calculator_subjects", [])
+        self.calc_btn.blockSignals(True)
+        self.calc_btn.setChecked(on)
+        self.calc_btn.blockSignals(False)
+
+    def _calculator_toggled(self, on: bool) -> None:
+        if self.subject is None:
+            return
+        names = [name for name in self.settings.calculator_subjects if name != self.subject.name]
+        self.settings.calculator_subjects = [*names, self.subject.name] if on else names
+        self.status.emit("Calculator on: type a sum like 10*5= and the result appears." if on else "Calculator off.")
+        try:
+            self.settings.save()
+        except OSError as exc:
+            self.status.emit(f"Could not save the calculator setting: {exc}")
 
     def _save_language(self) -> None:
         self.settings.tutor_language = self.language.currentData()
@@ -703,6 +777,8 @@ class TutorPanel(ScopedPanel):
 _RIGHT = re.compile(r"^(richtig|genau|korrekt|stimmt|super|sehr gut|perfekt|exakt|correct|exactly|right|yes|great|perfect|excellent|well done)\b", re.I)
 _WRONG = re.compile(r"^(nicht ganz|fast|leider|falsch|nein|nicht richtig|not quite|almost|close|incorrect|wrong|no\b|unfortunately)", re.I)
 
+
+_LAST_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*$")
 
 _CHOICE_MARK = re.compile(r"\s+[✓✗] \((?:right|wrong; right is .*)\)$")  # the hint for the tutor, not for the student's eyes
 
