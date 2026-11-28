@@ -37,8 +37,9 @@ try:  # macOS only
 except ImportError:  # pragma: no cover - not on macOS or packages missing
     objc = None
 
-# AVAuthorizationStatus
+# AVAuthorizationStatus, and one of our own: the app may not ask at all
 NOT_ASKED, RESTRICTED, DENIED, ALLOWED = 0, 1, 2, 3
+NO_REASON = -1
 FPS = 5  # what the camera delivers; Vision looks at every second or third of them
 EVERY = 0.4  # seconds between two looks at a frame
 CLASSIFY_EVERY = 4.0  # while looking down: seconds between two looks at what is in the frame
@@ -51,15 +52,33 @@ def available() -> bool:
     return objc is not None and AVCaptureDevice.defaultDeviceWithMediaType_(AVMediaTypeVideo) is not None
 
 
+def can_ask() -> bool:
+    """macOS ends an app on the spot that asks for the camera without saying why in its Info.plist.
+    The UniVerse launchers carry the reason since they were built with it (tools/install_app.py);
+    an older launcher must not ask. Run from a terminal, the terminal app asks, and that is fine."""
+    try:
+        from Foundation import NSBundle
+    except ImportError:
+        return False
+    bundle = NSBundle.mainBundle()
+    ident = str(bundle.bundleIdentifier() or "")
+    if not ident.startswith("app.universe."):
+        return True
+    return bundle.objectForInfoDictionaryKey_("NSCameraUsageDescription") is not None
+
+
 def permission() -> int:
     if objc is None:
         return RESTRICTED
-    return int(AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeVideo))
+    state = int(AVCaptureDevice.authorizationStatusForMediaType_(AVMediaTypeVideo))
+    if state == NOT_ASKED and not can_ask():
+        return NO_REASON
+    return state
 
 
 def ask_permission(done: Callable[[bool], None]) -> None:
     """macOS's own question; ``done`` runs on a system thread with the answer."""
-    if objc is None:
+    if objc is None or not can_ask():
         done(False)
         return
     AVCaptureDevice.requestAccessForMediaType_completionHandler_(AVMediaTypeVideo, lambda granted: done(bool(granted)))
@@ -167,7 +186,7 @@ class Camera:
         if not available():
             return "unavailable"
         state = permission()
-        if state in (DENIED, RESTRICTED):
+        if state in (DENIED, RESTRICTED, NO_REASON):
             return "denied"
         if state == NOT_ASKED:
             return "not asked"

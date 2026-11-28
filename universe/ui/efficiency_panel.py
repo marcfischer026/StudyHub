@@ -426,6 +426,8 @@ class EfficiencyPanel(QWidget):
         if not camera_attention.available():
             return "No camera found, so the camera check stays off."
         state = camera_attention.permission()
+        if state == camera_attention.NO_REASON:
+            return "This UniVerse app was built before the camera check and can't ask for the camera. Rebuild it once: python3 tools/install_app.py"
         if state == camera_attention.DENIED:
             return (
                 "macOS doesn't allow the camera yet: "

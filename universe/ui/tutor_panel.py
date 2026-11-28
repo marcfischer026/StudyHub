@@ -820,11 +820,10 @@ class TutorPanel(ScopedPanel):
             pass  # a lost block summary is no reason to interrupt learning
 
     def _camera_problem(self, why: str) -> None:
-        self.status.emit(
-            "Camera focus check: macOS does not allow the camera (System Settings → Privacy → Camera)."
-            if why == "denied"
-            else "Camera focus check: no camera found, the check stays off."
-        )
+        self.status.emit({
+            "denied": "Camera focus check: macOS does not allow the camera (System Settings → Privacy → Camera).",
+            "outdated": "Camera focus check: this UniVerse app can't ask for the camera yet. Rebuild it: python3 tools/install_app.py",
+        }.get(why, "Camera focus check: no camera found, the check stays off."))
 
     def _remember_focus(self) -> None:
         if self.settings.focus_minutes != self.timer.focus_minutes:

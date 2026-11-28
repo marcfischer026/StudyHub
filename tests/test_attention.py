@@ -313,3 +313,31 @@ class PhoneAndAppTests(unittest.TestCase):
         text = "\n".join(focus_timer.focus_report(events))
         self.assertIn("WhatsApp 4 min", text)
         self.assertIn("Phone in hand", text)
+
+
+class CameraPermissionTests(unittest.TestCase):
+    def test_a_launcher_without_the_camera_reason_never_asks(self):
+        """macOS ends an app that asks for the camera without NSCameraUsageDescription: an old launcher must not ask."""
+        from unittest import mock
+
+        from universe.services import camera_attention
+
+        if camera_attention.objc is None:
+            self.skipTest("macOS only")
+        device = mock.MagicMock()
+        device.authorizationStatusForMediaType_.return_value = camera_attention.NOT_ASKED
+        with mock.patch.object(camera_attention, "can_ask", return_value=False), \
+             mock.patch.object(camera_attention, "AVCaptureDevice", device):
+            self.assertEqual(camera_attention.permission(), camera_attention.NO_REASON)
+            answers = []
+            camera_attention.ask_permission(answers.append)
+            self.assertEqual(answers, [False])
+            device.requestAccessForMediaType_completionHandler_.assert_not_called()
+            self.assertEqual(camera_attention.Camera(lambda _s: None).start(), "denied")
+
+    def test_outside_a_universe_launcher_asking_is_fine(self):
+        from universe.services import camera_attention
+
+        if camera_attention.objc is None:
+            self.skipTest("macOS only")
+        self.assertTrue(camera_attention.can_ask(), "from a terminal, the terminal app asks")
