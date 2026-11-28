@@ -368,6 +368,15 @@ def stylesheet(t: Tokens | None = None) -> str:
     QToolButton#effAdd::menu-indicator {{ image: none; width: 0px; }}
     QToolButton#effRemove {{ border: none; background: transparent; padding: 2px; border-radius: {s}px; }}
     QToolButton#effRemove:hover {{ background: {t.hover}; }}
+    QToolButton#effStep {{
+        border: none; background: {t.hover}; border-radius: 9px; min-width: 18px; max-width: 18px;
+        min-height: 18px; max-height: 18px; padding: 0; font-weight: 600; color: {t.text};
+    }}
+    QToolButton#effStep:hover {{ background: {t.border}; }}
+    QToolButton#effStep:disabled {{ color: {t.border}; background: transparent; }}
+    QListWidget#effAppList {{ border: 1px solid {t.border}; border-radius: {m}px; background: transparent; }}
+    QListWidget#effAppList::item {{ padding: 3px 4px; border-radius: {s}px; }}
+    QListWidget#effAppList::item:hover {{ background: {t.hover}; }}
     QComboBox#effValue {{ border: none; background: transparent; color: {t.muted}; padding: 0 4px; }}
     QComboBox#effValue:hover {{ background: {t.hover}; border-radius: {s}px; }}
     QComboBox#effValue::drop-down {{ border: none; width: 0px; }}

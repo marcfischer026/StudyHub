@@ -266,39 +266,64 @@ class ActivityPopupTests(unittest.TestCase):
         indicator.popup.close()
         window.close()
 
-    def test_a_dropdown_inside_the_popover_can_be_picked(self):
-        """The list of a value choice is a window of its own, often past the popover's edge: clicking
-        an entry there must choose it, not close the popover as a click outside."""
-        from PySide6.QtCore import QPoint, QPointF
-        from PySide6.QtGui import QKeyEvent, QMouseEvent
-        from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton
+    def test_values_in_the_popover_change_in_place(self):
+        """No dropdown windows in the popover (a click there could get lost): steppers change values right where they are."""
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QMainWindow, QPushButton
 
         window = QMainWindow()
         window.resize(900, 700)
         window.setCentralWidget(QPushButton("elsewhere"))
-        indicator = ActivityIndicator(JobManager(), Settings())
+        indicator = ActivityIndicator(JobManager(), Settings(local_llm_unload_after=300, battery_pause_below=20))
         indicator.timer.stop()
         window.statusBar().addPermanentWidget(indicator)
         window.show()
         indicator.toggle_popup()
         popup = indicator.popup
-        choice = popup.unload_minutes
-        choice.showPopup()
-        app.processEvents()
-        view = choice.view()
-        self.assertIsNotNone(QApplication.activePopupWidget())
-        far = QPointF(popup.mapToGlobal(QPoint(0, 0))) - QPointF(200, 200)  # well outside the popover
-        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(2, 2), far,
-                            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
-        app.sendEvent(view.viewport(), press)
-        self.assertTrue(popup.isVisible(), "a click in the dropdown list is not a click outside")
-        app.sendEvent(view, QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
-        self.assertTrue(popup.isVisible(), "Esc closes the list first, not the popover")
-        choice.hidePopup()
-        choice.setCurrentIndex(choice.findData(15))
-        self.assertEqual(indicator.settings.local_llm_unload_after, 15 * 60)
+        QTest.mouseClick(popup.unload_minutes.plus, Qt.MouseButton.LeftButton)
+        self.assertEqual(indicator.settings.local_llm_unload_after, 10 * 60)
+        QTest.mouseClick(popup.threshold.minus, Qt.MouseButton.LeftButton)
+        self.assertEqual(indicator.settings.battery_pause_below, 15)
+        self.assertTrue(popup.isVisible(), "changing a value never closes the popover")
+        popup.unload_minutes.setValue(1)
+        self.assertFalse(popup.unload_minutes.minus.isEnabled(), "no step below the smallest value")
         popup.close()
         window.close()
+
+    def test_apps_are_added_from_a_list_inside_the_popover(self):
+        from unittest import mock
+
+        from universe.services import app_focus
+        from universe.ui.efficiency_panel import EfficiencyPanel
+
+        settings = Settings(app_watch=True)
+        panel = EfficiencyPanel(settings)
+        with mock.patch.object(app_focus, "running_apps", return_value=[("Safari", "")]), \
+             mock.patch.object(app_focus, "installed_apps", return_value=[("Safari", ""), ("Preview", "")]):
+            panel.add_app.setChecked(True)
+            names = [panel.app_list.item(i).text() for i in range(panel.app_list.count())]
+            self.assertEqual(names, ["Safari", "Preview"], "open apps first, each once")
+            panel.app_search.setText("prev")
+            self.assertEqual(panel.app_list.count(), 1)
+            panel.app_list.itemClicked.emit(panel.app_list.item(0))
+        self.assertEqual(settings.distracting_apps, ["Preview"], "a built-in learning app is added as the other kind")
+        self.assertFalse(panel.add_app.isChecked(), "the list closes after a pick")
+        panel._set_app("Preview", "learning")
+        self.assertEqual((settings.learning_apps, settings.distracting_apps), (["Preview"], []))
+
+    def test_switching_the_camera_on_asks_macos_right_away(self):
+        from unittest import mock
+
+        from universe.services import camera_attention
+        from universe.ui.efficiency_panel import EfficiencyPanel
+
+        settings = Settings(camera_focus=False)
+        panel = EfficiencyPanel(settings)
+        with mock.patch.object(camera_attention, "permission", return_value=camera_attention.NOT_ASKED), \
+             mock.patch.object(camera_attention, "ask_permission") as ask:
+            panel.switches["camera_focus"].setChecked(True)
+        self.assertTrue(settings.camera_focus)
+        ask.assert_called_once()
 
     def test_popup_is_a_panel_in_the_window_and_closes_like_a_popover(self):
         from PySide6.QtCore import QPointF

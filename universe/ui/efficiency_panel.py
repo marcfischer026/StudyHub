@@ -8,16 +8,17 @@ lists) only appear while it is on. Changes apply at once and are saved.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QFileInfo, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QEvent, QFileInfo, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QComboBox,
     QFileIconProvider,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QMenu,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -108,6 +109,79 @@ def setting_row(symbol: str, colour: str, title: str, tip: str = "") -> tuple[QW
     return row, line
 
 
+class Stepper(QWidget):
+    """'−  20 %  +' in place of a dropdown: steps through a few values right where it is.
+    No list window opens, so nothing can get lost between the popover and a popup."""
+
+    valueChanged = Signal(int)
+
+    def __init__(self, values: list[int], text: str, current: int, parent=None):
+        super().__init__(parent)
+        self.values = sorted({*values, current}) if current not in values else list(values)
+        self.text = text
+        self.index = self.values.index(current)
+        self.minus = QToolButton(objectName="effStep", text="−")
+        self.plus = QToolButton(objectName="effStep", text="+")
+        self.label = QLabel(objectName="effValueText")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setMinimumWidth(QFontMetrics(self.label.font()).horizontalAdvance(text.format(max(self.values))) + 8)
+        self.minus.clicked.connect(lambda: self._step(-1))
+        self.plus.clicked.connect(lambda: self._step(1))
+        for button, tip in ((self.minus, "Less"), (self.plus, "More")):
+            button.setToolTip(tip)
+            button.setAutoRepeat(False)
+        line = QHBoxLayout(self)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(2)
+        line.addWidget(self.minus)
+        line.addWidget(self.label)
+        line.addWidget(self.plus)
+        self._show()
+
+    def value(self) -> int:
+        return self.values[self.index]
+
+    def setValue(self, value: int) -> None:
+        nearest = min(range(len(self.values)), key=lambda i: abs(self.values[i] - value))
+        if nearest != self.index:
+            self.index = nearest
+            self._show()
+
+    def _step(self, delta: int) -> None:
+        index = max(0, min(len(self.values) - 1, self.index + delta))
+        if index != self.index:
+            self.index = index
+            self._show()
+            self.valueChanged.emit(self.value())
+
+    def _show(self) -> None:
+        self.label.setText(self.text.format(self.value()))
+        self.minus.setEnabled(self.isEnabled() and self.index > 0)
+        self.plus.setEnabled(self.isEnabled() and self.index < len(self.values) - 1)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self._show()
+
+
+def segments(names: list[str], current: int, picked) -> QFrame:
+    """A small segmented control; ``picked(index)`` on a click."""
+    track = QFrame(objectName="segmentTrack")
+    inner = QHBoxLayout(track)
+    inner.setContentsMargins(2, 2, 2, 2)
+    inner.setSpacing(2)
+    group = QButtonGroup(track, exclusive=True)
+    for index, name in enumerate(names):
+        button = QToolButton(objectName="segmentItem", text=name, checkable=True)
+        button.setChecked(index == current)
+        group.addButton(button, index)
+        inner.addWidget(button)
+    group.idClicked.connect(picked)
+    track.group = group
+    return track
+
+
 def section(text: str) -> QLabel:
     label = QLabel(text.upper(), objectName="effSection")
     label.setContentsMargins(12, 6, 0, 2)
@@ -116,11 +190,14 @@ def section(text: str) -> QLabel:
 
 class EfficiencyPanel(QWidget):
     changed = Signal()  # a switch or the mode changed and was saved
+    changed_size = Signal()  # something opened or closed: the popover fits itself again
+    _asked = Signal(bool)  # macOS answered the camera question (from a system thread)
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self.settings = settings
         self.switches: dict[str, Switch] = {}
+        self._asked.connect(lambda _granted: (self.refresh(), self.changed_size.emit()))
 
         # --- mode: three cards with a symbol, the chosen one outlined -----------------
         self.modes = QButtonGroup(self, exclusive=True)  # always one mode; each keeps its own switches
@@ -234,25 +311,37 @@ class EfficiencyPanel(QWidget):
         return row
 
     def _app_lists_row(self) -> QWidget:
-        """The student's own apps: each with Learning or Distracting, and an Add app menu to pick from."""
+        """The student's own apps, each Learning or Distracting, and an inline list to add one from.
+        Everything stays inside the popover: no menu window that a click could miss."""
         row = QWidget(objectName="effRow")
         row.separator = None
         self.app_box = QVBoxLayout(row)
         self.app_box.setContentsMargins(42, 2, 10, 8)
-        self.app_box.setSpacing(2)
+        self.app_box.setSpacing(4)
         self.app_rows = QVBoxLayout()
-        self.app_rows.setSpacing(2)
-        self.add_app = QToolButton(objectName="effAdd", text="Add app")
+        self.app_rows.setSpacing(4)
+        self.add_app = QToolButton(objectName="effAdd", text="Add app", checkable=True)
         self.add_app.setIcon(icons.icon("plus", icons.ACCENT))
         self.add_app.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.add_app.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.add_app.setToolTip("Say which apps you learn with and which pull you away. Messengers, social media and games\n"
                                 "already count as distracting; PDF readers, notes and calculators as learning.")
-        self.app_menu = QMenu(self.add_app)
-        self.app_menu.aboutToShow.connect(self._fill_app_menu)
-        self.add_app.setMenu(self.app_menu)
+        self.add_app.toggled.connect(self._show_picker)
+        self.picker = QWidget()
+        pick = QVBoxLayout(self.picker)
+        pick.setContentsMargins(0, 0, 0, 0)
+        pick.setSpacing(4)
+        self.app_search = QLineEdit(objectName="searchField", placeholderText="Search apps")
+        self.app_search.textChanged.connect(self._fill_picker)
+        self.app_list = QListWidget(objectName="effAppList")
+        self.app_list.setIconSize(QSize(18, 18))
+        self.app_list.setFixedHeight(168)
+        self.app_list.itemClicked.connect(lambda item: self._add_app(item.data(Qt.ItemDataRole.UserRole)))
+        pick.addWidget(self.app_search)
+        pick.addWidget(self.app_list)
+        self.picker.setVisible(False)
         self.app_box.addLayout(self.app_rows)
         self.app_box.addWidget(self.add_app, 0, Qt.AlignmentFlag.AlignLeft)
+        self.app_box.addWidget(self.picker)
         self._icon_provider = QFileIconProvider()
         self._app_paths: dict[str, str] = {}
         return row
@@ -264,27 +353,38 @@ class EfficiencyPanel(QWidget):
             self._app_paths[name] = path
         return self._icon_provider.icon(QFileInfo(path)) if path else icons.icon("app-window")
 
-    def _fill_app_menu(self) -> None:
+    def _show_picker(self, on: bool) -> None:
+        self.add_app.setText("Done" if on else "Add app")
+        self.picker.setVisible(on)
+        if on:
+            self._candidates = None
+            self.app_search.clear()
+            self._fill_picker()
+            self.app_search.setFocus()
+        self.changed_size.emit()
+
+    def _fill_picker(self) -> None:
         """Open apps first, then everything installed; apps already on a list are left out."""
-        menu = self.app_menu
-        menu.clear()
+        if getattr(self, "_candidates", None) is None:
+            running = app_focus.running_apps()
+            names = {n for n, _ in running}
+            self._candidates = running + [(n, p) for n, p in app_focus.installed_apps() if n not in names]
+            for name, path in self._candidates:
+                self._app_paths.setdefault(name, path)
         listed = {a.casefold() for a in self.settings.learning_apps + self.settings.distracting_apps}
-        running = [(n, p) for n, p in app_focus.running_apps() if n.casefold() not in listed]
-        installed = [(n, p) for n, p in app_focus.installed_apps() if n.casefold() not in listed]
-        for name, path in running + installed:
-            self._app_paths.setdefault(name, path)
-        if running:
-            menu.addSection("Open now")
-            for name, path in running:
-                menu.addAction(self._icon_provider.icon(QFileInfo(path)) if path else QIcon(), name, lambda n=name: self._add_app(n))
-        if installed:
-            more = menu.addMenu("All apps")
-            for name, path in installed:
-                more.addAction(self._icon_provider.icon(QFileInfo(path)), name, lambda n=name: self._add_app(n))
+        query = self.app_search.text().strip().casefold()
+        self.app_list.clear()
+        for name, path in self._candidates:
+            if name.casefold() in listed or (query and query not in name.casefold()):
+                continue
+            item = QListWidgetItem(self._icon_provider.icon(QFileInfo(path)) if path else QIcon(), name)
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            self.app_list.addItem(item)
 
     def _add_app(self, name: str) -> None:
         """A new app goes on the list it doesn't count as yet: a built-in learning app becomes distracting and the other way round."""
         built_in = app_focus.kind(name, False)
+        self.add_app.setChecked(False)
         self._set_app(name, "distracting" if built_in == "learning" else "learning")
 
     def _set_app(self, name: str, kind: str) -> None:
@@ -311,11 +411,8 @@ class EfficiencyPanel(QWidget):
             box.setSpacing(8)
             icon = QLabel()
             icon.setPixmap(self._app_icon(name).pixmap(18, 18))
-            choice = QComboBox(objectName="effValue")
-            choice.addItem("Learning", "learning")
-            choice.addItem("Distracting", "distracting")
-            choice.setCurrentIndex(0 if kind == "learning" else 1)
-            choice.currentIndexChanged.connect(lambda _i, n=name, c=choice: self._set_app(n, c.currentData()))
+            choice = segments(["Learning", "Distracting"], 0 if kind == "learning" else 1,
+                              lambda index, n=name: self._set_app(n, ("learning", "distracting")[index]))
             remove = QToolButton(objectName="effRemove")
             remove.setIcon(icons.icon("x"))
             remove.setToolTip(f"Remove {name}: it counts as usual again")
@@ -327,12 +424,10 @@ class EfficiencyPanel(QWidget):
             self.app_rows.addWidget(line)
 
     def _saver_row(self) -> QWidget:
-        row, line = self._base_row("battery", "#34C759", "Battery saver by itself",
+        row, line = self._base_row("battery", "#34C759", "Battery saver below",
                                    "On battery below the limit, everything heavy switches off; plugging in brings it all back.")
-        self.saver_limit = QComboBox(objectName="effValue")
-        for value in SAVER_LIMITS:
-            self.saver_limit.addItem(f"below {value} %", value)
-        self.saver_limit.currentIndexChanged.connect(lambda _i: self._save_saver())
+        self.saver_limit = Stepper(list(SAVER_LIMITS), "{} %", 30)
+        self.saver_limit.valueChanged.connect(lambda _v: self._save_saver())
         self.saver_switch = Switch()
         self.saver_switch.setAccessibleName("Battery saver by itself")
         self.saver_switch.toggled.connect(lambda _on: self._save_saver())
@@ -347,13 +442,16 @@ class EfficiencyPanel(QWidget):
             return
         efficiency.set_feature(self.settings, key, on)
         self._saved()
+        if key == "camera_focus" and on and camera_attention.permission() == camera_attention.NOT_ASKED:
+            # Ask now, while the student is looking at the switch, not later in the middle of learning.
+            camera_attention.ask_permission(self._asked.emit)
 
     def _pick(self, name: str) -> None:
         efficiency.apply_profile(self.settings, name)
         self._saved()
 
     def _save_saver(self) -> None:
-        value = self.saver_limit.currentData() if self.saver_switch.isChecked() else 0
+        value = self.saver_limit.value() if self.saver_switch.isChecked() else 0
         if value == self.settings.saver_below:
             return
         self.settings.saver_below = value
@@ -407,8 +505,7 @@ class EfficiencyPanel(QWidget):
         self.saver_limit.blockSignals(True)
         self.saver_switch.setChecked(bool(s.saver_below))
         self.saver_switch._set(1.0 if s.saver_below else 0.0)
-        limit = s.saver_below or 30
-        self.saver_limit.setCurrentIndex(max(0, self.saver_limit.findData(min(SAVER_LIMITS, key=lambda v: abs(v - limit)))))
+        self.saver_limit.setValue(s.saver_below or 30)
         self.saver_limit.setEnabled(bool(s.saver_below))
         self.saver_switch.blockSignals(False)
         self.saver_limit.blockSignals(False)
@@ -434,5 +531,5 @@ class EfficiencyPanel(QWidget):
                 "<a href='x-apple.systempreferences:com.apple.preference.security?Privacy_Camera'>open Privacy → Camera</a>."
             )
         if state == camera_attention.NOT_ASKED:
-            return "macOS asks once for the camera when your next focus block starts."
+            return "macOS asks once for the camera: click Allow in its window."
         return ""

@@ -17,7 +17,6 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QThreadPool, QTim
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,7 +34,7 @@ from ..services import efficiency, lmstudio, local_llm
 from ..services.jobcontrol import JobControl
 from ..services.system_monitor import Snapshot, SystemMonitor
 from . import icons
-from .efficiency_panel import EfficiencyPanel, Group, section, setting_row
+from .efficiency_panel import EfficiencyPanel, Group, Stepper, section, setting_row
 from .switch import Switch
 from .style import WARNING
 from .workers import Worker
@@ -514,13 +513,13 @@ class ActivityPopup(QFrame):
         self.lm_rows.setContentsMargins(0, 0, 0, 0)
         self.lm_rows.setSpacing(0)
         self.auto_unload = Switch(checked=self.settings.local_llm_unload_after > 0)
-        self.unload_minutes = ValueChoice([1, 5, 10, 15, 30, 60], "after {} min", (self.settings.local_llm_unload_after or 300) // 60)
+        self.unload_minutes = Stepper([1, 5, 10, 15, 30, 60], "{} min", (self.settings.local_llm_unload_after or 300) // 60)
         self.auto_unload.toggled.connect(self._save_unload)
         self.unload_minutes.valueChanged.connect(self._save_unload)
         self._lm_signature = None
 
         self.low_battery = Switch(checked=self.settings.battery_pause_below > 0)
-        self.threshold = ValueChoice([10, 15, 20, 25, 30, 40, 50], "below {} %", self.settings.battery_pause_below or 20)
+        self.threshold = Stepper([10, 15, 20, 25, 30, 40, 50], "{} %", self.settings.battery_pause_below or 20)
         self.only_charging = Switch(checked=self.settings.only_when_charging)
         for widget in (self.low_battery, self.only_charging):
             widget.toggled.connect(self._save_rules)
@@ -531,6 +530,7 @@ class ActivityPopup(QFrame):
         self.efficiency = EfficiencyPanel(self.settings)
         self.efficiency.changed.connect(indicator.efficiencyChanged)
         self.efficiency.changed.connect(self._fit)
+        self.efficiency.changed_size.connect(self._fit)
         # The Efficiency page scrolls when the window is too low for it; only the shown page takes room.
         self.efficiency_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame)
         self.efficiency_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -589,7 +589,7 @@ class ActivityPopup(QFrame):
         lm_list = QWidget(objectName="effRow")
         lm_list.setLayout(self.lm_rows)
         models.add(lm_list)
-        unload_row, line = setting_row("cpu", "#8E8E93", "Unload when idle", "Frees the model's memory after a while without AI work")
+        unload_row, line = setting_row("cpu", "#8E8E93", "Unload after idle", "Frees the model's memory after a while without AI work")
         line.addWidget(self.unload_minutes)
         line.addWidget(self.auto_unload)
         models.add(unload_row)
@@ -598,7 +598,7 @@ class ActivityPopup(QFrame):
         models_head.addWidget(self.unload_all_btn)
 
         battery = Group()
-        pause_row, line = setting_row("battery", "#34C759", "Pause on battery", "Background AI work waits while the battery is low")
+        pause_row, line = setting_row("battery", "#34C759", "Pause below", "Background AI work waits while the battery is low")
         line.addWidget(self.threshold)
         line.addWidget(self.low_battery)
         battery.add(pause_row)
@@ -868,24 +868,6 @@ def _note(text: str) -> QLabel:
     label = QLabel(text, wordWrap=True, objectName="effCaption")
     label.setContentsMargins(12, 8, 12, 8)
     return label
-
-
-class ValueChoice(QComboBox):
-    """A quiet value picker ("below 20 %") in place of a spin box; value() and valueChanged like one."""
-
-    valueChanged = Signal(int)
-
-    def __init__(self, values: list[int], text: str, current: int):
-        super().__init__(objectName="effValue")
-        if current not in values:
-            values = sorted({*values, current})
-        for value in values:
-            self.addItem(text.format(value), value)
-        self.setCurrentIndex(values.index(current))
-        self.currentIndexChanged.connect(lambda _i: self.valueChanged.emit(self.value()))
-
-    def value(self) -> int:
-        return int(self.currentData())
 
 
 def _muted(text: str) -> QLabel:
