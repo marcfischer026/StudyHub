@@ -56,6 +56,21 @@ class ChoiceTests(unittest.TestCase):
         self.assertEqual(choice.answer, "")
         self.assertEqual(tutor.parse_choice("```choice\nnur Text\n```")[1], None)
 
+    def test_plain_a_b_c_options_become_buttons_too(self):
+        text, choice = tutor.parse_choice("Gut!\n\nWas zeigt die Passivseite?\n\na) Mittelverwendung\nb) Mittelherkunft\nc) Gewinn\n\nWas meinst du?")
+        self.assertEqual(text, "Gut!\n\nWas zeigt die Passivseite?\n\nWas meinst du?")
+        self.assertEqual(choice.options, [("A", "Mittelverwendung"), ("B", "Mittelherkunft"), ("C", "Gewinn")])
+        self.assertEqual(choice.answer, "")  # the tutor judges the pick in its next reply
+        self.assertEqual(tutor.choice_answer(choice, "B"), "B) Mittelherkunft")
+        text, choice = tutor.parse_choice("Welche Seite?\n- **A)** Aktiva\n- **B)** Passiva")
+        self.assertEqual((text, choice.options), ("Welche Seite?", [("A", "Aktiva"), ("B", "Passiva")]))
+        text, choice = tutor.parse_choice("Was stimmt? a) Aktiva b) Passiva, c) Anhang")
+        self.assertEqual((text, choice.options), ("Was stimmt?", [("A", "Aktiva"), ("B", "Passiva"), ("C", "Anhang")]))
+
+    def test_a_list_of_points_in_an_explanation_stays_text(self):
+        for reply in ("Es gibt zwei Punkte:\na) Erstens\nb) Zweitens", "Zwei Punkte:\na) Eins\nb) Zwei\n\nDas ist wichtig.", "Frage?\nb) x\nc) y"):
+            self.assertEqual(tutor.parse_choice(reply), (reply, None))
+
     def test_the_click_tells_the_tutor_whether_it_was_right(self):
         choice = tutor.parse_choice(CHOICE)[1]
         self.assertEqual(tutor.choice_answer(choice, "B"), "B) Passiva ✓ (right)")
@@ -109,6 +124,17 @@ class ChatTabTests(unittest.TestCase):
         self.assertIn("✗", page)
         self.assertIn("woher das Kapital kommt", page)  # the why, once answered
         self.assertNotIn("(wrong; right is", self.panel.browser.toPlainText())  # the hint is for the tutor only
+
+    def test_plain_options_are_clicked_not_typed(self):
+        with self.ask("Was zeigt die Passivseite?\na) Mittelverwendung\nb) Mittelherkunft", "Genau!"):
+            self.panel.input.setText("Frag mich ab")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            self.assertIn("choice:1:B", self.panel.browser.toHtml())
+            self.panel.open_link(QUrl("choice:1:B"))
+            wait_until(lambda: not self.panel.busy)
+        self.assertEqual(self.panel.history[2].text, "B) Mittelherkunft")
+        self.assertNotIn("choice:1:", self.panel.browser.toHtml())
 
     def test_the_last_chat_comes_back_after_a_restart(self):
         from universe.services.vector_index import Hit

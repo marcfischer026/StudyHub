@@ -140,7 +140,7 @@ def parse_choice(text: str) -> tuple[str, Choice | None]:
     """The reply without its multiple-choice block, and the block; (text, None) without a usable one."""
     match = _CHOICE_BLOCK.search(text)
     if not match:
-        return text, None
+        return _plain_choice(text)
     question, why, answer, options = "", "", "", []
     for line in match.group(1).splitlines():
         if m := _FIELD.match(line):
@@ -162,6 +162,62 @@ def parse_choice(text: str) -> tuple[str, Choice | None]:
         answer = ""
     rest = (text[: match.start()] + text[match.end() :]).strip()
     return rest, Choice(question, options, answer, why)
+
+
+_PLAIN_OPTION = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?\(?([A-Fa-f])[).:](?:\*\*)?\s+(.+?)\s*$")
+_INLINE_OPTION = re.compile(r"(?:^|\s)(?:\*\*)?\(?([A-Fa-f])\)(?:\*\*)?\s+")
+
+
+def _plain_choice(text: str) -> tuple[str, Choice | None]:
+    """Options the tutor wrote as plain text ("a) …", "b) …" on their own lines, or in one line after the
+    question) still become buttons, so the student never has to type the letter. Only when they end the
+    reply, run A, B, C… in order and a question mark comes right before or after them: a list of points
+    in an explanation stays text.
+    The tutor did not say which is right, so its next reply judges the pick."""
+    lines = text.rstrip().splitlines()
+    while lines and (not lines[-1].strip() or re.fullmatch(r"\s*`{3,}\s*\w*\s*", lines[-1])):
+        lines.pop()
+    if not lines:
+        return text, None
+    question, options = _inline_options(lines[-1])
+    head, tail = lines[:-1] + [question], []
+    if not options:
+        end = len(lines)
+        if not _PLAIN_OPTION.match(lines[-1]) and len(lines[-1]) <= 120:
+            tail = [lines[-1]]  # a short line after the options, such as "Was meinst du?"
+            end -= 1
+            while end and not lines[end - 1].strip():
+                end -= 1
+        start = end
+        while start and _PLAIN_OPTION.match(lines[start - 1]):
+            start -= 1
+        options = [(m.group(1).upper(), m.group(2).strip()) for m in map(_PLAIN_OPTION.match, lines[start:end])]
+        head = lines[:start]
+    if not (2 <= len(options) <= 6) or [letter for letter, _ in options] != list("ABCDEF"[: len(options)]):
+        return text, None
+    if any(len(option) > 200 for _, option in options):
+        return text, None
+    head = [line for line in head if not re.fullmatch(r"\s*`{3,}\s*\w*\s*", line)]
+    while head and not head[-1].strip():
+        head.pop()
+    before = head[-1].strip() if head else ""
+    if not before.endswith("?") and not "".join(tail).strip().endswith("?"):
+        return text, None
+    rest = "\n".join(head + ([""] + tail if tail and "".join(tail).strip() else [])).strip()
+    return rest, Choice("", options, "", "")
+
+
+def _inline_options(line: str) -> tuple[str, list[tuple[str, str]]]:
+    """ "Welche stimmt? a) X b) Y c) Z": the question and the options after it, in one line."""
+    found = list(_INLINE_OPTION.finditer(line))
+    question = line[: found[0].start()].strip() if found else ""
+    if len(found) < 2 or not question.endswith("?"):
+        return line, []
+    options = []
+    for i, m in enumerate(found):
+        stop = found[i + 1].start() if i + 1 < len(found) else len(line)
+        options.append((m.group(1).upper(), line[m.end() : stop].strip().rstrip(",;").strip()))
+    return question, options
 
 
 def choice_answer(choice: Choice, letter: str) -> str:
