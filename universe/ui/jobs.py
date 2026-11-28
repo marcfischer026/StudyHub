@@ -17,14 +17,13 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QThreadPool, QTim
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
-    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -36,7 +35,8 @@ from ..services import efficiency, lmstudio, local_llm
 from ..services.jobcontrol import JobControl
 from ..services.system_monitor import Snapshot, SystemMonitor
 from . import icons
-from .efficiency_panel import EfficiencyPanel
+from .efficiency_panel import EfficiencyPanel, Group, section, setting_row
+from .switch import Switch
 from .style import WARNING
 from .workers import Worker
 
@@ -476,70 +476,55 @@ class ActivityPopup(QFrame):
         self.jobs, self.settings = indicator.jobs, indicator.settings
         self.setMinimumWidth(380)
 
-        title = self.title = QLabel("Local AI activity")
+        title = self.title = QLabel("Local AI")
         title.setObjectName("cardTitle")
         self.pause_btn = QPushButton()
         self.pause_btn.clicked.connect(lambda: (indicator.toggle_pause(), self.refresh()))
         self.overview_btn = QPushButton("Overview…")
         self.overview_btn.setToolTip("Everything running, waiting and still open, with controls to change it")
         self.overview_btn.clicked.connect(lambda: (self.close(), indicator.overviewRequested.emit()))
+        title.setObjectName("effHeadline")
+        self.overview_btn.setObjectName("effAdd")
         head = QHBoxLayout()
         head.addWidget(title, 1)
-        head.addWidget(self.overview_btn)
         head.addWidget(self.pause_btn)
 
-        self.compute = QLabel(wordWrap=True)
-        self.compute.setTextFormat(Qt.TextFormat.RichText)
+        self.compute = QVBoxLayout()  # one row per line: name on the left, what it is on the right
+        self.compute.setContentsMargins(0, 0, 0, 0)
+        self.compute.setSpacing(0)
+        self._compute_rows: list[tuple[str, str, str]] = []
         self._open_counts: dict[str, int] | None = None
         self._scan: Worker | None = None
         self._scanned = 0.0
 
-        self.job_label = QLabel(wordWrap=True)
-        self.job_bar = QProgressBar(maximum=100)
+        self.job_label = QLabel(wordWrap=True, objectName="effTitle")
+        self.job_bar = QProgressBar(maximum=100, textVisible=False, objectName="activityBar")
+        self.job_bar.setFixedHeight(6)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(lambda: self.jobs.current and self.jobs.cancel(self.jobs.current))
         job_row = QHBoxLayout()
         job_row.addWidget(self.job_bar, 1)
         job_row.addWidget(self.cancel_btn)
-        self.queue_label = QLabel(wordWrap=True)
-        self.queue_label.setObjectName("muted")
-        self.history = QLabel(wordWrap=True)
-        self.history.setObjectName("muted")
+        self.queue_label = QLabel(wordWrap=True, objectName="effCaption")
+        self.history = QLabel(wordWrap=True, objectName="effCaption")
 
-        lm_title = QLabel("LM Studio models")
-        lm_title.setObjectName("cardTitle")
-        self.unload_all_btn = QPushButton("Unload all")
+        self.unload_all_btn = QPushButton("Unload all", objectName="effAdd")
         self.unload_all_btn.clicked.connect(lambda: (indicator.models.unload_all(), self.refresh()))
-        lm_head = QHBoxLayout()
-        lm_head.addWidget(lm_title, 1)
-        lm_head.addWidget(self.unload_all_btn)
         self.lm_rows = QVBoxLayout()
-        self.lm_rows.setSpacing(4)
-        self.auto_unload = QCheckBox("Unload after")
-        self.auto_unload.setChecked(self.settings.local_llm_unload_after > 0)
-        self.unload_minutes = QSpinBox(minimum=1, maximum=120, suffix=" min without AI work")
-        self.unload_minutes.setValue(max(1, (self.settings.local_llm_unload_after or 300) // 60))
+        self.lm_rows.setContentsMargins(0, 0, 0, 0)
+        self.lm_rows.setSpacing(0)
+        self.auto_unload = Switch(checked=self.settings.local_llm_unload_after > 0)
+        self.unload_minutes = ValueChoice([1, 5, 10, 15, 30, 60], "after {} min", (self.settings.local_llm_unload_after or 300) // 60)
         self.auto_unload.toggled.connect(self._save_unload)
         self.unload_minutes.valueChanged.connect(self._save_unload)
-        unload_row = QHBoxLayout()
-        unload_row.addWidget(self.auto_unload)
-        unload_row.addWidget(self.unload_minutes)
-        unload_row.addStretch()
         self._lm_signature = None
 
-        self.low_battery = QCheckBox("Pause on battery below")
-        self.low_battery.setChecked(self.settings.battery_pause_below > 0)
-        self.threshold = QSpinBox(minimum=5, maximum=95, singleStep=5, suffix=" %")
-        self.threshold.setValue(self.settings.battery_pause_below or 20)
-        self.only_charging = QCheckBox("Only run while charging")
-        self.only_charging.setChecked(self.settings.only_when_charging)
+        self.low_battery = Switch(checked=self.settings.battery_pause_below > 0)
+        self.threshold = ValueChoice([10, 15, 20, 25, 30, 40, 50], "below {} %", self.settings.battery_pause_below or 20)
+        self.only_charging = Switch(checked=self.settings.only_when_charging)
         for widget in (self.low_battery, self.only_charging):
             widget.toggled.connect(self._save_rules)
         self.threshold.valueChanged.connect(self._save_rules)
-        battery_row = QHBoxLayout()
-        battery_row.addWidget(self.low_battery)
-        battery_row.addWidget(self.threshold)
-        battery_row.addStretch()
 
         # Two pages: what runs now, and what may use the battery (efficiency_panel.py).
         self.page_activity = QWidget()
@@ -581,23 +566,60 @@ class ActivityPopup(QFrame):
         for page in self.pages:
             outer.addWidget(page)
 
+        # The Activity page in the same grouped lists as Efficiency: now, models, battery.
+        now = Group()
+        compute_row = QWidget(objectName="effRow")
+        compute_box = QVBoxLayout(compute_row)
+        compute_box.setContentsMargins(12, 4, 12, 4)
+        compute_box.addLayout(self.compute)
+        now.add(compute_row)
+        self.job_row = QWidget(objectName="effRow")
+        job_box = QVBoxLayout(self.job_row)
+        job_box.setContentsMargins(12, 8, 12, 8)
+        job_box.setSpacing(6)
+        job_box.addWidget(self.job_label)
+        bar_row = QHBoxLayout()
+        bar_row.addWidget(self.job_bar, 1)
+        bar_row.addWidget(self.cancel_btn)
+        job_box.addLayout(bar_row)
+        job_box.addWidget(self.queue_label)
+        now.add(self.job_row)
+
+        models = Group()
+        lm_list = QWidget(objectName="effRow")
+        lm_list.setLayout(self.lm_rows)
+        models.add(lm_list)
+        unload_row, line = setting_row("cpu", "#8E8E93", "Unload when idle", "Frees the model's memory after a while without AI work")
+        line.addWidget(self.unload_minutes)
+        line.addWidget(self.auto_unload)
+        models.add(unload_row)
+        models_head = QHBoxLayout()
+        models_head.addWidget(section("LM Studio models"), 1)
+        models_head.addWidget(self.unload_all_btn)
+
+        battery = Group()
+        pause_row, line = setting_row("battery", "#34C759", "Pause on battery", "Background AI work waits while the battery is low")
+        line.addWidget(self.threshold)
+        line.addWidget(self.low_battery)
+        battery.add(pause_row)
+        charging_row, line = setting_row("plug-zap", "#FF9500", "Only while charging", "Transcription and sorting run only on power")
+        line.addWidget(self.only_charging)
+        battery.add(charging_row)
+
+        footer = QHBoxLayout()
+        footer.addWidget(self.history, 1)
+        footer.addWidget(self.overview_btn, 0, Qt.AlignmentFlag.AlignTop)
+
         layout = QVBoxLayout(self.page_activity)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        layout.addWidget(self.compute)
-        layout.addWidget(_rule())
-        layout.addWidget(self.job_label)
-        layout.addLayout(job_row)
-        layout.addWidget(self.queue_label)
-        layout.addWidget(_rule())
-        layout.addLayout(lm_head)
-        layout.addLayout(self.lm_rows)
-        layout.addLayout(unload_row)
-        layout.addWidget(_rule())
-        layout.addLayout(battery_row)
-        layout.addWidget(self.only_charging)
-        layout.addWidget(_rule())
-        layout.addWidget(self.history)
+        layout.setSpacing(6)
+        layout.addWidget(section("Now"))
+        layout.addWidget(now)
+        layout.addLayout(models_head)
+        layout.addWidget(models)
+        layout.addWidget(section("Battery"))
+        layout.addWidget(battery)
+        layout.addLayout(footer)
         self.show_page(indicator.page)
 
     def show_page(self, index: int) -> None:
@@ -616,6 +638,7 @@ class ActivityPopup(QFrame):
         # No setFocus() here: in a full-screen window on macOS it pulls the app forward
         # and switches Spaces. Esc reaches the app-wide filter wherever the focus is.
         QApplication.instance().installEventFilter(self)
+        QTimer.singleShot(0, self._fit)  # fonts and styles settle once shown: measure again then
 
     def hideEvent(self, event) -> None:
         QApplication.instance().removeEventFilter(self)
@@ -632,7 +655,7 @@ class ActivityPopup(QFrame):
             return True
         return False
 
-    def _save_rules(self) -> None:
+    def _save_rules(self, *_args) -> None:
         self.settings.battery_pause_below = self.threshold.value() if self.low_battery.isChecked() else 0
         self.settings.only_when_charging = self.only_charging.isChecked()
         self.threshold.setEnabled(self.low_battery.isChecked())
@@ -640,7 +663,7 @@ class ActivityPopup(QFrame):
         self.indicator._apply_battery_rules()
         self.indicator.refresh()
 
-    def _save_unload(self) -> None:
+    def _save_unload(self, *_args) -> None:
         self.settings.local_llm_unload_after = self.unload_minutes.value() * 60 if self.auto_unload.isChecked() else 0
         self.unload_minutes.setEnabled(self.auto_unload.isChecked())
         self.settings.save()
@@ -665,15 +688,16 @@ class ActivityPopup(QFrame):
             if item.widget():
                 item.widget().deleteLater()
         if instances is None:
-            self.lm_rows.addWidget(_muted("LM Studio is not running (or not reachable)."))
+            self.lm_rows.addWidget(_note("LM Studio is not running."))
             return
         if not instances:
-            self.lm_rows.addWidget(_muted("No model loaded — LM Studio is idle and uses no model memory."))
+            self.lm_rows.addWidget(_note("No model loaded: no memory in use."))
             return
         for inst in instances:
             row = QWidget()
+            row.setObjectName("effRow")
             line = QHBoxLayout(row)
-            line.setContentsMargins(0, 0, 0, 0)
+            line.setContentsMargins(12, 6, 12, 6)
             used = " · used by UniVerse" if inst.instance_id in keeper.used else ""
             if inst.ttl_left is not None:
                 stay = f"auto-unload in {_fmt_time(inst.ttl_left)}"
@@ -682,7 +706,7 @@ class ActivityPopup(QFrame):
             else:
                 stay = f"<span style='color:{WARNING}'>stays loaded (no timer)</span>"
             label = QLabel(f"<b>{inst.name}</b> · {inst.size_gb:.1f} GB{used}<br>{stay}", wordWrap=True)
-            button = QPushButton("Unloading…" if inst.instance_id in keeper.busy_unloading else "Unload")
+            button = QPushButton("Unloading…" if inst.instance_id in keeper.busy_unloading else "Unload", objectName="effAdd")
             button.setEnabled(inst.instance_id not in keeper.busy_unloading)
             button.clicked.connect(lambda _=False, i=inst.instance_id: (keeper.unload(i, reason="unloaded by you"), self.refresh()))
             line.addWidget(label, 1)
@@ -724,16 +748,16 @@ class ActivityPopup(QFrame):
         off = [name for name, on in (("sorting", settings.local_ai), ("PDFs", settings.local_pdf)) if not on]
         if off:
             to = "Claude (MCP)" if settings.local_ai_fallback == "mcp" else "you"
-            rows.append(("Switched off", "", f"{' and '.join(off)} on this Mac — goes to {to}"))
+            rows.append(("Switched off", "", f"{' and '.join(off)} → {to}"))
         if job:
             note = job.control.note if job.control else ""
             since = f" for {_fmt_time(time.monotonic() - job.control.note_since)}" if note and job.control.note_since else ""
             rows.append(("Local AI", f"{job.progress}%", f"{job.title}" + (f" — {note}{since}" if note else "")))
         else:
-            rows.append(("Local AI", "idle", "nothing running"))
+            rows.append(("Local AI", "", "Idle"))
         names = {"transcribe": "Recordings to transcribe", "sort": "Transcripts to sort", "pdf": "PDFs to convert"}
         if counts is None:
-            rows.append(("Open work", "…", "counting"))
+            rows.append(("Open work", "", "Counting…"))
         else:
             from .work_overview import handler
 
@@ -743,11 +767,29 @@ class ActivityPopup(QFrame):
                     continue
                 rows.append((label, str(n), handler(settings, kind)))
             if not any(counts.values()):
-                rows.append(("Open work", "none", "everything is done"))
-        html = "".join(
-            f"<tr><td><b>{a}</b>&nbsp;&nbsp;</td><td align='right'>{b}&nbsp;&nbsp;</td><td>{c}</td></tr>" for a, b, c in rows
-        )
-        self.compute.setText(f"<table cellspacing='2'>{html}</table>")
+                rows.append(("Open work", "", "All done"))
+        # A list like System Settings: the name on the left, what it is on the right, quiet.
+        if rows == self._compute_rows:
+            return
+        self._compute_rows = rows
+        while self.compute.count():
+            item = self.compute.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for name, amount, what in rows:
+            line = QHBoxLayout()
+            line.setContentsMargins(0, 3, 0, 3)
+            value = QLabel(f"{amount} · {what}" if amount else what, objectName="effValueText", wordWrap=True)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            line.addWidget(QLabel(name, objectName="effTitle"))
+            line.addWidget(value, 1)
+            holder = QWidget()
+            holder.setLayout(line)
+            self.compute.addWidget(holder)
+
+    def compute_text(self) -> str:
+        """The rows of the Now list as plain text, e.g. for tests."""
+        return "\n".join(f"{a} {b} {c}" for a, b, c in self._compute_rows)
 
     def refresh(self) -> None:
         self._refresh_models()
@@ -769,13 +811,15 @@ class ActivityPopup(QFrame):
             )
             self.job_bar.setValue(job.progress)
         else:
-            self.job_label.setText("<b>Nothing running.</b> Transcription and sorting start here after a recording.")
+            self.job_label.setText("")
             self.job_bar.setValue(0)
+        self.job_row.setVisible(job is not None or bool(jobs.queue))  # nothing to show while idle: the list above says so
+        if self.job_row.separator is not None:
+            self.job_row.separator.setVisible(self.job_row.isVisible())
         self.job_bar.setVisible(job is not None)
         self.cancel_btn.setVisible(job is not None)
-        self.queue_label.setText(
-            "Waiting: " + ", ".join(j.title for j in jobs.queue) if jobs.queue else "Queue is empty."
-        )
+        self.queue_label.setText("Waiting: " + ", ".join(j.title for j in jobs.queue) if jobs.queue else "")
+        self.queue_label.setVisible(bool(jobs.queue))
 
         done = [
             f"{'✓' if j.status == 'done' else '✗' if j.status == 'failed' else '–'} {j.title} ({_fmt_time(j.elapsed())})"
@@ -800,9 +844,12 @@ class ActivityPopup(QFrame):
             others = 70  # page switch and margins
             self.efficiency_scroll.setFixedHeight(max(120, min(content, room - others)))
         height = self.layout().totalHeightForWidth(width)  # wrapped labels at the real width
-        if height <= 0 or self.efficiency_scroll.isVisibleTo(self):  # no height-for-width (the scroll area has none)
-            self.layout().activate()
+        # No usable height-for-width: the scroll area has none, and a layout not yet settled reports a pixel or so.
+        self.layout().activate()
+        if height < 80 or self.efficiency_scroll.isVisibleTo(self):
             height = self.sizeHint().height()
+        else:  # rich-text tables under-report their height for a width: never less than the plain hint
+            height = max(height, self.sizeHint().height())
         height = min(height, room)
         if (width, height) == (self.width(), self.height()):
             return
@@ -811,6 +858,30 @@ class ActivityPopup(QFrame):
             self.setGeometry(bottom_right.x() - width + 1, bottom_right.y() - height + 1, width, height)
         else:
             self.resize(width, height)
+
+
+def _note(text: str) -> QLabel:
+    label = QLabel(text, wordWrap=True, objectName="effCaption")
+    label.setContentsMargins(12, 8, 12, 8)
+    return label
+
+
+class ValueChoice(QComboBox):
+    """A quiet value picker ("below 20 %") in place of a spin box; value() and valueChanged like one."""
+
+    valueChanged = Signal(int)
+
+    def __init__(self, values: list[int], text: str, current: int):
+        super().__init__(objectName="effValue")
+        if current not in values:
+            values = sorted({*values, current})
+        for value in values:
+            self.addItem(text.format(value), value)
+        self.setCurrentIndex(values.index(current))
+        self.currentIndexChanged.connect(lambda _i: self.valueChanged.emit(self.value()))
+
+    def value(self) -> int:
+        return int(self.currentData())
 
 
 def _muted(text: str) -> QLabel:

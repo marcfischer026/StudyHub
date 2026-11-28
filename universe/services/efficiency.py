@@ -8,9 +8,11 @@ costs (1 light, 2 medium, 3 heavy). The profiles:
 * **Battery saver:** only what costs next to nothing. The heavy local AI work waits or goes to
   Claude through the connector; transcription waits until you start it.
 
+Each mode remembers the student's own changes (``efficiency_profiles``): switch PDF conversion
+off in Max learning once, and Max learning stays without it. Reset brings back the built-in mix.
+
 The automatic saver switches to Battery saver on battery below ``saver_below`` percent and
-remembers what it turned off (``saver_restore``), so plugging in brings it all back. A switch
-the student flips by hand meanwhile is theirs: it is not undone later.
+remembers the mode before (``saver_restore``), so plugging in brings that mode back.
 
 Pure logic on the settings object, no Qt.
 """
@@ -56,29 +58,67 @@ def feature(key: str) -> Feature:
     return next(f for f in FEATURES if f.key == key)
 
 
+def profile_values(settings, name: str) -> dict:
+    """A mode's switches: the built-in ones with the student's own changes on top."""
+    own = (getattr(settings, "efficiency_profiles", None) or {}).get(name) or {}
+    return PROFILES[name] | {k: bool(v) for k, v in own.items() if k in KEYS}
+
+
+def changed_in(settings, name: str) -> list[str]:
+    """The switches the student set differently from the built-in mode, by key."""
+    own = (getattr(settings, "efficiency_profiles", None) or {}).get(name) or {}
+    return [k for k in KEYS if k in own and bool(own[k]) != PROFILES[name][k]]
+
+
 def current_profile(settings) -> str:
-    """The profile the switches match right now, or "custom"."""
+    """The mode the student is in. Settings from before modes were kept: the mode they match,
+    or Max learning with the current switches remembered as its own, so nothing changes."""
+    mode = getattr(settings, "efficiency_mode", "") or ""
+    if mode in PROFILES:
+        return mode
     values = {k: bool(getattr(settings, k, False)) for k in KEYS}
-    for name, wanted in PROFILES.items():
-        # with the camera off, its burst mode does not matter
-        relevant = {k: v for k, v in wanted.items() if not (k == "camera_pulsed" and not wanted["camera_focus"])}
-        if all(values[k] == v for k, v in relevant.items()):
+    for name in PROFILES:
+        if all(values[k] == v for k, v in profile_values(settings, name).items() if not (k == "camera_pulsed" and not values["camera_focus"])):
+            settings.efficiency_mode = name
             return name
-    return "custom"
+    settings.efficiency_mode = "max"
+    _remember(settings, "max", values)
+    return "max"
 
 
-def apply_profile(settings, name: str) -> None:
-    for key, value in PROFILES[name].items():
+def _remember(settings, name: str, values: dict) -> None:
+    profiles = dict(getattr(settings, "efficiency_profiles", None) or {})
+    own = {k: bool(v) for k, v in values.items() if k in KEYS and bool(v) != PROFILES[name][k]}
+    if own:
+        profiles[name] = own
+    else:
+        profiles.pop(name, None)
+    settings.efficiency_profiles = profiles
+
+
+def apply_profile(settings, name: str, by_hand: bool = True) -> None:
+    """Switch to a mode with its own remembered switches."""
+    for key, value in profile_values(settings, name).items():
         setattr(settings, key, value)
-    settings.saver_restore = {}  # a profile picked by hand is the student's own choice
+    settings.efficiency_mode = name
+    if by_hand:
+        settings.saver_restore = {}  # a mode picked by hand is the student's own choice
 
 
 def set_feature(settings, key: str, on: bool) -> None:
-    """A switch flipped by hand: it stays as set, also after the automatic saver lets go."""
+    """A switch flipped by hand: the current mode keeps it that way from now on."""
+    mode = current_profile(settings)
     setattr(settings, key, on)
-    restore = dict(getattr(settings, "saver_restore", {}) or {})
-    restore.pop(key, None)
-    settings.saver_restore = restore
+    _remember(settings, mode, profile_values(settings, mode) | {key: on})
+
+
+def reset_profile(settings, name: str) -> None:
+    """Back to the built-in switches of a mode."""
+    profiles = dict(getattr(settings, "efficiency_profiles", None) or {})
+    profiles.pop(name, None)
+    settings.efficiency_profiles = profiles
+    if current_profile(settings) == name:
+        apply_profile(settings, name, by_hand=False)
 
 
 def energy(settings) -> int:
@@ -95,7 +135,7 @@ def energy(settings) -> int:
 
 
 def auto_saver(settings, battery: int | None, plugged: bool | None) -> str:
-    """Switch to Battery saver on low battery and back when there is power again.
+    """Switch to Battery saver on low battery and back to the mode before when there is power again.
 
     Returns "on" when it just switched to saving, "off" when it just brought things back, "" otherwise."""
     limit = int(getattr(settings, "saver_below", 0) or 0)
@@ -104,17 +144,21 @@ def auto_saver(settings, battery: int | None, plugged: bool | None) -> str:
         return ""
     low = limit > 0 and not plugged and battery < limit
     if low and not restore:
-        saved = {k: bool(getattr(settings, k)) for k in KEYS}
-        if saved == {k: PROFILES["saver"][k] for k in KEYS}:
-            return ""  # already saving: nothing to remember
-        apply_profile(settings, "saver")
-        settings.saver_restore = saved
+        mode = current_profile(settings)
+        if mode == "saver":
+            return ""  # already saving: nothing to bring back later
+        apply_profile(settings, "saver", by_hand=False)
+        settings.saver_restore = {"mode": mode}
         return "on"
     recovered = plugged or limit <= 0 or battery >= limit + RESUME_MARGIN
     if restore and recovered:
-        for key, value in restore.items():
-            if key in KEYS:
-                setattr(settings, key, value)
+        mode = restore.get("mode")
+        if mode in PROFILES:
+            apply_profile(settings, mode, by_hand=False)
+        else:  # written before modes were kept: the switches themselves
+            for key, value in restore.items():
+                if key in KEYS:
+                    setattr(settings, key, value)
         settings.saver_restore = {}
         return "off"
     return ""

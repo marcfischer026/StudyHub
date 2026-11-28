@@ -145,16 +145,30 @@ class FocusTimerCameraTests(unittest.TestCase):
 
 
 class EfficiencyTests(unittest.TestCase):
-    def test_profiles_are_recognised(self):
+    def test_each_mode_keeps_its_own_switches(self):
         s = Settings()
         efficiency.apply_profile(s, "max")
         self.assertEqual(efficiency.current_profile(s), "max")
         self.assertTrue(s.camera_focus and not s.camera_pulsed)
+        efficiency.set_feature(s, "local_pdf", False)  # PDFs off in Max learning, once
+        self.assertEqual(efficiency.current_profile(s), "max", "still the same mode, not a custom mix")
+        self.assertEqual(efficiency.changed_in(s, "max"), ["local_pdf"])
         efficiency.apply_profile(s, "saver")
-        self.assertEqual(efficiency.current_profile(s), "saver")
         self.assertFalse(s.local_ai or s.camera_focus or s.live_check)
-        s.live_check = True
-        self.assertEqual(efficiency.current_profile(s), "custom")
+        efficiency.apply_profile(s, "max")
+        self.assertFalse(s.local_pdf, "Max learning remembers it")
+        self.assertTrue(s.local_ai)
+        efficiency.reset_profile(s, "max")
+        self.assertTrue(s.local_pdf)
+        self.assertEqual(efficiency.changed_in(s, "max"), [])
+
+    def test_settings_from_before_modes_keep_their_switches(self):
+        s = Settings()
+        efficiency.apply_profile(s, "max")
+        s.local_pdf, s.efficiency_mode = False, ""  # an old settings file: no mode yet, one switch off
+        self.assertEqual(efficiency.current_profile(s), "max")
+        self.assertFalse(s.local_pdf)
+        self.assertEqual(efficiency.changed_in(s, "max"), ["local_pdf"])
 
     def test_energy_follows_the_switches(self):
         s = Settings()
@@ -178,16 +192,25 @@ class EfficiencyTests(unittest.TestCase):
         self.assertTrue(s.local_ai and s.camera_focus)
         self.assertFalse(efficiency.saving(s))
 
-    def test_a_switch_flipped_during_the_saver_stays_as_set(self):
+    def test_the_saver_brings_back_the_mode_with_its_own_switches(self):
+        s = Settings(saver_below=30)
+        efficiency.apply_profile(s, "max")
+        efficiency.set_feature(s, "local_pdf", False)
+        efficiency.auto_saver(s, 20, False)
+        self.assertEqual(efficiency.current_profile(s), "saver")
+        efficiency.auto_saver(s, 80, True)
+        self.assertEqual(efficiency.current_profile(s), "max")
+        self.assertTrue(s.local_ai and s.camera_focus)
+        self.assertFalse(s.local_pdf, "the mode's own change survives")
+
+    def test_a_mode_picked_during_the_saver_wins(self):
         s = Settings(saver_below=30)
         efficiency.apply_profile(s, "max")
         efficiency.auto_saver(s, 20, False)
-        efficiency.set_feature(s, "camera_focus", True)  # the student wants the camera anyway
-        efficiency.set_feature(s, "local_ai", False)
-        efficiency.auto_saver(s, 80, True)
-        self.assertTrue(s.camera_focus)
-        self.assertFalse(s.local_ai, "their own choice, not undone")
-        self.assertTrue(s.live_check)
+        efficiency.apply_profile(s, "balanced")
+        self.assertFalse(efficiency.saving(s))
+        self.assertEqual(efficiency.auto_saver(s, 80, True), "")
+        self.assertEqual(efficiency.current_profile(s), "balanced")
 
     def test_no_battery_no_saver(self):
         s = Settings(saver_below=30)

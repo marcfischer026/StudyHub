@@ -95,7 +95,7 @@ class LocalAiSwitchTests(unittest.TestCase):
         popup = indicator.toggle_popup() or indicator.popup
         popup._open_counts = {"sort": 2}
         popup._refresh_compute()
-        text = popup.compute.text()
+        text = popup.compute_text()
         self.assertIn("off", text)
         self.assertIn("Transcripts to sort", text)
         self.assertIn("Claude (MCP)", text)

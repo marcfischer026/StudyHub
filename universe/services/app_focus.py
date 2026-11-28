@@ -143,3 +143,50 @@ def describe(summary: dict) -> str:
     if summary.get("apps"):
         text += " (" + ", ".join(f"{name} {m:g} min" for name, m in summary["apps"]) + ")"
     return text
+
+
+# --- picking apps for the student's own lists -------------------------------------------
+
+APP_FOLDERS = ("/Applications", "/System/Applications", "~/Applications", "/Applications/Utilities", "/System/Applications/Utilities")
+
+
+def running_apps() -> list[tuple[str, str]]:
+    """(name, path) of the apps open right now that have a window in the Dock, by name."""
+    try:
+        from AppKit import NSApplicationActivationPolicyRegular, NSRunningApplication, NSWorkspace
+    except ImportError:
+        return []
+    own = NSRunningApplication.currentApplication().processIdentifier()
+    found = {}
+    for app in NSWorkspace.sharedWorkspace().runningApplications():
+        if app.activationPolicy() != NSApplicationActivationPolicyRegular or app.processIdentifier() == own:
+            continue
+        name = str(app.localizedName() or "")
+        url = app.bundleURL()
+        if name:
+            found[name] = str(url.path()) if url is not None else ""
+    return sorted(found.items(), key=lambda kv: kv[0].casefold())
+
+
+def installed_apps() -> list[tuple[str, str]]:
+    """(name, path) of the apps in the usual folders, by name."""
+    from pathlib import Path
+
+    try:  # the name macOS shows (and reports for the front app), e.g. "Karten" for Maps.app
+        from Foundation import NSFileManager
+
+        def shown(path: Path) -> str:
+            return str(NSFileManager.defaultManager().displayNameAtPath_(str(path))).removesuffix(".app").replace("\xad", "")
+    except ImportError:
+        def shown(path: Path) -> str:
+            return path.stem
+
+    found = {}
+    for folder in APP_FOLDERS:
+        base = Path(folder).expanduser()
+        try:
+            for app in base.glob("*.app"):
+                found.setdefault(shown(app), str(app))
+        except OSError:
+            continue
+    return sorted(found.items(), key=lambda kv: kv[0].casefold())

@@ -351,7 +351,12 @@ def stylesheet(t: Tokens | None = None) -> str:
     QWidget#effRow, QWidget#effRow QLabel {{ background: transparent; }}
     QLabel#effTitle {{ font-size: 13px; color: {t.text}; }}
     QLabel#effImpact {{ font-size: 11px; color: {t.muted}; }}
+    QLabel#effHeadline {{ font-size: 15px; font-weight: 700; color: {t.text}; }}
+    QPushButton#effAdd {{ border: none; background: transparent; color: {t.accent}; padding: 2px 4px; }}
+    QPushButton#effAdd:hover {{ background: {t.hover}; border-radius: {s}px; }}
+    QPushButton#effAdd:disabled {{ color: {t.muted}; }}
     QLabel#effSection {{ font-size: 10px; font-weight: 600; letter-spacing: 0.6px; color: {t.muted}; }}
+    QLabel#effValueText {{ font-size: 13px; color: {t.muted}; }}
     QLabel#effCaption {{ font-size: 11px; color: {t.muted}; }}
     QToolButton#effMode {{
         background: {t.hover}; border: 2px solid transparent; border-radius: {l}px;
@@ -359,6 +364,10 @@ def stylesheet(t: Tokens | None = None) -> str:
     }}
     QToolButton#effMode:hover:!checked {{ border: 2px solid {t.border}; }}
     QToolButton#effMode:checked {{ background: {t.card}; border: 2px solid {t.accent}; color: {t.accent}; font-weight: 600; }}
+    QToolButton#effAdd {{ border: none; background: transparent; color: {t.accent}; padding: 4px 2px; }}
+    QToolButton#effAdd::menu-indicator {{ image: none; width: 0px; }}
+    QToolButton#effRemove {{ border: none; background: transparent; padding: 2px; border-radius: {s}px; }}
+    QToolButton#effRemove:hover {{ background: {t.hover}; }}
     QComboBox#effValue {{ border: none; background: transparent; color: {t.muted}; padding: 0 4px; }}
     QComboBox#effValue:hover {{ background: {t.hover}; border-radius: {s}px; }}
     QComboBox#effValue::drop-down {{ border: none; width: 0px; }}

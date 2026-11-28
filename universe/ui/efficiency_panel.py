@@ -8,16 +8,16 @@ lists) only appear while it is on. Changes apply at once and are saved.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPixmap
+from PySide6.QtCore import QFileInfo, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
+    QFileIconProvider,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
+    QMenu,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -25,8 +25,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import Settings
-from ..services import camera_attention, efficiency
+from ..services import app_focus, camera_attention, efficiency
 from . import icons
+from .style import tokens
 from .switch import Switch
 
 # key: (short name, symbol, tile colour), the tiles in the system colours of macOS
@@ -45,7 +46,6 @@ MODE_CAPTIONS = {
     "max": "Everything on, the camera watching continuously. Best while plugged in.",
     "balanced": "Everything on, the camera in short bursts.",
     "saver": "Only what costs next to nothing. Heavy AI work waits or goes to Claude.",
-    "custom": "Your own mix.",
 }
 SAVER_LIMITS = (10, 20, 30, 40, 50)
 MODE_SYMBOLS = {"max": "graduation-cap", "balanced": "scale", "saver": "battery"}
@@ -91,6 +91,23 @@ class Group(QFrame):
         self.box.addWidget(row)
 
 
+def setting_row(symbol: str, colour: str, title: str, tip: str = "") -> tuple[QWidget, QHBoxLayout]:
+    """A list row: symbol tile, name, then whatever the caller adds on the right."""
+    row = QWidget(objectName="effRow")
+    row.separator = None
+    line = QHBoxLayout(row)
+    line.setContentsMargins(10, 6, 10, 6)
+    line.setSpacing(10)
+    icon = QLabel()
+    icon.setPixmap(tile(symbol, colour))
+    icon.setFixedSize(QSize(22, 22))
+    line.addWidget(icon)
+    line.addWidget(QLabel(title, objectName="effTitle"), 1)
+    if tip:
+        row.setToolTip(tip)
+    return row, line
+
+
 def section(text: str) -> QLabel:
     label = QLabel(text.upper(), objectName="effSection")
     label.setContentsMargins(12, 6, 0, 2)
@@ -106,7 +123,7 @@ class EfficiencyPanel(QWidget):
         self.switches: dict[str, Switch] = {}
 
         # --- mode: three cards with a symbol, the chosen one outlined -----------------
-        self.modes = QButtonGroup(self, exclusive=False)  # nothing lit for a custom mix
+        self.modes = QButtonGroup(self, exclusive=True)  # always one mode; each keeps its own switches
         track = QWidget()
         inner = QHBoxLayout(track)
         inner.setContentsMargins(0, 0, 0, 0)
@@ -126,6 +143,8 @@ class EfficiencyPanel(QWidget):
             self._mode_buttons[key] = button
         self.caption = QLabel(wordWrap=True, objectName="effCaption")
         self.caption.setContentsMargins(4, 0, 4, 0)
+        self.caption.setTextFormat(Qt.TextFormat.RichText)
+        self.caption.linkActivated.connect(self._reset_mode)
 
         # --- while you learn ---------------------------------------------------------
         learning = Group()
@@ -215,24 +234,97 @@ class EfficiencyPanel(QWidget):
         return row
 
     def _app_lists_row(self) -> QWidget:
-        """Own lists, comma-separated: apps that are for learning and apps that distract."""
+        """The student's own apps: each with Learning or Distracting, and an Add app menu to pick from."""
         row = QWidget(objectName="effRow")
         row.separator = None
-        grid = QGridLayout(row)
-        grid.setContentsMargins(42, 4, 10, 8)
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(4)
-        self.learning_apps = QLineEdit(objectName="searchField", placeholderText="e.g. Safari")
-        self.distracting_apps = QLineEdit(objectName="searchField", placeholderText="e.g. Mail")
-        self.learning_apps.setToolTip("Apps you learn with, beyond PDF readers, notes and calculators. Comma-separated.")
-        self.distracting_apps.setToolTip("Apps that pull you away, beyond messengers, social media and games. Comma-separated.")
-        for index, (label, field, key) in enumerate(
-            (("Learning", self.learning_apps, "learning_apps"), ("Distracting", self.distracting_apps, "distracting_apps"))
-        ):
-            field.editingFinished.connect(lambda f=field, k=key: self._save_apps(f, k))
-            grid.addWidget(QLabel(label, objectName="effImpact"), index, 0)
-            grid.addWidget(field, index, 1)
+        self.app_box = QVBoxLayout(row)
+        self.app_box.setContentsMargins(42, 2, 10, 8)
+        self.app_box.setSpacing(2)
+        self.app_rows = QVBoxLayout()
+        self.app_rows.setSpacing(2)
+        self.add_app = QToolButton(objectName="effAdd", text="Add app")
+        self.add_app.setIcon(icons.icon("plus", icons.ACCENT))
+        self.add_app.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.add_app.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.add_app.setToolTip("Say which apps you learn with and which pull you away. Messengers, social media and games\n"
+                                "already count as distracting; PDF readers, notes and calculators as learning.")
+        self.app_menu = QMenu(self.add_app)
+        self.app_menu.aboutToShow.connect(self._fill_app_menu)
+        self.add_app.setMenu(self.app_menu)
+        self.app_box.addLayout(self.app_rows)
+        self.app_box.addWidget(self.add_app, 0, Qt.AlignmentFlag.AlignLeft)
+        self._icon_provider = QFileIconProvider()
+        self._app_paths: dict[str, str] = {}
         return row
+
+    def _app_icon(self, name: str):
+        path = self._app_paths.get(name)
+        if path is None:
+            path = dict(app_focus.installed_apps() + app_focus.running_apps()).get(name, "")
+            self._app_paths[name] = path
+        return self._icon_provider.icon(QFileInfo(path)) if path else icons.icon("app-window")
+
+    def _fill_app_menu(self) -> None:
+        """Open apps first, then everything installed; apps already on a list are left out."""
+        menu = self.app_menu
+        menu.clear()
+        listed = {a.casefold() for a in self.settings.learning_apps + self.settings.distracting_apps}
+        running = [(n, p) for n, p in app_focus.running_apps() if n.casefold() not in listed]
+        installed = [(n, p) for n, p in app_focus.installed_apps() if n.casefold() not in listed]
+        for name, path in running + installed:
+            self._app_paths.setdefault(name, path)
+        if running:
+            menu.addSection("Open now")
+            for name, path in running:
+                menu.addAction(self._icon_provider.icon(QFileInfo(path)) if path else QIcon(), name, lambda n=name: self._add_app(n))
+        if installed:
+            more = menu.addMenu("All apps")
+            for name, path in installed:
+                more.addAction(self._icon_provider.icon(QFileInfo(path)), name, lambda n=name: self._add_app(n))
+
+    def _add_app(self, name: str) -> None:
+        """A new app goes on the list it doesn't count as yet: a built-in learning app becomes distracting and the other way round."""
+        built_in = app_focus.kind(name, False)
+        self._set_app(name, "distracting" if built_in == "learning" else "learning")
+
+    def _set_app(self, name: str, kind: str) -> None:
+        folded = name.casefold()
+        learning = [a for a in self.settings.learning_apps if a.casefold() != folded]
+        distracting = [a for a in self.settings.distracting_apps if a.casefold() != folded]
+        if kind == "learning":
+            learning.append(name)
+        elif kind == "distracting":
+            distracting.append(name)
+        self.settings.learning_apps, self.settings.distracting_apps = learning, distracting
+        self._saved()
+
+    def _fill_app_rows(self) -> None:
+        while self.app_rows.count():
+            item = self.app_rows.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        apps = [(a, "learning") for a in self.settings.learning_apps] + [(a, "distracting") for a in self.settings.distracting_apps]
+        for name, kind in sorted(apps, key=lambda x: x[0].casefold()):
+            line = QWidget()
+            box = QHBoxLayout(line)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(8)
+            icon = QLabel()
+            icon.setPixmap(self._app_icon(name).pixmap(18, 18))
+            choice = QComboBox(objectName="effValue")
+            choice.addItem("Learning", "learning")
+            choice.addItem("Distracting", "distracting")
+            choice.setCurrentIndex(0 if kind == "learning" else 1)
+            choice.currentIndexChanged.connect(lambda _i, n=name, c=choice: self._set_app(n, c.currentData()))
+            remove = QToolButton(objectName="effRemove")
+            remove.setIcon(icons.icon("x"))
+            remove.setToolTip(f"Remove {name}: it counts as usual again")
+            remove.clicked.connect(lambda _=False, n=name: self._set_app(n, ""))
+            box.addWidget(icon)
+            box.addWidget(QLabel(name, objectName="effTitle"), 1)
+            box.addWidget(choice)
+            box.addWidget(remove)
+            self.app_rows.addWidget(line)
 
     def _saver_row(self) -> QWidget:
         row, line = self._base_row("battery", "#34C759", "Battery saver by itself",
@@ -267,13 +359,8 @@ class EfficiencyPanel(QWidget):
         self.settings.saver_below = value
         self._saved()
 
-    def _save_apps(self, field: QLineEdit, key: str) -> None:
-        names = [name.strip() for name in field.text().split(",") if name.strip()]
-        if names == list(getattr(self.settings, key)):
-            return
-        setattr(self.settings, key, names)
-        other = "distracting_apps" if key == "learning_apps" else "learning_apps"  # one app, one list
-        setattr(self.settings, other, [a for a in getattr(self.settings, other) if a.casefold() not in {n.casefold() for n in names}])
+    def _reset_mode(self, _link: str = "") -> None:
+        efficiency.reset_profile(self.settings, efficiency.current_profile(self.settings))
         self._saved()
 
     def _saved(self) -> None:
@@ -299,16 +386,22 @@ class EfficiencyPanel(QWidget):
             if row.separator is not None:
                 row.separator.setVisible(bool(on))
         self.camera_buttons.button(1 if s.camera_pulsed else 0).setChecked(True)
-        for field, key in ((self.learning_apps, "learning_apps"), (self.distracting_apps, "distracting_apps")):
-            if not field.hasFocus():
-                field.setText(", ".join(getattr(s, key)))
+        signature = (tuple(s.learning_apps), tuple(s.distracting_apps))
+        if signature != getattr(self, "_apps_shown", None):
+            self._apps_shown = signature
+            self._fill_app_rows()
 
         mode = efficiency.current_profile(s)
         for key, button in self._mode_buttons.items():
             button.setChecked(key == mode)
         load = efficiency.energy(s)
         impact = "high" if load >= 70 else "medium" if load >= 35 else "low"
-        self.caption.setText(f"{MODE_CAPTIONS[mode]} Battery impact: {impact}.")
+        changed = efficiency.changed_in(s, mode)
+        own = ""
+        if changed:
+            words = ", ".join(f"{ROWS[k][0] if k in ROWS else 'camera in bursts'} {'on' if getattr(s, k) else 'off'}" for k in changed)
+            own = f"<br>Your changes: {words} · <a href='reset' style='color:{tokens().accent}'>Reset</a>"
+        self.caption.setText(f"{MODE_CAPTIONS[mode]} Battery impact: {impact}.{own}")
 
         self.saver_switch.blockSignals(True)
         self.saver_limit.blockSignals(True)

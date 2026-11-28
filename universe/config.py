@@ -97,6 +97,8 @@ class Settings:
     learning_apps: list = field(default_factory=list)  # apps the student marked as learning apps, beyond the built-in ones
     distracting_apps: list = field(default_factory=list)  # apps the student marked as distracting
     attention_perclos: float = 0.06  # the student's usual share of closed eyes, learned from calm focus blocks
+    efficiency_mode: str = ""  # Efficiency menu: "max", "balanced" or "saver"; "" = not chosen yet (efficiency.current_profile)
+    efficiency_profiles: dict = field(default_factory=dict)  # each mode's switches the student set differently from the built-in mix
     saver_below: int = 0  # Efficiency: on battery below this percent switch to Battery saver by itself; 0 = never
     saver_restore: dict = field(default_factory=dict)  # what the automatic Battery saver switched off, to bring it back
     tutor_spelling: bool = True  # Tutor tab: underline misspelled words in the answer field, suggestion on hover; never changes them (services/spelling.py)
