@@ -90,6 +90,7 @@ class Settings:
     whisper_model: str = ""  # "" = best installed model; else a file in models_dir() or an absolute path
     whisper_language: str = "auto"  # default; each subject can override it
     tutor_language: str = "auto"  # "auto" (the material's language), "de" or "en"
+    focus_minutes: int = 25  # Tutor tab: learned length of a focus block before a break (services/focus_timer.py)
     whisper_threads: int = 8
     sample_rate: int = 16_000  # whisper.cpp expects 16 kHz mono
     input_device: str = ""  # microphone name; "" = system default

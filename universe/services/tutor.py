@@ -300,11 +300,83 @@ def log_turn(subject: Subject, chat_id: str, mode: str, topic: str, turn: Turn) 
         "auto": turn.auto,
         "text": turn.text,
         "sources": [f"[{n}] {_label(turn.sources[n - 1])}" for n in turn.cited()],
+        # Enough to draw the chat again after a restart: the passages behind its links, its marks.
+        "hits": [{"lecture": h.lecture, "source": h.source, "ref": h.ref, "text": h.text, "score": float(getattr(h, "score", 0.0))} for h in turn.sources],
+        "german": turn.german,
+        "step_done": turn.step_done,
     }
     path = log_path(subject)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def log_pick(subject: Subject, chat_id: str, index: int, letter: str) -> None:
+    """The option the student clicked in turn ``index``: added later, so the choice stays answered after a restart."""
+    path = log_path(subject)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"chat": chat_id, "pick": index, "letter": letter}) + "\n")
+
+
+@dataclass
+class SavedChat:
+    chat_id: str
+    mode: str
+    topic: str
+    turns: list[Turn]
+
+
+def last_chat(subject: Subject) -> SavedChat | None:
+    """The newest chat of the subject as it was left, so closing the app loses nothing."""
+    try:
+        lines = log_path(subject).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and record.get("chat"):
+            records.append(record)
+    if not records:
+        return None
+    chat_id = str(records[-1]["chat"])
+    mine = [r for r in records if r.get("chat") == chat_id]
+    turns: list[Turn] = []
+    picks: dict[int, str] = {}
+    mode, topic = "explain", ""
+    for record in mine:
+        if "pick" in record:
+            picks[int(record["pick"])] = str(record.get("letter", ""))
+            continue
+        if record.get("role") not in ("user", "assistant") or not record.get("text"):
+            continue
+        mode, topic = str(record.get("mode") or mode), str(record.get("topic") or "")
+        turns.append(Turn(
+            str(record["role"]), str(record["text"]), _hits(record.get("hits")), auto=bool(record.get("auto")),
+            german=str(record.get("german", "")), step_done=bool(record.get("step_done")),
+        ))
+    for index, letter in picks.items():
+        if 0 <= index < len(turns):
+            turns[index].picked = letter
+    return SavedChat(chat_id, mode, topic, turns) if turns else None
+
+
+def _hits(raw) -> list[Hit]:
+    if not raw:
+        return []
+    from .vector_index import Hit  # only when a chat comes back: lancedb is heavy
+
+    hits = []
+    for item in raw:
+        try:
+            hits.append(Hit(str(item["lecture"]), str(item["source"]), str(item["ref"]), str(item["text"]), float(item.get("score", 0.0))))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return hits
 
 
 def read_log(subject: Subject) -> list[dict]:

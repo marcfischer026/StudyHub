@@ -13,15 +13,16 @@ from __future__ import annotations
 
 import html
 import re
+import time
 from datetime import datetime
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QVBoxLayout
 from shiboken6 import isValid
 
 from ..config import Settings
-from ..services import learning_path, tutor
+from ..services import focus_timer, learning_path, tutor
 from ..services.learning_path import LearningPath
 from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
@@ -70,6 +71,8 @@ class TutorPanel(ScopedPanel):
         self.podcast_btn.setToolTip("Coming soon: turn a topic into a short audio episode to listen to on the go.")
 
         self.progress = self._build_progress()
+        self.timer = focus_timer.FocusTimer(focus_minutes=getattr(self.settings, "focus_minutes", focus_timer.FOCUS_START))
+        self.focus = self._build_focus()
         self.mode.currentIndexChanged.connect(self._show_saved_path)
         self.topic.currentTextChanged.connect(self._show_saved_path)
 
@@ -101,6 +104,7 @@ class TutorPanel(ScopedPanel):
         ask.addWidget(self.send_btn)
         layout.addLayout(setup)
         layout.addWidget(button_row(self.start_btn, self.new_btn, self.podcast_btn))
+        layout.addWidget(self.focus)
         layout.addWidget(self.progress)
         layout.addWidget(self.browser, 1)
         layout.addLayout(ask)
@@ -131,7 +135,7 @@ class TutorPanel(ScopedPanel):
     def set_scope(self, subject: Subject | None, lecture: Lecture | None) -> None:
         if not same_subject(subject, self.subject):
             self.subject = subject
-            self.new_chat()
+            self.resume_chat()
         super().set_scope(subject, lecture)
 
     def refresh(self) -> None:
@@ -164,6 +168,25 @@ class TutorPanel(ScopedPanel):
         self._render()
         self._set_busy(False)
         self._show_saved_path()
+
+    def resume_chat(self) -> None:
+        """The subject's last chat as it was left: closing the app loses nothing. "New chat" starts fresh."""
+        saved = tutor.last_chat(self.subject) if self.subject is not None else None
+        if saved is None:
+            self.new_chat()
+            return
+        self.new_chat()
+        self.history, self.chat_id = saved.turns, saved.chat_id
+        for box, value in ((self.mode, saved.mode),):
+            index = box.findData(value)
+            if index >= 0:
+                box.setCurrentIndex(index)
+        self.topic.setCurrentText(saved.topic or WHOLE_COURSE)
+        self.path = learning_path.load(self.subject, saved.topic) if saved.mode == "zero" else None
+        self._render()
+        self.browser.verticalScrollBar().setValue(self.browser.verticalScrollBar().maximum())
+        self._render_progress()
+        self.hint.setText("Your last chat is back. New chat starts a fresh one.")
 
     def start(self) -> None:
         """A fresh chat that opens with the chosen way of learning; from zero, on a learning path."""
@@ -235,6 +258,7 @@ class TutorPanel(ScopedPanel):
         text = self.input.text().strip()
         if text and not self.busy and self.subject is not None:
             self.input.clear()
+            self._learning()
             self._ask(text)
 
     def _ask(self, text: str, auto: bool = False, german: str = "") -> None:
@@ -262,6 +286,9 @@ class TutorPanel(ScopedPanel):
                 # The tutor only suggests that the step is learned; the student decides when to move on,
                 # so nothing is closed behind their back. A STEP DONE right after the app's own turn counts for nothing.
                 answered = bool(self.history) and not self.history[-1].auto  # the student said something
+                verdict = _verdict(tutor.parse_choice(answer.text)[0]) if answered else ""
+                if verdict:
+                    self.timer.answer(verdict == "right")
                 if not answered or self.path is None or self.path.finished:
                     answer.step_done = False
                 self.history.append(answer)
@@ -440,7 +467,105 @@ class TutorPanel(ScopedPanel):
         if choice is None or turn.picked or (letter != "?" and not choice.option(letter)):
             return
         turn.picked = letter
+        try:
+            tutor.log_pick(self.subject, self.chat_id, index, letter)
+        except OSError as exc:
+            self.status.emit(f"Could not save the tutor chat: {exc}")
+        self._learning()
         self._ask(tutor.choice_answer(choice, letter))
+
+    # --- breaks -----------------------------------------------------------------
+
+    def _build_focus(self) -> QFrame:
+        box = QFrame(objectName="tutorFocus")
+        self.focus_label = QLabel(wordWrap=True)
+        self.focus_label.setTextFormat(Qt.RichText)
+        self.break_btn = QPushButton("Take a break")
+        self.break_btn.setToolTip("Start the break now")
+        self.break_btn.clicked.connect(self.take_break)
+        self.snooze_btn = QPushButton(f"{focus_timer.SNOOZE} more minutes")
+        self.snooze_btn.clicked.connect(self.snooze_break)
+        self.back_btn = QPushButton("I'm back", objectName="primaryButton")
+        self.back_btn.setToolTip("Go on learning; the tutor first asks one question about what came before")
+        self.back_btn.clicked.connect(self.back_from_break)
+        row = QHBoxLayout(box)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.addWidget(self.focus_label, 1)
+        for button in (self.break_btn, self.snooze_btn, self.back_btn):
+            row.addWidget(button)
+        self._clock = QTimer(self, timeout=self._tick)
+        box.setVisible(False)
+        return box
+
+    def _learning(self) -> None:
+        """The student wrote something: the focus clock runs."""
+        self.timer.activity(time.monotonic())
+        self._tick()
+
+    def _tick(self) -> None:
+        before = self.timer.state
+        state = self.timer.tick(time.monotonic())
+        if state != before and state in ("due", "back"):
+            self.status.emit("Time for a short break." if state == "due" else "Break is over: back to the tutor.")
+            QApplication.beep()
+        self._render_focus()
+
+    def _render_focus(self) -> None:
+        t, now = self.timer, time.monotonic()
+        state = t.state
+        self.focus.setVisible(state != "idle")
+        self.break_btn.setVisible(state in ("focus", "due"))
+        self.snooze_btn.setVisible(state == "due")
+        self.back_btn.setVisible(state in ("break", "back"))
+        # A light clock: once a second only while a break counts down, otherwise twice a minute.
+        interval = 1000 if state == "break" else 30_000
+        if state == "idle":
+            self._clock.stop()
+        elif not self._clock.isActive() or self._clock.interval() != interval:
+            self._clock.start(interval)
+        c = self._colors()
+        if state == "focus":
+            minutes = (t.left(now) + 59) // 60
+            text = f"⏱ Focus block {t.blocks + 1} · break in {minutes} min"
+            self.focus_label.setText(f"<span style='color:{c['muted']}'>{text}</span>")
+        elif state == "due":
+            why = (
+                "Your answers are getting less sure: a short break now helps more than going on."
+                if t.reason == "tired"
+                else f"{t.focus_minutes + t.extra} minutes of focus done."
+            )
+            length = focus_timer.LONG_BREAK if (t.blocks + 1) % focus_timer.BLOCKS_PER_LONG == 0 else focus_timer.SHORT_BREAK
+            self.break_btn.setText(f"Take a {length}-min break")
+            self.focus_label.setText(f"<b>Time for a break.</b> {why}")
+        elif state == "break":
+            left = t.left(now)
+            tip = focus_timer.TIPS[t.blocks % len(focus_timer.TIPS)]
+            self.focus_label.setText(f"<b>Break · {left // 60}:{left % 60:02d}</b> &nbsp;{tip}")
+        elif state == "back":
+            self.focus_label.setText("<b>Break is over.</b> One question about what came before, then on.")
+
+    def take_break(self) -> None:
+        self.timer.take_break(time.monotonic())
+        self._remember_focus()
+        self._render_focus()
+
+    def snooze_break(self) -> None:
+        self.timer.snooze(time.monotonic())
+        self._render_focus()
+
+    def back_from_break(self) -> None:
+        self.timer.back(time.monotonic())
+        self._render_focus()
+        if self.history and not self.busy and self.subject is not None:
+            self._ask(focus_timer.recall_prompt(False), auto=True, german=focus_timer.recall_prompt(True))
+
+    def _remember_focus(self) -> None:
+        if self.settings.focus_minutes != self.timer.focus_minutes:
+            self.settings.focus_minutes = self.timer.focus_minutes
+            try:
+                self.settings.save()
+            except OSError as exc:
+                self.status.emit(f"Could not save the break rhythm: {exc}")
 
     # --- learning path --------------------------------------------------------
 

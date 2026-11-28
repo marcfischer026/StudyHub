@@ -106,6 +106,44 @@ class ChatTabTests(unittest.TestCase):
         self.assertIn("woher das Kapital kommt", page)  # the why, once answered
         self.assertNotIn("(wrong; right is", self.panel.browser.toPlainText())  # the hint is for the tutor only
 
+    def test_the_last_chat_comes_back_after_a_restart(self):
+        from universe.services.vector_index import Hit
+
+        hit = Hit("L1", "slides", "Bilanz.pdf p.3", "Aktiva und Passiva", 0.9)
+        with mock.patch.object(tutor, "reply", side_effect=[tutor.Turn("assistant", CHOICE, [hit]), tutor.Turn("assistant", "Genau!")]):
+            self.panel.input.setText("Erklär mir die Bilanz")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            self.panel.open_link(QUrl("choice:1:B"))
+            wait_until(lambda: not self.panel.busy)
+        again = TutorPanel(settings=Settings())  # the app was closed and opened again
+        self.addCleanup(again.close)
+        again.set_scope(self.subject, None)
+        self.assertEqual([t.text for t in again.history], [t.text for t in self.panel.history])
+        self.assertEqual(again.chat_id, self.panel.chat_id)
+        self.assertEqual(again.history[1].picked, "B")
+        self.assertEqual(again.history[1].sources[0].ref, "Bilanz.pdf p.3")
+        self.assertIn("src:1:1", again.browser.toHtml())
+        self.assertNotIn("choice:1:", again.browser.toHtml())  # still answered
+        again.new_chat()
+        self.assertEqual(again.history, [])
+
+    def test_the_break_bar_runs_while_learning(self):
+        self.assertFalse(self.panel.focus.isVisibleTo(self.panel), "nothing before the first message")
+        with self.ask("Was weißt du schon?", "Kurze Frage: was zeigt die Passivseite?"):
+            self.panel.input.setText("Hallo")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            self.assertTrue(self.panel.focus.isVisibleTo(self.panel))
+            self.assertIn("break in 25 min", self.panel.focus_label.text())
+            self.panel.take_break()
+            self.assertIn("Break · 5:00", self.panel.focus_label.text())
+            self.assertTrue(self.panel.back_btn.isVisibleTo(self.panel))
+            self.panel.back_from_break()
+            wait_until(lambda: not self.panel.busy)
+        self.assertTrue(self.panel.history[-2].auto)
+        self.assertIn("back from the break", self.panel.history[-2].text)
+
     def test_a_light_dark_switch_draws_the_chat_in_the_new_colours(self):
         with self.ask(CHOICE):
             self.panel.input.setText("Erklär mir die Bilanz")
