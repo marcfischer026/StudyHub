@@ -306,6 +306,7 @@ class TutorPanel(ScopedPanel):
                 self.history.append(answer)
                 self._log(answer)
                 self._set_busy(False)
+                self._tick()  # a break that came due while the tutor thought goes under this reply
                 self._render()
 
         def failed(message: str) -> None:
@@ -491,6 +492,8 @@ class TutorPanel(ScopedPanel):
             inner.append(self._choice_html(index, turn, choice, c))
         if turn.step_done:
             inner.append(self._done_html(index, c))
+        if self._break_offered(index):
+            inner.append(self._break_html(c))
         if turn.sources:
             links = " · ".join(
                 f"<a href='src:{index}:{n}' style='color:{c['muted']}'>[{n}] {html.escape(turn.sources[n - 1].ref or turn.sources[n - 1].source)}</a>" for n in turn.cited()
@@ -514,6 +517,29 @@ class TutorPanel(ScopedPanel):
             f"<a href='next:' style='color:{c['accent']}'><b>{go}</b></a>"
             f" &nbsp;<span style='color:{c['muted']}'>· or keep asking about this step</span></p>"
         )
+
+    def _break_offered(self, index: int) -> bool:
+        """A due break is suggested only under the newest reply, after everything the tutor said:
+        it never cuts into a question the student is answering."""
+        return self.timer.state == "due" and not self.busy and index == len(self.history) - 1
+
+    def _break_html(self, c: dict) -> str:
+        t = self.timer
+        why = (
+            "Your answers are getting less sure: a short break now helps more than going on."
+            if t.reason == "tired"
+            else f"{t.focus_minutes + t.extra} minutes of focus done."
+        )
+        return (
+            f"<p style='margin-top: 8px'><b>⏱ Time for a break.</b> <span style='color:{c['muted']}'>{why} "
+            "Answer first if you like, then:</span><br>"
+            f"<a href='break:take' style='color:{c['accent']}'><b>Take a {self._break_length()}-min break</b></a>"
+            f" &nbsp;·&nbsp; <a href='break:snooze' style='color:{c['muted']}'>{focus_timer.SNOOZE} more minutes</a></p>"
+        )
+
+    def _break_length(self) -> int:
+        t = self.timer
+        return focus_timer.LONG_BREAK if (t.blocks + 1) % focus_timer.BLOCKS_PER_LONG == 0 else focus_timer.SHORT_BREAK
 
     def _choice_html(self, index: int, turn: tutor.Turn, choice: tutor.Choice, c: dict) -> str:
         picked = self._picked(index)
@@ -590,8 +616,10 @@ class TutorPanel(ScopedPanel):
     def _tick(self) -> None:
         before = self.timer.state
         state = self.timer.tick(time.monotonic())
-        if state != before and state in ("due", "back"):
-            self.status.emit("Time for a short break." if state == "due" else "Break is over: back to the tutor.")
+        # A due break makes no noise and waits for the end of the next reply (see _break_offered),
+        # so it never interrupts the student mid-answer. Only the end of a break calls them back.
+        if state != before and state == "back":
+            self.status.emit("Break is over: back to the tutor.")
             QApplication.beep()
         self._render_focus()
 
@@ -599,8 +627,8 @@ class TutorPanel(ScopedPanel):
         t, now = self.timer, time.monotonic()
         state = t.state
         self.focus.setVisible(state != "idle")
-        self.break_btn.setVisible(state in ("focus", "due"))
-        self.snooze_btn.setVisible(state == "due")
+        self.break_btn.setVisible(state == "focus")
+        self.snooze_btn.setVisible(False)  # a due break is offered at the end of the tutor's reply
         self.back_btn.setVisible(state in ("break", "back"))
         # A light clock: once a second only while a break counts down, otherwise twice a minute.
         interval = 1000 if state == "break" else 30_000
@@ -614,14 +642,7 @@ class TutorPanel(ScopedPanel):
             text = f"⏱ Focus block {t.blocks + 1} · break in {minutes} min"
             self.focus_label.setText(f"<span style='color:{c['muted']}'>{text}</span>")
         elif state == "due":
-            why = (
-                "Your answers are getting less sure: a short break now helps more than going on."
-                if t.reason == "tired"
-                else f"{t.focus_minutes + t.extra} minutes of focus done."
-            )
-            length = focus_timer.LONG_BREAK if (t.blocks + 1) % focus_timer.BLOCKS_PER_LONG == 0 else focus_timer.SHORT_BREAK
-            self.break_btn.setText(f"Take a {length}-min break")
-            self.focus_label.setText(f"<b>Time for a break.</b> {why}")
+            self.focus_label.setText(f"<span style='color:{c['muted']}'>⏱ Focus block {t.blocks + 1} · a break is suggested at the end of the tutor's reply</span>")
         elif state == "break":
             left = t.left(now)
             tip = focus_timer.TIPS[t.blocks % len(focus_timer.TIPS)]
@@ -633,10 +654,12 @@ class TutorPanel(ScopedPanel):
         self.timer.take_break(time.monotonic())
         self._remember_focus()
         self._render_focus()
+        self._render_in_place()
 
     def snooze_break(self) -> None:
         self.timer.snooze(time.monotonic())
         self._render_focus()
+        self._render_in_place()
 
     def back_from_break(self) -> None:
         self.timer.back(time.monotonic())
@@ -769,6 +792,12 @@ class TutorPanel(ScopedPanel):
             return
         if kind == "mode":
             self.start_mode(rest)
+            return
+        if kind == "break":
+            if rest == "take":
+                self.take_break()
+            elif rest == "snooze":
+                self.snooze_break()
             return
         if kind == "choice":
             turn, _, letter = rest.partition(":")

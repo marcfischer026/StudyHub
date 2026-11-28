@@ -148,6 +148,26 @@ class ChatTabTests(unittest.TestCase):
         self.assertTrue(self.panel.history[-2].auto)
         self.assertIn("back from the break", self.panel.history[-2].text)
 
+    def test_a_due_break_waits_for_the_end_of_the_next_reply(self):
+        with self.ask("Kurze Frage: was zeigt die Passivseite?", "Richtig! Nächste Frage: was ist Eigenkapital?"):
+            self.panel.input.setText("Hallo")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            self.panel.timer.started -= 26 * 60  # the block is over while the student answers
+            self.panel._tick()
+            self.assertEqual(self.panel.timer.state, "due")
+            self.assertNotIn("break:take", self.panel.browser.toHtml(), "nothing cuts into the answer")
+            self.assertFalse(self.panel.snooze_btn.isVisibleTo(self.panel))
+            self.panel.input.setText("Die Herkunft des Kapitals")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy)
+            page = self.panel.browser.toHtml()
+            self.assertIn("break:take", page)
+            self.assertGreater(page.index("break:take"), page.index("Eigenkapital"), "after the tutor's question")
+            self.panel.open_link(QUrl("break:take"))
+        self.assertEqual(self.panel.timer.state, "break")
+        self.assertNotIn("break:take", self.panel.browser.toHtml())
+
     def test_a_light_dark_switch_draws_the_chat_in_the_new_colours(self):
         with self.ask(CHOICE):
             self.panel.input.setText("Erklär mir die Bilanz")
