@@ -290,6 +290,30 @@ class ActivityPopupTests(unittest.TestCase):
         popup.close()
         window.close()
 
+    def test_popover_is_kept_between_openings_and_takes_changed_settings(self):
+        """Built once (building it took long on every click), yet shows what changed while closed."""
+        from PySide6.QtWidgets import QMainWindow, QPushButton
+
+        window = QMainWindow()
+        window.resize(900, 700)
+        window.setCentralWidget(QPushButton("elsewhere"))
+        settings = Settings(battery_pause_below=20, only_when_charging=False)
+        indicator = ActivityIndicator(JobManager(), settings)
+        indicator.timer.stop()
+        window.statusBar().addPermanentWidget(indicator)
+        window.show()
+        indicator.toggle_popup()
+        first = indicator.popup
+        indicator.toggle_popup()  # closes
+        settings.battery_pause_below, settings.only_when_charging = 40, True
+        indicator.toggle_popup()
+        self.assertIs(indicator.popup, first)
+        self.assertTrue(first.isVisible())
+        self.assertEqual(first.threshold.value(), 40)
+        self.assertTrue(first.only_charging.isChecked())
+        first.close()
+        window.close()
+
     def test_apps_are_added_from_a_list_inside_the_popover(self):
         from unittest import mock
 

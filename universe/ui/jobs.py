@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QPainter, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -359,6 +360,7 @@ class ActivityIndicator(QWidget):
         self.pause_btn.setIcon(icons.icon("pause"))
         self.pause_btn.setObjectName("activityPause")
         self.pause_btn.clicked.connect(self.toggle_pause)
+        self._shown_paused: bool | None = None
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 8, 0)
@@ -383,9 +385,10 @@ class ActivityIndicator(QWidget):
         if self.popup and self.popup.isVisible():
             self.popup.close()
             return
-        if self.popup is not None:
-            self.popup.deleteLater()
-        self.popup = ActivityPopup(self)
+        if self.popup is None or not isValid(self.popup):
+            self.popup = ActivityPopup(self)  # built once, then kept: building it anew made every opening slow
+        else:
+            self.popup.sync()
         self.popup.refresh()
         anchor = self.mapTo(self.window(), QPoint(self.width(), 0))
         self.popup.move(anchor.x() - self.popup.width() - 6, anchor.y() - self.popup.height() - 6)
@@ -452,9 +455,10 @@ class ActivityIndicator(QWidget):
         self.label.setText(text)
         self.mini.setVisible(job is not None)
         self.mini.setValue(job.progress if job else 0)
-        self.pause_btn.setIcon(icons.icon("play" if jobs.paused else "pause"))
-        self.pause_btn.setText("")
-        self.pause_btn.setToolTip("Resume background AI work" if jobs.paused else "Pause background AI work")
+        if self._shown_paused is not jobs.paused:  # setIcon relayouts the status bar: only on a change
+            self._shown_paused = jobs.paused
+            self.pause_btn.setIcon(icons.icon("play" if jobs.paused else "pause"))
+            self.pause_btn.setToolTip("Resume background AI work" if jobs.paused else "Pause background AI work")
         if self.popup and self.popup.isVisible():
             self.popup.refresh()
 
@@ -517,6 +521,8 @@ class ActivityPopup(QFrame):
         self.auto_unload.toggled.connect(self._save_unload)
         self.unload_minutes.valueChanged.connect(self._save_unload)
         self._lm_signature = None
+        self._shown_paused: bool | None = None
+        self._shown: tuple | None = None
 
         self.low_battery = Switch(checked=self.settings.battery_pause_below > 0)
         self.threshold = Stepper([10, 15, 20, 25, 30, 40, 50], "{} %", self.settings.battery_pause_below or 20)
@@ -558,8 +564,15 @@ class ActivityPopup(QFrame):
         head.setContentsMargins(0, 0, 0, 0)
         self.head.setLayout(head)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
+        # Everything sits on an opaque body, inset just past the rounded corners. Without it
+        # every hover, knob slide or new number in here also repainted the glass window
+        # underneath (backdrop, frosted panels, PDF pages): that was the lag.
+        body = _OpaqueBody()
+        frame = QVBoxLayout(self)
+        frame.setContentsMargins(BODY_INSET, BODY_INSET, BODY_INSET, BODY_INSET)
+        frame.addWidget(body)
+        outer = QVBoxLayout(body)
+        outer.setContentsMargins(16 - BODY_INSET, 12 - BODY_INSET, 16 - BODY_INSET, 12 - BODY_INSET)
         outer.setSpacing(10)
         outer.addLayout(switch_row)
         outer.addWidget(self.head)
@@ -631,7 +644,27 @@ class ActivityPopup(QFrame):
         self.head.setVisible(index == 0)  # title, Overview and Pause belong to what runs, not to the settings
         if index == 1:
             self.efficiency.refresh()
+        self._shown = None  # another page, another size: measure again
         self.refresh()
+
+    def sync(self) -> None:
+        """Before showing again: take what changed elsewhere while it was closed."""
+        s = self.settings
+        for switch, on in (
+            (self.low_battery, s.battery_pause_below > 0),
+            (self.only_charging, s.only_when_charging),
+            (self.auto_unload, s.local_llm_unload_after > 0),
+        ):
+            switch.blockSignals(True)
+            switch.setChecked(on)
+            switch._set(1.0 if on else 0.0)
+            switch.blockSignals(False)
+        self.threshold.setValue(s.battery_pause_below or 20)
+        self.unload_minutes.setValue((s.local_llm_unload_after or 300) // 60)
+        self.threshold.setEnabled(self.low_battery.isChecked())
+        self.unload_minutes.setEnabled(self.auto_unload.isChecked())
+        self.page_buttons.button(self.indicator.page).setChecked(True)
+        self.show_page(self.indicator.page)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -645,16 +678,21 @@ class ActivityPopup(QFrame):
         super().hideEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
+        # Installed app-wide while open, so it sees every paint, hover and timer event:
+        # leave all but presses at once, before any other call.
+        kind = event.type()
+        if kind != QEvent.Type.MouseButtonPress and kind != QEvent.Type.KeyPress:
+            return False
         # A dropdown list or menu opened from inside (a value choice, Add app) is a window of its own
         # that may reach past the popover: clicks and Esc there belong to it, not to "outside".
         if QApplication.activePopupWidget() is not None or (isinstance(obj, QWidget) and obj.window() is not self.window()):
             return False
-        if event.type() == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
+        if kind == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
             inside = QRect(self.mapToGlobal(QPoint(0, 0)), self.size()).contains(event.globalPosition().toPoint())
             on_label = obj is self.indicator.label  # its own click toggles it shut
             if not inside and not on_label:
                 self.close()
-        elif event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+        elif kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
             self.close()
             return True
         return False
@@ -800,8 +838,10 @@ class ActivityPopup(QFrame):
         self._scan_open_work()
         self._refresh_compute()
         jobs, job = self.jobs, self.jobs.current
-        self.pause_btn.setText("Resume" if jobs.paused else "Pause all")
-        self.pause_btn.setIcon(icons.icon("play" if jobs.paused else "pause"))
+        if self._shown_paused is not jobs.paused:
+            self._shown_paused = jobs.paused
+            self.pause_btn.setText("Resume" if jobs.paused else "Pause all")
+            self.pause_btn.setIcon(icons.icon("play" if jobs.paused else "pause"))
         if job:
             state = {"paused": "paused", "running": "running"}.get(job.status, job.status)
             eta = job.eta()
@@ -831,7 +871,19 @@ class ActivityPopup(QFrame):
         ]
         self.history.setText("Recent: " + " · ".join(done) if done else "")
         self.history.setVisible(bool(done))
-        self._fit()
+        # Measuring the layout is the costly part of a refresh, and the reading every 2 s mostly changes nothing.
+        shown = (
+            self.indicator.page,
+            self._compute_rows,
+            self._lm_signature,
+            self.job_label.text(),
+            self.queue_label.text(),
+            self.history.text(),
+            self.job_row.isVisibleTo(self),
+        )
+        if shown != self._shown:
+            self._shown = shown
+            self._fit()
 
     def _fit(self) -> None:
         """Resize only when the content needs another size, growing upwards from the status bar.
@@ -862,6 +914,21 @@ class ActivityPopup(QFrame):
             self.setGeometry(bottom_right.x() - width + 1, bottom_right.y() - height + 1, width, height)
         else:
             self.resize(width, height)
+
+
+BODY_INSET = 6  # clear of the popover's rounded corners (RADIUS_L 10: the arc leaves the inset by 3 px)
+
+
+class _OpaqueBody(QWidget):
+    """The popover's inside, painted in full by itself so Qt never repaints what lies beneath."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), self.palette().color(QPalette.ColorRole.Window))
 
 
 def _note(text: str) -> QLabel:

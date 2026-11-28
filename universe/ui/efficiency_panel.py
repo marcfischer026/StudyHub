@@ -8,6 +8,8 @@ lists) only appear while it is on. Changes apply at once and are saved.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PySide6.QtCore import QEvent, QFileInfo, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
@@ -52,6 +54,7 @@ SAVER_LIMITS = (10, 20, 30, 40, 50)
 MODE_SYMBOLS = {"max": "graduation-cap", "balanced": "scale", "saver": "battery"}
 
 
+@lru_cache(maxsize=64)  # the same few symbols on every row: drawn once
 def tile(symbol: str, colour: str, size: int = 22) -> QPixmap:
     """A rounded square in a system colour with a white symbol, like the icons in System Settings."""
     ratio = 2.0
