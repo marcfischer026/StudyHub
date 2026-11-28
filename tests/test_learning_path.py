@@ -18,6 +18,7 @@ import universe  # noqa: E402,F401
 from universe.config import Settings  # noqa: E402
 from universe.ui.main_window import MainWindow  # noqa: E402,F401  (before PySide6: lancedb fails to import after it on Python 3.15)
 
+from PySide6.QtCore import QUrl  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from tests.test_ai_panels import wait_until  # noqa: E402
@@ -170,8 +171,15 @@ class TutorTabPathTests(unittest.TestCase):
         with self.answer("Richtig!", done=True):
             self.panel.input.setText("Sie zeigt Vermögen und Kapital")
             self.panel.send()
+            wait_until(lambda: not self.panel.busy and len(self.panel.history) == 4)
+        # The tutor only suggests it: the step stays open until the student moves on.
+        self.assertEqual(self.panel.path.current, 0)
+        self.assertIn("next:", self.panel.browser.toHtml())
+        with self.answer("Weiter mit Schritt 2", done=True):
+            self.panel.open_link(QUrl("next:"))
             wait_until(lambda: not self.panel.busy and len(self.panel.history) == 6)
         self.assertEqual(self.panel.path.current, 1)
+        self.assertFalse(self.panel.history[-1].step_done, "a STEP DONE right after the app's own turn counts for nothing")
         self.assertIn("1 of 2 steps learned", self.panel.progress_title.text())
         self.assertIn("On to step 2", self.panel.history[-2].text)
         self.assertTrue(self.panel.history[-2].auto)

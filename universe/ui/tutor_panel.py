@@ -259,13 +259,15 @@ class TutorPanel(ScopedPanel):
         def done(answer: tutor.Turn) -> None:
             self._workers.discard(worker)
             if current():
+                # The tutor only suggests that the step is learned; the student decides when to move on,
+                # so nothing is closed behind their back. A STEP DONE right after the app's own turn counts for nothing.
+                answered = bool(self.history) and not self.history[-1].auto  # the student said something
+                if not answered or self.path is None or self.path.finished:
+                    answer.step_done = False
                 self.history.append(answer)
                 self._log(answer)
                 self._set_busy(False)
                 self._render()
-                answered = len(self.history) >= 2 and not self.history[-2].auto  # the student said something
-                if answer.step_done and answered and self.path is not None and not self.path.finished:
-                    self.complete_step()
 
         def failed(message: str) -> None:
             self._workers.discard(worker)
@@ -376,7 +378,7 @@ class TutorPanel(ScopedPanel):
         if choice is not None:
             inner.append(self._choice_html(index, turn, choice, c))
         if turn.step_done:
-            inner.append(f"<p style='color:{c['right']}'><b>✓ Step learned</b></p>")
+            inner.append(self._done_html(index, c))
         if turn.sources:
             links = " · ".join(
                 f"<a href='src:{index}:{n}' style='color:{c['muted']}'>[{n}] {html.escape(turn.sources[n - 1].ref or turn.sources[n - 1].source)}</a>" for n in turn.cited()
@@ -386,6 +388,19 @@ class TutorPanel(ScopedPanel):
             "<table width='100%' cellspacing='0' cellpadding='0' style='margin: 2px 0 14px 0'><tr>"
             f"<td width='4' bgcolor='{bar}'></td><td bgcolor='{c['card']}' style='padding: 8px 14px 4px 14px'>{''.join(inner)}</td>"
             "</tr></table>"
+        )
+
+    def _done_html(self, index: int, c: dict) -> str:
+        """The tutor thinks the step is learned: on the newest reply the student can move on or keep asking."""
+        path = self.path
+        if index != len(self.history) - 1 or path is None or path.finished or self.busy:
+            return f"<p style='color:{c['right']}'><b>✓ Step looks learned</b></p>"
+        nxt = path.current + 2
+        go = f"On to step {nxt} →" if nxt <= len(path.steps) else "Finish the path →"
+        return (
+            f"<p style='color:{c['right']}'><b>✓ Step looks learned</b> &nbsp; "
+            f"<a href='next:' style='color:{c['accent']}'><b>{go}</b></a>"
+            f" &nbsp;<span style='color:{c['muted']}'>· or keep asking about this step</span></p>"
         )
 
     def _choice_html(self, index: int, turn: tutor.Turn, choice: tutor.Choice, c: dict) -> str:
@@ -538,6 +553,9 @@ class TutorPanel(ScopedPanel):
         if kind == "step":
             if rest.isdigit():
                 self.go_to_step(int(rest))
+            return
+        if kind == "next":
+            self.complete_step()
             return
         if kind == "mode":
             self.start_mode(rest)

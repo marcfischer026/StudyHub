@@ -159,10 +159,13 @@ first, and say plainly what still needs work. Stay inside these steps."""
 {plan}
 Now: step {path.current + 1} of {len(path.steps)}: "{step.title if step else ''}".
 Stay on this step. If the student asks about something off the path, answer in one sentence and lead back. \
-Do not go into side topics, history or details the course does not need. Once the student has answered your \
-check questions for this step correctly, praise briefly and end your reply with a line that only says \
-{DONE_MARK}. A right multiple-choice pick alone is not enough: the student must also have answered a free \
-question about it. Do not start the next step in that reply."""
+Do not go into side topics, history or details the course does not need. Once everything this step needs \
+has been taught AND the student has answered your check questions about all of it correctly, praise briefly, \
+sum the step up in one or two sentences and end your reply with a line that only says {DONE_MARK}. \
+A right multiple-choice pick alone is not enough: the student must also have answered a free question about it. \
+Never write {DONE_MARK} in a reply that explains something new, lists new points or asks a question: \
+whatever you just introduced still belongs to this step, so ask about it first. \
+Do not start the next step in that reply and do not promise what comes later."""
 
 
 def next_step_opener(path: LearningPath, german: bool) -> str:
