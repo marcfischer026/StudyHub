@@ -17,6 +17,11 @@ they get longer. The learned length is kept in the settings.
 
 Only time the student is actually learning counts: the clock starts with the first message,
 and ten minutes without any message count as a break already taken.
+
+With the camera check on (attention.py), two more signs bring the break early: the eyes stay
+closed longer than the student's usual (PERCLOS) or they yawn again and again ("tired"), or
+they look away from the screen much of the time ("drifting"). Five minutes without a face in
+front of the camera count as a break already taken.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ SHORT_BREAK, LONG_BREAK, BLOCKS_PER_LONG = 5, 20, 4
 SNOOZE = 5  # minutes "a bit longer" adds
 IDLE = 10 * 60  # seconds without a message: the student is away, that is a break of its own
 EARLY_AFTER = 10 * 60  # an early break never comes before this many seconds of a block
+GONE_BREAK = 5 * 60  # seconds without a face in front of the camera during a block: a break was taken
 DROP = 0.25  # accuracy this far below the student's usual level means focus is fading
 
 TIPS = (
@@ -43,7 +49,7 @@ TIPS = (
 class FocusTimer:
     focus_minutes: int = FOCUS_START  # the learned block length
     state: str = "idle"  # idle · focus · due (break suggested) · break · back (break is over)
-    reason: str = ""  # why a break is due: "time" or "tired"
+    reason: str = ""  # why a break is due: "time", "tired" (answers or eyes) or "drifting" (looking away)
     started: float = 0.0  # when the current phase began (monotonic seconds)
     last_active: float = 0.0
     blocks: int = 0  # focus blocks finished in this sitting
@@ -51,6 +57,8 @@ class FocusTimer:
     results: list[bool] = field(default_factory=list)  # this block's answers, right or wrong
     scores: list[float] = field(default_factory=list)  # accuracy of each finished block
     break_minutes: int = SHORT_BREAK
+    eyes_tired: bool = False  # the camera sees fatigue right now (attention.AttentionMeter.fatigued)
+    drifting: bool = False  # the camera sees the student look away much of the time
 
     # --- what the student does ---------------------------------------------
 
@@ -82,7 +90,17 @@ class FocusTimer:
         if self.state == "due":
             elapsed = (now - self.started) / 60
             self.extra = max(0, int(elapsed + SNOOZE - self.focus_minutes + 0.999))
-            self.state, self.reason = "focus", self.reason if self.reason == "tired" else ""
+            self.state, self.reason = "focus", self.reason if self.reason in ("tired", "drifting") else ""
+
+    def observe(self, now: float, tired: bool, drifting: bool, gone: float | None) -> None:
+        """What the camera sees: fatigue, drifting off, seconds without a face (None: not known)."""
+        self.eyes_tired, self.drifting = tired, drifting
+        if self.state not in ("focus", "due") or gone is None:
+            return
+        if gone >= GONE_BREAK:
+            self.state = "idle"  # up and away for long: that rest already happened
+        elif gone < 60:
+            self.last_active = now  # in front of the screen, reading: that is learning too, typed or not
 
     def back(self, now: float) -> None:
         self._focus(now)
@@ -99,6 +117,8 @@ class FocusTimer:
                 self.state, self.reason = "due", "time"
             elif now - self.started >= EARLY_AFTER and self.extra == 0 and self.tired():
                 self.state, self.reason = "due", "tired"
+            elif now - self.started >= EARLY_AFTER and self.extra == 0 and self.drifting:
+                self.state, self.reason = "due", "drifting"
         elif self.state == "break" and now - self.started >= self.break_minutes * 60:
             self.state = "back"
         return self.state
@@ -112,7 +132,9 @@ class FocusTimer:
         return 0
 
     def tired(self) -> bool:
-        """Answers are getting worse: below the student's usual level, or three of the last four wrong."""
+        """Answers are getting worse (below the student's usual level, or three of the last four wrong), or the camera sees tired eyes."""
+        if self.eyes_tired:
+            return True
         recent = self.results[-4:]
         if len(recent) == 4 and recent.count(False) >= 3:
             return True
@@ -124,11 +146,12 @@ class FocusTimer:
     # --- inside ---------------------------------------------------------------
 
     def _focus(self, now: float) -> None:
+        self.eyes_tired = self.drifting = False
         self.state, self.started, self.reason, self.extra, self.results = "focus", now, "", 0, []
 
     def _adapt(self) -> None:
         """Fit the next blocks to how this one went."""
-        if self.reason == "tired" or self.tired():
+        if self.reason in ("tired", "drifting") or self.tired():
             self.focus_minutes = max(FOCUS_MIN, self.focus_minutes - STEP)
         elif self.extra and (not self.results or self._accuracy(self.results) >= 0.7):
             self.focus_minutes = min(FOCUS_MAX, self.focus_minutes + STEP)
@@ -143,3 +166,87 @@ def recall_prompt(german: bool) -> str:
     if german:
         return "Ich bin zurück aus der Pause. Stell mir eine kurze Frage zu dem, was wir gerade gemacht haben, bevor wir weitermachen."
     return "I'm back from the break. Ask me one short question about what we just did before we go on."
+
+
+# --- the record for Claude -----------------------------------------------------------
+
+ENDINGS = {"time": "on time", "tired": "tired", "drifting": "drifting off", "break": "break taken early", "idle": "stopped", "away": "walked away"}
+PARTS_OF_DAY = ((5, "morning"), (12, "afternoon"), (17, "evening"), (22, "night"))
+
+
+def _part_of_day(hour: int) -> str:
+    name = "night"
+    for start, label in PARTS_OF_DAY:
+        if hour >= start:
+            name = label
+    return name
+
+
+def focus_report(events: list[dict]) -> list[str]:
+    """Lines for the Claude export: how long focus holds, when the student learns best, what
+    the camera saw. Built from the "focus" events the Tutor writes after each block."""
+    from datetime import datetime
+
+    from .attention import describe
+
+    blocks = []
+    for event in events:
+        if event.get("type") != "focus":
+            continue
+        try:
+            at = datetime.fromisoformat(str(event.get("at", "")).replace("Z", "+00:00")).astimezone()
+        except ValueError:
+            continue
+        blocks.append((at, event))
+    if not blocks:
+        return []
+    blocks.sort(key=lambda b: b[0])
+    lines = []
+    days = len({at.date() for at, _ in blocks})
+    minutes = [float(e.get("minutes") or 0) for _, e in blocks]
+    lines.append(f"- {len(blocks)} focus blocks over {days} days, {sum(minutes) / 60:.1f} hours, on average {sum(minutes) / len(minutes):.0f} minutes each.")
+    endings: dict[str, int] = {}
+    for _, e in blocks:
+        endings[e.get("ended", "")] = endings.get(e.get("ended", ""), 0) + 1
+    lines.append("- How blocks ended: " + ", ".join(f"{ENDINGS.get(k, k or 'unknown')} {n}" for k, n in sorted(endings.items(), key=lambda kv: -kv[1])) + ".")
+
+    def accuracy(rows) -> str:
+        answers = sum(int(e.get("answers") or 0) for _, e in rows)
+        right = sum(int(e.get("right") or 0) for _, e in rows)
+        return f"{right / answers:.0%} right of {answers}" if answers else "no answers"
+
+    by_part: dict[str, list] = {}
+    for at, e in blocks:
+        by_part.setdefault(_part_of_day(at.hour), []).append((at, e))
+    rows = []
+    for _start, part in PARTS_OF_DAY:
+        if part in by_part:
+            group = by_part[part]
+            tired = sum(1 for _, e in group if e.get("ended") in ("tired", "drifting"))
+            rows.append(f"{part}: {len(group)} blocks, {accuracy(group)}, {tired} ended tired or drifting")
+    lines.append("- By time of day: " + "; ".join(rows) + ".")
+
+    by_order: dict[str, list] = {}
+    for at, e in blocks:
+        n = int(e.get("block") or 0)
+        if n:
+            by_order.setdefault("1st" if n == 1 else "2nd" if n == 2 else "3rd and later", []).append((at, e))
+    if len(by_order) > 1:
+        lines.append("- By block within a sitting: " + "; ".join(f"{k}: {accuracy(v)}" for k, v in by_order.items()) + ".")
+
+    seen = [e["camera"] for _, e in blocks if isinstance(e.get("camera"), dict) and e["camera"]]
+    if seen:
+        screen = sum(c.get("screen", 0) for c in seen) / len(seen)
+        perclos = [c["perclos"] for c in seen if "perclos" in c]
+        yawns = sum(int(c.get("yawns") or 0) for c in seen)
+        text = f"- Camera check in {len(seen)} blocks: at the screen {screen:.0%} on average"
+        if perclos:
+            text += f", eyes closed {sum(perclos) / len(perclos):.0%} on average (above about 15 % means tired)"
+        lines.append(text + f", {yawns} yawns in all.")
+
+    lines.append("- Latest blocks:")
+    for at, e in blocks[-8:][::-1]:
+        camera = describe(e.get("camera") or {})
+        answers = f", {e.get('right', 0)}/{e.get('answers', 0)} right" if e.get("answers") else ""
+        lines.append(f"  - {at:%a %d %b %H:%M}: {float(e.get('minutes') or 0):.0f} min{answers}, {ENDINGS.get(e.get('ended', ''), e.get('ended', ''))}" + (f"; {camera}" if camera else ""))
+    return lines

@@ -194,6 +194,8 @@ class MainWindow(QMainWindow):
         self.activity.models.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.jobs.changed.connect(self._on_jobs_changed)
         self.activity.overviewRequested.connect(self.show_overview)
+        self.activity.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
+        self.activity.efficiencyChanged.connect(self._efficiency_changed)
         self.ai.claude.background_job = self._conversion_job
         self._build_menus()
         self._connect()
@@ -1559,6 +1561,17 @@ class MainWindow(QMainWindow):
             if not self.settings.moodle_calendar_url:
                 self._set_events([])
             self.refresh_moodle()
+
+    def _efficiency_changed(self) -> None:
+        """The Efficiency menu or the automatic Battery saver switched features: everything that shows or uses one follows."""
+        self.recordings.auto.setChecked(self.settings.auto_transcribe)
+        self.ai.tutor.attention.settings_changed()
+        self.ai.tutor._mark_spelling()
+        self.stop_local_work_switched_off()
+        self.catch_up()  # something heavy may just have been switched back on
+        overview = getattr(self, "_overview", None)
+        if overview is not None and isValid(overview) and overview.isVisible():
+            overview._fill()
 
     def _set_events(self, events: list) -> None:
         self._events = events

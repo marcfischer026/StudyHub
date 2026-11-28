@@ -91,6 +91,11 @@ class Settings:
     whisper_language: str = "auto"  # default; each subject can override it
     tutor_language: str = "auto"  # "auto" (the material's language), "de" or "en"
     focus_minutes: int = 25  # Tutor tab: learned length of a focus block before a break (services/focus_timer.py)
+    camera_focus: bool = False  # opt-in: the camera spots tired eyes and drifting off while learning (services/attention.py); no image is kept
+    camera_pulsed: bool = False  # the camera runs in short bursts (6 s of every 30): far less power, rougher readings
+    attention_perclos: float = 0.06  # the student's usual share of closed eyes, learned from calm focus blocks
+    saver_below: int = 0  # Efficiency: on battery below this percent switch to Battery saver by itself; 0 = never
+    saver_restore: dict = field(default_factory=dict)  # what the automatic Battery saver switched off, to bring it back
     tutor_spelling: bool = True  # Tutor tab: underline misspelled words in the answer field, suggestion on hover; never changes them (services/spelling.py)
     calculator_subjects: list = field(default_factory=list)  # Tutor tab: subjects whose answer field works out "10*5=" (services/calculator.py)
     whisper_threads: int = 8

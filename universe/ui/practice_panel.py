@@ -74,6 +74,7 @@ class PracticePanel(ScopedPanel):
     status = Signal(str)
     sourceActivated = Signal(dict)  # a durable source
     answered = Signal()  # the history grew
+    attempted = Signal(bool)  # an answer was recorded: right or not, for the shared break rhythm
     setupRequested = Signal()  # nothing to practise yet: show the way to Claude
 
     def __init__(self, parent=None, settings: Settings | None = None):
@@ -453,6 +454,7 @@ class PracticePanel(ScopedPanel):
         if not self.is_mock:
             self._requeued = practice.requeue_again(knowledge, self.cards, self.session, self.position, question, event.get("rating", 0))
         self.answered.emit()
+        self.attempted.emit(score is not None and score >= practice.PASS)
         if self.is_mock:
             self.next_question()
         else:

@@ -21,7 +21,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
-from . import fsrs
+from . import focus_timer, fsrs
 from .fsrs import AGAIN, GOOD, HARD, Memory
 
 CONFIDENCE = ("sure", "unsure", "guess")
@@ -846,6 +846,7 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
         ("Weakest objectives", weak_lines, 0.13, ""),
         ("Questions I flagged as wrong", flag_lines, 0.06, ""),
         ("Objectives out of unseen questions", [f"- {key}: {_short(objectives[key].get('statement'), 100)}" for key in exhausted(knowledge, cards)], 0.05, "These need new questions."),
+        ("Focus and concentration", focus_timer.focus_report(events), 0.06, "From my break timer (and the camera check, if on). Use it to plan: hard topics into my best time of day, sessions no longer than my focus holds."),
     ):
         part, spare = _section(title, lines, int(room * share) + spare, intro)
         text += part

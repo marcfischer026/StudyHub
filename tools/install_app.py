@@ -36,6 +36,7 @@ STABLE_DIR = Path.home() / "Library" / "Application Support" / "UniVerse" / "app
 DATA, DEV_DATA = Path.home() / ".universe_data", Path.home() / ".universe_data_dev"
 BRANCH, MARKER = "stable", ".stable"  # as in universe/services/updater.py
 MIC_REASON = "UniVerse records your lectures. The audio stays on this Mac."
+CAMERA_REASON = "If you switch on the camera focus check, UniVerse notices tired eyes and drifting off to time your breaks. No image is kept; it stays on this Mac."
 
 LAUNCHER = Path(__file__).with_name("launcher.c")
 
@@ -101,6 +102,7 @@ def make_app(dest: Path, name: str, app_dir: Path, channel: str, data_dir: Path 
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
         "NSMicrophoneUsageDescription": MIC_REASON,
+        "NSCameraUsageDescription": CAMERA_REASON,
         "LSApplicationCategoryType": "public.app-category.education",
     }
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))

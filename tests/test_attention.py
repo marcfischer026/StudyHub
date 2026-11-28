@@ -1,0 +1,206 @@
+"""Tests for the camera focus check (logic only), the efficiency menu's rules and the focus record."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
+
+from universe.config import Settings  # noqa: E402
+from universe.services import efficiency, focus_timer  # noqa: E402
+from universe.services.attention import AttentionMeter, Sample, describe, openness, where  # noqa: E402
+from universe.services.focus_timer import FocusTimer  # noqa: E402
+
+MIN = 60
+
+
+def feed(meter: AttentionMeter, start: float, seconds: float, every: float = 0.4, **sample) -> float:
+    t = start
+    while t < start + seconds:
+        meter.add(Sample(t=t, **({"face": True, "eyes": 0.3, "mouth": 0.1} | sample)))
+        t += every
+    return t
+
+
+class AttentionMeterTests(unittest.TestCase):
+    def test_where_the_face_points(self):
+        self.assertEqual(where(Sample(0, face=False)), "gone")
+        self.assertEqual(where(Sample(0, face=True, yaw=5, pitch=3)), "screen")
+        self.assertEqual(where(Sample(0, face=True, yaw=5, pitch=35)), "down", "writing on paper")
+        self.assertEqual(where(Sample(0, face=True, yaw=5, pitch=-35)), "down", "either sign of pitch")
+        self.assertEqual(where(Sample(0, face=True, yaw=60, pitch=0)), "away")
+
+    def test_openness_is_height_over_width(self):
+        self.assertAlmostEqual(openness([(0, 0), (1, 0.1), (2, 0), (1, -0.2)]), 0.15)
+        self.assertIsNone(openness([(0, 0)]))
+
+    def test_open_eyes_are_calm_and_long_closures_are_tired(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 3 * MIN)
+        self.assertFalse(meter.fatigued(t))
+        self.assertLess(meter.perclos(t), 0.05)
+        # now a third of the time the eyes stay shut
+        while t < 7 * MIN:
+            t = feed(meter, t, 2, eyes=0.3)
+            t = feed(meter, t, 1, eyes=0.05)
+        self.assertTrue(meter.fatigued(t))
+
+    def test_the_students_own_level_counts_not_a_fixed_one(self):
+        """Narrow eyes that are open stay open: 'open' is learned from this face."""
+        meter = AttentionMeter()
+        t = feed(meter, 0, 4 * MIN, eyes=0.12)
+        self.assertFalse(meter.fatigued(t))
+
+    def test_repeated_yawns_are_tired(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, MIN)
+        for _ in range(3):
+            t = feed(meter, t, 3, mouth=0.8)
+            t = feed(meter, t, 20)
+        self.assertTrue(meter.fatigued(t))
+        self.assertEqual(meter.summary(0)["yawns"], 3)
+
+    def test_looking_away_is_drifting_but_writing_is_not(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 3 * MIN, pitch=35)  # head down over notes
+        self.assertFalse(meter.drifting(t))
+        t = feed(meter, t, 3 * MIN, yaw=70)
+        self.assertTrue(meter.drifting(t))
+
+    def test_gone_counts_the_seconds_without_a_face(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 10)
+        t = feed(meter, t, 30, face=False)
+        self.assertGreaterEqual(meter.gone_for(t), 29)
+
+    def test_summary_and_its_line(self):
+        meter = AttentionMeter()
+        feed(meter, 0, 2 * MIN)
+        summary = meter.summary(0)
+        self.assertEqual(summary["screen"], 1.0)
+        self.assertIn("at the screen 100%", describe(summary))
+        self.assertEqual(describe({}), "")
+
+    def test_usual_level_learns_only_from_calm_blocks(self):
+        meter = AttentionMeter(usual_perclos=0.06)
+        self.assertLess(meter.learn_usual(0.02), 0.06)
+        before = meter.usual_perclos
+        self.assertEqual(meter.learn_usual(0.4), before, "a tired block does not raise the bar")
+
+
+class FocusTimerCameraTests(unittest.TestCase):
+    def test_tired_eyes_bring_the_break_early(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(9 * MIN, tired=False, drifting=False, gone=0)  # reading, not typing: still learning
+        t.observe(11 * MIN, tired=True, drifting=False, gone=0)
+        self.assertEqual(t.tick(11 * MIN), "due")
+        self.assertEqual(t.reason, "tired")
+
+    def test_drifting_brings_the_break_early_and_shortens_blocks(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(9 * MIN, tired=False, drifting=True, gone=0)
+        self.assertEqual(t.tick(9 * MIN), "focus", "never before ten minutes")
+        t.observe(12 * MIN, tired=False, drifting=True, gone=0)
+        self.assertEqual(t.tick(12 * MIN), "due")
+        self.assertEqual(t.reason, "drifting")
+        t.take_break(12 * MIN)
+        self.assertEqual(t.focus_minutes, 20)
+
+    def test_reading_without_typing_counts_only_with_the_camera(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(9 * MIN, tired=False, drifting=False, gone=None)  # camera off: nothing known
+        self.assertEqual(t.tick(11 * MIN), "idle")
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(9 * MIN, tired=False, drifting=False, gone=2)
+        self.assertEqual(t.tick(11 * MIN), "focus")
+
+    def test_five_minutes_without_a_face_is_a_break(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(6 * MIN, tired=False, drifting=False, gone=focus_timer.GONE_BREAK)
+        self.assertEqual(t.state, "idle")
+
+    def test_focus_report_for_claude(self):
+        events = [
+            {"type": "attempt", "at": "2026-11-20T09:00:00+00:00"},
+            {"type": "focus", "at": "2026-11-20T09:30:00+00:00", "minutes": 25, "answers": 10, "right": 8, "ended": "time", "block": 1, "camera": {"screen": 0.9, "perclos": 0.04, "yawns": 0}},
+            {"type": "focus", "at": "2026-11-20T21:30:00+00:00", "minutes": 14, "answers": 6, "right": 2, "ended": "tired", "block": 2},
+            {"type": "focus", "at": "not a date"},
+        ]
+        text = "\n".join(focus_timer.focus_report(events))
+        self.assertIn("2 focus blocks over 1 days", text)
+        self.assertIn("tired 1", text)
+        self.assertIn("Camera check in 1 blocks", text)
+        self.assertIn("8/10 right", text)
+        self.assertEqual(focus_timer.focus_report([{"type": "attempt"}]), [])
+
+
+class EfficiencyTests(unittest.TestCase):
+    def test_profiles_are_recognised(self):
+        s = Settings()
+        efficiency.apply_profile(s, "max")
+        self.assertEqual(efficiency.current_profile(s), "max")
+        self.assertTrue(s.camera_focus and not s.camera_pulsed)
+        efficiency.apply_profile(s, "saver")
+        self.assertEqual(efficiency.current_profile(s), "saver")
+        self.assertFalse(s.local_ai or s.camera_focus or s.live_check)
+        s.live_check = True
+        self.assertEqual(efficiency.current_profile(s), "custom")
+
+    def test_energy_follows_the_switches(self):
+        s = Settings()
+        efficiency.apply_profile(s, "max")
+        full = efficiency.energy(s)
+        efficiency.apply_profile(s, "balanced")
+        self.assertLess(efficiency.energy(s), full, "the camera in bursts costs less")
+        efficiency.apply_profile(s, "saver")
+        self.assertLess(efficiency.energy(s), 15)
+
+    def test_auto_saver_switches_off_and_brings_back(self):
+        s = Settings(saver_below=30)
+        efficiency.apply_profile(s, "max")
+        self.assertEqual(efficiency.auto_saver(s, 50, False), "")
+        self.assertEqual(efficiency.auto_saver(s, 25, False), "on")
+        self.assertFalse(s.local_ai)
+        self.assertTrue(efficiency.saving(s))
+        self.assertEqual(efficiency.auto_saver(s, 24, False), "", "once is enough")
+        self.assertEqual(efficiency.auto_saver(s, 31, False), "", "not right at the limit")
+        self.assertEqual(efficiency.auto_saver(s, 31, True), "off")
+        self.assertTrue(s.local_ai and s.camera_focus)
+        self.assertFalse(efficiency.saving(s))
+
+    def test_a_switch_flipped_during_the_saver_stays_as_set(self):
+        s = Settings(saver_below=30)
+        efficiency.apply_profile(s, "max")
+        efficiency.auto_saver(s, 20, False)
+        efficiency.set_feature(s, "camera_focus", True)  # the student wants the camera anyway
+        efficiency.set_feature(s, "local_ai", False)
+        efficiency.auto_saver(s, 80, True)
+        self.assertTrue(s.camera_focus)
+        self.assertFalse(s.local_ai, "their own choice, not undone")
+        self.assertTrue(s.live_check)
+
+    def test_no_battery_no_saver(self):
+        s = Settings(saver_below=30)
+        self.assertEqual(efficiency.auto_saver(s, None, None), "")
+
+    def test_settings_keep_the_new_fields(self):
+        s = Settings(camera_focus=True, saver_below=25, saver_restore={"local_ai": True})
+        s.save()
+        loaded = Settings.load()
+        self.assertTrue(loaded.camera_focus)
+        self.assertEqual(loaded.saver_below, 25)
+        self.assertEqual(loaded.saver_restore, {"local_ai": True})
+
+
+if __name__ == "__main__":
+    unittest.main()

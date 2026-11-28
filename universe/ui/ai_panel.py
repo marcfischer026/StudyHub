@@ -14,6 +14,7 @@ import re
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -79,6 +80,8 @@ class AIPanel(QWidget):
         self.claude.replyImported.connect(self._on_reply_imported)
         self.claude.conversionsImported.connect(self.conversionsImported)
         self.practice.answered.connect(self._on_answered)
+        # One break rhythm for all learning: practice answers count for the Tutor's focus timer too.
+        self.practice.attempted.connect(self.tutor.note_practice)
         self.practice.setupRequested.connect(self.show_export)
         self.guide.changed.connect(self.refresh)
         self.progress.examChanged.connect(self.refresh_except_progress)
@@ -87,9 +90,44 @@ class AIPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 8, 4, 4)
         self.tab_bar = SegmentedTabs(self.tabs)
+        self.break_strip = self._build_break_strip()
         layout.addWidget(self.tab_bar)
+        layout.addWidget(self.break_strip)
         layout.addWidget(self.tabs)
+        self.tutor.focusChanged.connect(self._render_break_strip)
+        self.tutor._clock.timeout.connect(self._render_break_strip)  # the countdown of a break
+        self.tabs.currentChanged.connect(lambda _i: self._render_break_strip())
         self.set_scope(None, None)
+
+    def _build_break_strip(self) -> QFrame:
+        """The Tutor's break, shown above the other tabs: the rhythm holds wherever the student learns."""
+        strip = QFrame(objectName="tutorFocus")
+        self.break_label = QLabel(wordWrap=True)
+        self.break_label.setTextFormat(Qt.TextFormat.RichText)
+        self.strip_take = QPushButton("Take the break")
+        self.strip_take.clicked.connect(self.tutor.take_break)
+        self.strip_snooze = QPushButton("5 more minutes")
+        self.strip_snooze.clicked.connect(self.tutor.snooze_break)
+        self.strip_back = QPushButton("I'm back", objectName="primaryButton")
+        self.strip_back.clicked.connect(self.tutor.back_quietly)
+        row = QHBoxLayout(strip)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.addWidget(self.break_label, 1)
+        for button in (self.strip_take, self.strip_snooze, self.strip_back):
+            row.addWidget(button)
+        strip.setVisible(False)
+        return strip
+
+    def _render_break_strip(self) -> None:
+        state = self.tutor.timer.state
+        show = self.tabs.currentWidget() is not self.tutor and state in ("due", "break", "back")
+        self.break_strip.setVisible(show)
+        if not show:
+            return
+        self.break_label.setText(self.tutor.break_text())
+        self.strip_take.setVisible(state == "due")
+        self.strip_snooze.setVisible(state == "due")
+        self.strip_back.setVisible(state in ("break", "back"))
 
     def _build_search_tab(self) -> QWidget:
         tab = QWidget()

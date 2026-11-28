@@ -16,12 +16,14 @@ from typing import Any, Callable
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QToolButton,
     QVBoxLayout,
@@ -30,10 +32,11 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from ..config import Settings
-from ..services import lmstudio, local_llm
+from ..services import efficiency, lmstudio, local_llm
 from ..services.jobcontrol import JobControl
 from ..services.system_monitor import Snapshot, SystemMonitor
 from . import icons
+from .efficiency_panel import EfficiencyPanel
 from .style import WARNING
 from .workers import Worker
 
@@ -330,10 +333,13 @@ class ActivityIndicator(QWidget):
     """Status-bar field: what the local AI is doing, battery, pause."""
 
     overviewRequested = Signal()
+    efficiencyChanged = Signal()  # the Efficiency page or the automatic saver switched features
+    message = Signal(str)  # for the status bar
 
     def __init__(self, jobs: JobManager, settings: Settings, parent=None):
         super().__init__(parent)
         self.jobs, self.settings = jobs, settings
+        self.page = 0  # the popover's page last shown: 0 Activity, 1 Efficiency
         self.models = ModelKeeper(jobs, settings, self)
         self.models.changed.connect(self.refresh)
         self.monitor = SystemMonitor()
@@ -344,7 +350,7 @@ class ActivityIndicator(QWidget):
         self.label = QToolButton()
         self.label.setObjectName("activityLabel")
         self.label.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.label.setToolTip("Local AI activity — click for details")
+        self.label.setToolTip("Local AI activity and efficiency — click for details")
         self.label.setMaximumWidth(480)  # never widen the window beyond the screen
         self.label.clicked.connect(self.toggle_popup)
         self.mini = QProgressBar(maximum=100, textVisible=False)
@@ -401,6 +407,20 @@ class ActivityIndicator(QWidget):
         pct, plugged = self.snapshot.battery, self.snapshot.plugged
         if pct is None or plugged is None:
             return  # desktop Mac: nothing to protect
+        switched = efficiency.auto_saver(self.settings, pct, plugged)
+        if switched:
+            try:
+                self.settings.save()
+            except OSError:
+                pass
+            self.message.emit(
+                f"Battery {pct} %: Battery saver is on. Plugging in brings everything back."
+                if switched == "on"
+                else "Power is back: the features Battery saver switched off are on again."
+            )
+            self.efficiencyChanged.emit()
+            if self.popup is not None and isValid(self.popup):
+                self.popup.efficiency.refresh()
         reason = ""
         if not plugged and self.settings.only_when_charging:
             reason = "unplugged"
@@ -456,7 +476,7 @@ class ActivityPopup(QFrame):
         self.jobs, self.settings = indicator.jobs, indicator.settings
         self.setMinimumWidth(380)
 
-        title = QLabel("Local AI activity")
+        title = self.title = QLabel("Local AI activity")
         title.setObjectName("cardTitle")
         self.pause_btn = QPushButton()
         self.pause_btn.clicked.connect(lambda: (indicator.toggle_pause(), self.refresh()))
@@ -521,10 +541,45 @@ class ActivityPopup(QFrame):
         battery_row.addWidget(self.threshold)
         battery_row.addStretch()
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
+        # Two pages: what runs now, and what may use the battery (efficiency_panel.py).
+        self.page_activity = QWidget()
+        self.efficiency = EfficiencyPanel(self.settings)
+        self.efficiency.changed.connect(indicator.efficiencyChanged)
+        self.efficiency.changed.connect(self._fit)
+        # The Efficiency page scrolls when the window is too low for it; only the shown page takes room.
+        self.efficiency_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame)
+        self.efficiency_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.efficiency_scroll.setWidget(self.efficiency)
+        self.efficiency_scroll.viewport().setAutoFillBackground(False)
+        self.efficiency.setAutoFillBackground(False)
+        self.pages = (self.page_activity, self.efficiency_scroll)
+        self.page_buttons = QButtonGroup(self, exclusive=True)
+        track = QFrame(objectName="segmentTrack")
+        track_row = QHBoxLayout(track)
+        track_row.setContentsMargins(2, 2, 2, 2)
+        track_row.setSpacing(2)
+        for index, (name, tip) in enumerate((("Activity", "What the local AI is doing"), ("Efficiency", "What may use the battery"))):
+            button = QToolButton(objectName="segmentItem", text=name, checkable=True)
+            button.setToolTip(tip)
+            self.page_buttons.addButton(button, index)
+            track_row.addWidget(button)
+        self.page_buttons.button(indicator.page).setChecked(True)
+        self.page_buttons.idClicked.connect(self.show_page)
+        switch_row = QHBoxLayout()
+        switch_row.addWidget(track)
+        switch_row.addStretch()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 12, 16, 12)
+        outer.setSpacing(8)
+        outer.addLayout(head)
+        outer.addLayout(switch_row)
+        for page in self.pages:
+            outer.addWidget(page)
+
+        layout = QVBoxLayout(self.page_activity)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        layout.addLayout(head)
         layout.addWidget(self.compute)
         layout.addWidget(_rule())
         layout.addWidget(self.job_label)
@@ -539,6 +594,17 @@ class ActivityPopup(QFrame):
         layout.addWidget(self.only_charging)
         layout.addWidget(_rule())
         layout.addWidget(self.history)
+        self.show_page(indicator.page)
+
+    def show_page(self, index: int) -> None:
+        """Only the page on screen counts for the size, so the popover fits each page."""
+        self.indicator.page = index
+        for i, page in enumerate(self.pages):
+            page.setVisible(i == index)
+        self.setMinimumWidth(440 if index == 1 else 380)
+        self.title.setText("Efficiency" if index == 1 else "Local AI activity")
+        if index == 1:
+            self.efficiency.refresh()
         self.refresh()
 
     def showEvent(self, event) -> None:
@@ -722,9 +788,18 @@ class ActivityPopup(QFrame):
         the wrapped labels need, so the height comes from the layout at the actual width.
         """
         width = max(self.minimumWidth(), self.sizeHint().width())
+        room = max(200, self.parentWidget().height() - 60) if self.parentWidget() else 10_000
+        if self.efficiency_scroll.isVisibleTo(self):
+            inner = width - 32  # the popover's side margins
+            content = self.efficiency.layout().totalHeightForWidth(inner)
+            content = content if content > 0 else self.efficiency.sizeHint().height()
+            others = 110  # title row, page switch, margins
+            self.efficiency_scroll.setFixedHeight(max(120, min(content, room - others)))
         height = self.layout().totalHeightForWidth(width)  # wrapped labels at the real width
-        if height < 0:  # no height-for-width in the layout
+        if height <= 0 or self.efficiency_scroll.isVisibleTo(self):  # no height-for-width (the scroll area has none)
+            self.layout().activate()
             height = self.sizeHint().height()
+        height = min(height, room)
         if (width, height) == (self.width(), self.height()):
             return
         if self.isVisible():

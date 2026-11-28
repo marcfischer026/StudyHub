@@ -28,6 +28,7 @@ from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
 from ..storage import Lecture, Subject
 from . import icons, style
+from .attention_watch import AttentionWatch
 from .claude_panel import ScopedPanel, button_row, same_subject, text_label
 from .guide_panel import markdown_html
 from .rich_text import RichBrowser
@@ -43,6 +44,7 @@ UNAVAILABLE = "No local AI is running. Start LM Studio's local server (Settings 
 class TutorPanel(ScopedPanel):
     status = Signal(str)
     hitActivated = Signal(object)  # Hit
+    focusChanged = Signal()  # the break timer changed state: the Practice tab shows the same break
 
     def __init__(self, parent=None, settings: Settings | None = None):
         super().__init__(parent)
@@ -75,6 +77,9 @@ class TutorPanel(ScopedPanel):
 
         self.progress = self._build_progress()
         self.timer = focus_timer.FocusTimer(focus_minutes=getattr(self.settings, "focus_minutes", focus_timer.FOCUS_START))
+        # The camera check (Efficiency menu, off by default) runs only during a focus block.
+        self.attention = AttentionWatch(self.settings, self)
+        self.attention.problem.connect(self._camera_problem)
         self.focus = self._build_focus()
         self.mode.currentIndexChanged.connect(self._show_saved_path)
         self.topic.currentTextChanged.connect(self._show_saved_path)
@@ -543,11 +548,14 @@ class TutorPanel(ScopedPanel):
 
     def _break_html(self, c: dict) -> str:
         t = self.timer
-        why = (
-            "Your answers are getting less sure: a short break now helps more than going on."
-            if t.reason == "tired"
-            else f"{t.focus_minutes + t.extra} minutes of focus done."
-        )
+        if t.reason == "tired" and t.eyes_tired:
+            why = "Your eyes are getting tired: a short break now helps more than going on."
+        elif t.reason == "tired":
+            why = "Your answers are getting less sure: a short break now helps more than going on."
+        elif t.reason == "drifting":
+            why = "You look away more and more: focus is fading, a short break brings it back."
+        else:
+            why = f"{t.focus_minutes + t.extra} minutes of focus done."
         return (
             f"<p style='margin-top: 8px'><b>⏱ Time for a break.</b> <span style='color:{c['muted']}'>{why} "
             "Answer first if you like, then:</span><br>"
@@ -632,14 +640,23 @@ class TutorPanel(ScopedPanel):
         self._tick()
 
     def _tick(self) -> None:
-        before = self.timer.state
-        state = self.timer.tick(time.monotonic())
+        before, now = self.timer.state, time.monotonic()
+        self.timer.observe(now, *self.attention.reading(now))
+        away = before in ("focus", "due") and self.timer.state == "idle"
+        if away:
+            self._end_block(now, "away")  # five minutes without a face: that was a break
+        state = self.timer.tick(now)
+        if before in ("focus", "due") and state == "idle" and not away:
+            self._end_block(now, "idle")
+        self.attention.want(state in ("focus", "due"))
         # A due break makes no noise and waits for the end of the next reply (see _break_offered),
         # so it never interrupts the student mid-answer. Only the end of a break calls them back.
         if state != before and state == "back":
             self.status.emit("Break is over: back to the tutor.")
             QApplication.beep()
         self._render_focus()
+        if state != before:
+            self.focusChanged.emit()
 
     def _render_focus(self) -> None:
         t, now = self.timer, time.monotonic()
@@ -669,21 +686,85 @@ class TutorPanel(ScopedPanel):
             self.focus_label.setText("<b>Break is over.</b> One question about what came before, then on.")
 
     def take_break(self) -> None:
-        self.timer.take_break(time.monotonic())
+        now = time.monotonic()
+        if self.timer.state in ("focus", "due"):
+            self._end_block(now, "break")
+        self.timer.take_break(now)
+        self.attention.want(False)
+        self.focusChanged.emit()
         self._remember_focus()
         self._render_focus()
         self._render_in_place()
 
     def snooze_break(self) -> None:
         self.timer.snooze(time.monotonic())
+        self.focusChanged.emit()
         self._render_focus()
         self._render_in_place()
 
     def back_from_break(self) -> None:
         self.timer.back(time.monotonic())
+        self.attention.want(True)
+        self.focusChanged.emit()
         self._render_focus()
         if self.history and not self.busy and self.subject is not None:
             self._ask(focus_timer.recall_prompt(False), auto=True, german=focus_timer.recall_prompt(True))
+
+    def back_quietly(self) -> None:
+        """Back from a break in the Practice tab: the next question there is the recall, no tutor turn needed."""
+        self.timer.back(time.monotonic())
+        self.attention.want(True)
+        self._render_focus()
+        self.focusChanged.emit()
+
+    def break_text(self) -> str:
+        """One line about the break for the strip in other tabs; '' when there is nothing to say."""
+        t, now = self.timer, time.monotonic()
+        if t.state == "due":
+            why = {"tired": "your focus is fading", "drifting": "you look away more and more"}.get(t.reason, f"{t.focus_minutes + t.extra} minutes of focus done")
+            return f"<b>⏱ Time for a {self._break_length()}-min break</b> · {why}."
+        if t.state == "break":
+            left = t.left(now)
+            return f"<b>Break · {left // 60}:{left % 60:02d}</b> &nbsp;{focus_timer.TIPS[t.blocks % len(focus_timer.TIPS)]}"
+        if t.state == "back":
+            return "<b>Break is over.</b> The next question is the recall: what do you still know?"
+        return ""
+
+    def note_practice(self, right: bool) -> None:
+        """An answer in the Practice tab: practising is learning too, so the same break rhythm counts it."""
+        self.timer.activity(time.monotonic())
+        self.timer.answer(right)
+        self._tick()
+
+    def _end_block(self, now: float, how: str) -> None:
+        """Keep what the block was like: length, answers, why it ended, what the camera saw. For the Claude export."""
+        t = self.timer
+        if t.started <= 0 or now - t.started < 60:
+            return
+        camera = self.attention.finish_block(t.started) if self.attention.state == "on" else {}
+        fields = {
+            "minutes": round((now - t.started) / 60, 1),
+            "planned": t.focus_minutes + t.extra,
+            "block": t.blocks + 1,  # which block of this sitting
+            "answers": len(t.results),
+            "right": sum(t.results),
+            "ended": (t.reason or "break") if how == "break" else how,  # time · tired · drifting · break · idle · away
+        }
+        if camera:
+            fields["camera"] = camera
+        if self.subject is None:
+            return
+        try:
+            StudyStore(self.subject).append_event("focus", **fields)
+        except OSError:
+            pass  # a lost block summary is no reason to interrupt learning
+
+    def _camera_problem(self, why: str) -> None:
+        self.status.emit(
+            "Camera focus check: macOS does not allow the camera (System Settings → Privacy → Camera)."
+            if why == "denied"
+            else "Camera focus check: no camera found, the check stays off."
+        )
 
     def _remember_focus(self) -> None:
         if self.settings.focus_minutes != self.timer.focus_minutes:

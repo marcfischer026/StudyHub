@@ -5,6 +5,10 @@
 PySide6>=6.7
 # Native macOS glass (sidebar/toolbar blur). Without it the chrome is solid.
 pyobjc-framework-Cocoa>=10.3; sys_platform == "darwin"
+# Optional camera focus check (Efficiency menu): Apple's Vision on the Neural Engine, no model to download.
+pyobjc-framework-AVFoundation>=10.3; sys_platform == "darwin"
+pyobjc-framework-Vision>=10.3; sys_platform == "darwin"
+pyobjc-framework-libdispatch>=10.3; sys_platform == "darwin"
 
 # Slides / PDF rendering and text extraction
 # <2: PyMuPDF 2.x (what Python 3.12 resolves to) breaks removing highlights in the viewer.
