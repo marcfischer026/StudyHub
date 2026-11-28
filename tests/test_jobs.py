@@ -266,6 +266,40 @@ class ActivityPopupTests(unittest.TestCase):
         indicator.popup.close()
         window.close()
 
+    def test_a_dropdown_inside_the_popover_can_be_picked(self):
+        """The list of a value choice is a window of its own, often past the popover's edge: clicking
+        an entry there must choose it, not close the popover as a click outside."""
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QKeyEvent, QMouseEvent
+        from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton
+
+        window = QMainWindow()
+        window.resize(900, 700)
+        window.setCentralWidget(QPushButton("elsewhere"))
+        indicator = ActivityIndicator(JobManager(), Settings())
+        indicator.timer.stop()
+        window.statusBar().addPermanentWidget(indicator)
+        window.show()
+        indicator.toggle_popup()
+        popup = indicator.popup
+        choice = popup.unload_minutes
+        choice.showPopup()
+        app.processEvents()
+        view = choice.view()
+        self.assertIsNotNone(QApplication.activePopupWidget())
+        far = QPointF(popup.mapToGlobal(QPoint(0, 0))) - QPointF(200, 200)  # well outside the popover
+        press = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(2, 2), far,
+                            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        app.sendEvent(view.viewport(), press)
+        self.assertTrue(popup.isVisible(), "a click in the dropdown list is not a click outside")
+        app.sendEvent(view, QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        self.assertTrue(popup.isVisible(), "Esc closes the list first, not the popover")
+        choice.hidePopup()
+        choice.setCurrentIndex(choice.findData(15))
+        self.assertEqual(indicator.settings.local_llm_unload_after, 15 * 60)
+        popup.close()
+        window.close()
+
     def test_popup_is_a_panel_in_the_window_and_closes_like_a_popover(self):
         from PySide6.QtCore import QPointF
         from PySide6.QtGui import QKeyEvent, QMouseEvent

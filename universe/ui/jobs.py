@@ -638,13 +638,17 @@ class ActivityPopup(QFrame):
         # No setFocus() here: in a full-screen window on macOS it pulls the app forward
         # and switches Spaces. Esc reaches the app-wide filter wherever the focus is.
         QApplication.instance().installEventFilter(self)
-        QTimer.singleShot(0, self._fit)  # fonts and styles settle once shown: measure again then
+        QTimer.singleShot(0, self, self._fit)  # fonts and styles settle once shown: measure again then (dropped if we go first)
 
     def hideEvent(self, event) -> None:
         QApplication.instance().removeEventFilter(self)
         super().hideEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
+        # A dropdown list or menu opened from inside (a value choice, Add app) is a window of its own
+        # that may reach past the popover: clicks and Esc there belong to it, not to "outside".
+        if QApplication.activePopupWidget() is not None or (isinstance(obj, QWidget) and obj.window() is not self.window()):
+            return False
         if event.type() == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget):
             inside = QRect(self.mapToGlobal(QPoint(0, 0)), self.size()).contains(event.globalPosition().toPoint())
             on_label = obj is self.indicator.label  # its own click toggles it shut
