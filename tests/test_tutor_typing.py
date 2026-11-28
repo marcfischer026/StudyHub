@@ -102,7 +102,7 @@ class AnswerFieldTests(unittest.TestCase):
     def test_calculator_only_when_switched_on(self):
         self.assertEqual(self.type("10*5="), "10*5=")
         self.panel.input.clear()
-        self.panel.calc_btn.setChecked(True)
+        self.panel.calc.setChecked(True)
         self.assertEqual(self.type("10*5="), "10*5=50")
 
 

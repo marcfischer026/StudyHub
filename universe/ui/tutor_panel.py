@@ -27,13 +27,16 @@ from ..services.learning_path import LearningPath
 from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
 from ..storage import Lecture, Subject
-from . import style
+from . import icons, style
 from .claude_panel import ScopedPanel, button_row, same_subject, text_label
 from .guide_panel import markdown_html
 from .rich_text import RichBrowser
 from .workers import Worker, run
 
 WHOLE_COURSE = "Whole course"
+ASK = "Ask a question or answer the tutor…"
+ASK_CALC = "Ask or answer · sums like 10*5= work themselves out"
+CALC_OFF = "#8e8e93"  # the system's grey: readable on the light and the dark field without shouting
 UNAVAILABLE = "No local AI is running. Start LM Studio's local server (Settings → Local AI) and send again."
 
 
@@ -85,13 +88,15 @@ class TutorPanel(ScopedPanel):
         self.browser.document().setDocumentMargin(14)
         self.browser.document().setDefaultStyleSheet("p { margin-top: 0; margin-bottom: 10px; } li { margin-bottom: 4px; }")
         self.browser.anchorClicked.connect(self.open_link)
-        self.input = QLineEdit(placeholderText="Ask a question or answer the tutor…", objectName="searchField")
+        self.input = QLineEdit(placeholderText=ASK, objectName="searchField")
         self.input.returnPressed.connect(self.send)
         self.input.textEdited.connect(self._typed)
         self._fixing = False
-        self.calc_btn = QToolButton(text="🧮 Calculator", checkable=True)
-        self.calc_btn.setToolTip("Calculator: type a sum with = at its end, e.g. 10*5=, and the result appears.\nRemembered for each subject: handy for maths.")
-        self.calc_btn.toggled.connect(self._calculator_toggled)
+        # The calculator is a quiet icon at the end of the answer field: grey while off, accent while on.
+        self.calc = self.input.addAction(icons.icon("calculator", CALC_OFF), QLineEdit.ActionPosition.TrailingPosition)
+        self.calc.setCheckable(True)
+        self.calc.setToolTip("Calculator: type a sum ending in =, e.g. 10*5=, and the result appears.\nRemembered for each subject.")
+        self.calc.toggled.connect(self._calculator_toggled)
         self.send_btn = QPushButton("Send")
         self.send_btn.clicked.connect(self.send)
         self.hint = text_label(muted=True)
@@ -106,7 +111,6 @@ class TutorPanel(ScopedPanel):
         setup.addWidget(self.language)
         ask = QHBoxLayout()
         ask.addWidget(self.input, 1)
-        ask.addWidget(self.calc_btn)
         ask.addWidget(self.send_btn)
         layout.addLayout(setup)
         layout.addWidget(button_row(self.start_btn, self.new_btn, self.podcast_btn))
@@ -328,7 +332,7 @@ class TutorPanel(ScopedPanel):
         if self._fixing or cursor == 0:
             return
         last = text[cursor - 1]
-        if last == "=" and self.calc_btn.isChecked():
+        if last == "=" and self.calc.isChecked():
             result = calculator.result_for(text[:cursor])
             if result is not None:
                 self._replace(cursor, cursor, result)
@@ -371,11 +375,18 @@ class TutorPanel(ScopedPanel):
 
     def _show_calculator(self) -> None:
         on = self.subject is not None and self.subject.name in getattr(self.settings, "calculator_subjects", [])
-        self.calc_btn.blockSignals(True)
-        self.calc_btn.setChecked(on)
-        self.calc_btn.blockSignals(False)
+        self.calc.blockSignals(True)
+        self.calc.setChecked(on)
+        self.calc.blockSignals(False)
+        self._show_calc_state(on)
+
+    def _show_calc_state(self, on: bool) -> None:
+        # The field's action button paints the icon's off state only: the colour is swapped by hand.
+        self.calc.setIcon(icons.icon("calculator", icons.ACCENT if on else CALC_OFF))
+        self.input.setPlaceholderText(ASK_CALC if on else ASK)
 
     def _calculator_toggled(self, on: bool) -> None:
+        self._show_calc_state(on)
         if self.subject is None:
             return
         names = [name for name in self.settings.calculator_subjects if name != self.subject.name]
