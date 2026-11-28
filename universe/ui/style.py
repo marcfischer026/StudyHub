@@ -345,6 +345,23 @@ def stylesheet(t: Tokens | None = None) -> str:
     QProgressBar#activityBar::chunk {{ border-radius: {s}px; background: {t.accent_fill}; }}
     QFrame#activityPopup {{ background: palette(window); border: 1px solid {t.border}; border-radius: {l}px; }}
     QFrame#rule {{ color: {t.border}; }}
+    /* Efficiency page (efficiency_panel.py): grouped lists like System Settings. */
+    QFrame#effGroup {{ background: {t.card}; border: 1px solid {t.border}; border-radius: {l}px; }}
+    QFrame#effSeparator {{ background: {t.border}; border: none; }}
+    QWidget#effRow, QWidget#effRow QLabel {{ background: transparent; }}
+    QLabel#effTitle {{ font-size: 13px; color: {t.text}; }}
+    QLabel#effImpact {{ font-size: 11px; color: {t.muted}; }}
+    QLabel#effSection {{ font-size: 10px; font-weight: 600; letter-spacing: 0.6px; color: {t.muted}; }}
+    QLabel#effCaption {{ font-size: 11px; color: {t.muted}; }}
+    QToolButton#effMode {{
+        background: {t.hover}; border: 2px solid transparent; border-radius: {l}px;
+        padding: 5px 3px; color: {t.text}; font-size: 12px;
+    }}
+    QToolButton#effMode:hover:!checked {{ border: 2px solid {t.border}; }}
+    QToolButton#effMode:checked {{ background: {t.card}; border: 2px solid {t.accent}; color: {t.accent}; font-weight: 600; }}
+    QComboBox#effValue {{ border: none; background: transparent; color: {t.muted}; padding: 0 4px; }}
+    QComboBox#effValue:hover {{ background: {t.hover}; border-radius: {s}px; }}
+    QComboBox#effValue::drop-down {{ border: none; width: 0px; }}
     QListWidget#documentList::item {{ border-radius: {s}px; }}
     QListWidget#documentList::item:hover {{ background: {t.hover}; }}
     QListWidget#documentList::item:selected {{ background: {t.hover}; border: 1px solid {t.accent}; }}

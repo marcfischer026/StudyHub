@@ -566,14 +566,18 @@ class ActivityPopup(QFrame):
         self.page_buttons.button(indicator.page).setChecked(True)
         self.page_buttons.idClicked.connect(self.show_page)
         switch_row = QHBoxLayout()
+        switch_row.addStretch()
         switch_row.addWidget(track)
         switch_row.addStretch()
+        self.head = QWidget()
+        head.setContentsMargins(0, 0, 0, 0)
+        self.head.setLayout(head)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(8)
-        outer.addLayout(head)
+        outer.setSpacing(10)
         outer.addLayout(switch_row)
+        outer.addWidget(self.head)
         for page in self.pages:
             outer.addWidget(page)
 
@@ -601,8 +605,8 @@ class ActivityPopup(QFrame):
         self.indicator.page = index
         for i, page in enumerate(self.pages):
             page.setVisible(i == index)
-        self.setMinimumWidth(440 if index == 1 else 380)
-        self.title.setText("Efficiency" if index == 1 else "Local AI activity")
+        self.setMinimumWidth(400 if index == 1 else 380)
+        self.head.setVisible(index == 0)  # title, Overview and Pause belong to what runs, not to the settings
         if index == 1:
             self.efficiency.refresh()
         self.refresh()
@@ -793,7 +797,7 @@ class ActivityPopup(QFrame):
             inner = width - 32  # the popover's side margins
             content = self.efficiency.layout().totalHeightForWidth(inner)
             content = content if content > 0 else self.efficiency.sizeHint().height()
-            others = 110  # title row, page switch, margins
+            others = 70  # page switch and margins
             self.efficiency_scroll.setFixedHeight(max(120, min(content, room - others)))
         height = self.layout().totalHeightForWidth(width)  # wrapped labels at the real width
         if height <= 0 or self.efficiency_scroll.isVisibleTo(self):  # no height-for-width (the scroll area has none)
