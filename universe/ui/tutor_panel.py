@@ -14,6 +14,7 @@ from __future__ import annotations
 import html
 import re
 import time
+from urllib.parse import quote, unquote
 from datetime import datetime
 
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl, Signal
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLab
 from shiboken6 import isValid
 
 from ..config import Settings
-from ..services import calculator, focus_timer, learning_path, spelling, tutor
+from ..services import app_focus, calculator, focus_timer, learning_path, spelling, tutor
 from ..services.learning_path import LearningPath
 from ..services.study_store import StudyStore
 from ..services.vector_index import Hit, SubjectIndex, get_embedder
@@ -80,6 +81,9 @@ class TutorPanel(ScopedPanel):
         # The camera check (Efficiency menu, off by default) runs only during a focus block.
         self.attention = AttentionWatch(self.settings, self)
         self.attention.problem.connect(self._camera_problem)
+        # Which app is in front, every few seconds during a focus block (no camera, no permission needed).
+        self.apps = app_focus.AppMeter()
+        self._app_clock = QTimer(self, interval=app_focus.CHECK_EVERY * 1000, timeout=self._look_at_apps)
         self.focus = self._build_focus()
         self.mode.currentIndexChanged.connect(self._show_saved_path)
         self.topic.currentTextChanged.connect(self._show_saved_path)
@@ -553,15 +557,25 @@ class TutorPanel(ScopedPanel):
         elif t.reason == "tired":
             why = "Your answers are getting less sure: a short break now helps more than going on."
         elif t.reason == "drifting":
-            why = "You look away more and more: focus is fading, a short break brings it back."
+            why = self._drift_words(t.drift_why)
         else:
             why = f"{t.focus_minutes + t.extra} minutes of focus done."
+        app = t.drift_why if t.reason == "drifting" and t.drift_why not in ("", "phone", "away") else ""
+        wrong = f" &nbsp;·&nbsp; <a href='apps:learning:{quote(app)}' style='color:{c['muted']}'>{html.escape(app)} is for learning</a>" if app else ""
         return (
             f"<p style='margin-top: 8px'><b>⏱ Time for a break.</b> <span style='color:{c['muted']}'>{why} "
             "Answer first if you like, then:</span><br>"
             f"<a href='break:take' style='color:{c['accent']}'><b>Take a {self._break_length()}-min break</b></a>"
-            f" &nbsp;·&nbsp; <a href='break:snooze' style='color:{c['muted']}'>{focus_timer.SNOOZE} more minutes</a></p>"
+            f" &nbsp;·&nbsp; <a href='break:snooze' style='color:{c['muted']}'>{focus_timer.SNOOZE} more minutes</a>{wrong}</p>"
         )
+
+    @staticmethod
+    def _drift_words(why: str) -> str:
+        if why == "phone":
+            return "You keep reaching for your phone: a real break, phone included, helps more than half-learning."
+        if why in ("", "away"):
+            return "You look away more and more: focus is fading, a short break brings it back."
+        return f"{html.escape(why)} keeps pulling you away: take a proper break, then come back without it."
 
     def _break_length(self) -> int:
         t = self.timer
@@ -641,7 +655,10 @@ class TutorPanel(ScopedPanel):
 
     def _tick(self) -> None:
         before, now = self.timer.state, time.monotonic()
-        self.timer.observe(now, *self.attention.reading(now))
+        tired, why, gone = self.attention.reading(now)
+        if not why and getattr(self.settings, "app_watch", True):
+            why = self.apps.drift_app(now)  # the camera's reason (phone, looking away) comes first
+        self.timer.observe(now, tired, bool(why), gone, why)
         away = before in ("focus", "due") and self.timer.state == "idle"
         if away:
             self._end_block(now, "away")  # five minutes without a face: that was a break
@@ -649,6 +666,11 @@ class TutorPanel(ScopedPanel):
         if before in ("focus", "due") and state == "idle" and not away:
             self._end_block(now, "idle")
         self.attention.want(state in ("focus", "due"))
+        learning = state in ("focus", "due") and getattr(self.settings, "app_watch", True)
+        if learning and not self._app_clock.isActive():
+            self._app_clock.start()
+        elif not learning and self._app_clock.isActive():
+            self._app_clock.stop()
         # A due break makes no noise and waits for the end of the next reply (see _break_offered),
         # so it never interrupts the student mid-answer. Only the end of a break calls them back.
         if state != before and state == "back":
@@ -710,6 +732,39 @@ class TutorPanel(ScopedPanel):
         if self.history and not self.busy and self.subject is not None:
             self._ask(focus_timer.recall_prompt(False), auto=True, german=focus_timer.recall_prompt(True))
 
+    def _look_at_apps(self) -> None:
+        front = app_focus.frontmost()
+        if front is None:
+            return
+        name, own = front
+        now = time.monotonic()
+        what = app_focus.kind(name, own, self.settings.learning_apps, self.settings.distracting_apps)
+        self.apps.add(now, name, what)
+        if what == "learning" and not own:
+            self.timer.present(now)  # reading the slides in Preview is learning too
+
+    def mark_app(self, name: str, as_learning: bool) -> None:
+        """The student says an app is for learning (or not): their word wins from now on."""
+        learning = [a for a in self.settings.learning_apps if a.casefold() != name.casefold()]
+        distracting = [a for a in self.settings.distracting_apps if a.casefold() != name.casefold()]
+        (learning if as_learning else distracting).append(name)
+        self.settings.learning_apps, self.settings.distracting_apps = learning, distracting
+        try:
+            self.settings.save()
+        except OSError as exc:
+            self.status.emit(f"Could not save the app lists: {exc}")
+        if as_learning:
+            for look in self.apps.looks:
+                if look.name.casefold() == name.casefold():
+                    look.kind, look.elsewhere = "learning", False
+            if self.timer.drift_why.casefold() == name.casefold() and self.timer.state == "due" and self.timer.reason == "drifting":
+                t = self.timer  # the reason was wrong: no break for it, and no shorter blocks either
+                t.state, t.reason, t.drifting, t.drift_why = "focus", "", False, ""
+            self.status.emit(f"{name} now counts as a learning app.")
+        self._render_focus()
+        self._render_in_place()
+        self.focusChanged.emit()
+
     def back_quietly(self) -> None:
         """Back from a break in the Practice tab: the next question there is the recall, no tutor turn needed."""
         self.timer.back(time.monotonic())
@@ -721,7 +776,8 @@ class TutorPanel(ScopedPanel):
         """One line about the break for the strip in other tabs; '' when there is nothing to say."""
         t, now = self.timer, time.monotonic()
         if t.state == "due":
-            why = {"tired": "your focus is fading", "drifting": "you look away more and more"}.get(t.reason, f"{t.focus_minutes + t.extra} minutes of focus done")
+            drift = {"phone": "the phone keeps coming out", "away": "you look away more and more", "": "you look away more and more"}.get(t.drift_why, f"{html.escape(t.drift_why)} keeps pulling you away")
+            why = {"tired": "your focus is fading", "drifting": drift}.get(t.reason, f"{t.focus_minutes + t.extra} minutes of focus done")
             return f"<b>⏱ Time for a {self._break_length()}-min break</b> · {why}."
         if t.state == "break":
             left = t.left(now)
@@ -742,6 +798,8 @@ class TutorPanel(ScopedPanel):
         if t.started <= 0 or now - t.started < 60:
             return
         camera = self.attention.finish_block(t.started) if self.attention.state == "on" else {}
+        apps = self.apps.summary(t.started)
+        self.apps.reset()
         fields = {
             "minutes": round((now - t.started) / 60, 1),
             "planned": t.focus_minutes + t.extra,
@@ -752,6 +810,8 @@ class TutorPanel(ScopedPanel):
         }
         if camera:
             fields["camera"] = camera
+        if apps.get("elsewhere"):
+            fields["apps"] = apps
         if self.subject is None:
             return
         try:
@@ -891,6 +951,11 @@ class TutorPanel(ScopedPanel):
             return
         if kind == "mode":
             self.start_mode(rest)
+            return
+        if kind == "apps":
+            what, _, name = rest.partition(":")
+            if name:
+                self.mark_app(unquote(name), what == "learning")
             return
         if kind == "break":
             if rest == "take":

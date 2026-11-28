@@ -147,15 +147,15 @@ class AttentionWatch(QObject):
         if self.wanted and isinstance(sample, Sample):
             self.meter.add(sample)
 
-    def reading(self, now: float | None = None) -> tuple[bool, bool, float | None]:
-        """(tired, drifting, seconds without a face) for the break timer; calm and unknown while off."""
+    def reading(self, now: float | None = None) -> tuple[bool, str, float | None]:
+        """(tired, why focus drifts or '', seconds without a face) for the break timer; calm and unknown while off."""
         if self.state != "on":
-            return False, False, None
+            return False, "", None
         now = time.monotonic() if now is None else now
         # in bursts the gaps between looks are not absences; and the first readings take a moment to come
         known = not getattr(self.settings, "camera_pulsed", False) and self.meter.started is not None
         gone = self.meter.gone_for(now) if known else None
-        return self.meter.fatigued(now), self.meter.drifting(now), gone
+        return self.meter.fatigued(now), self.meter.drift_reason(now), gone
 
     def finish_block(self, since: float) -> dict:
         """The numbers of the block that just ended; the usual level learns from calm blocks."""

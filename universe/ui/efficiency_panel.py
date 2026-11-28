@@ -11,8 +11,10 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QProgressBar,
     QSizePolicy,
     QSpinBox,
@@ -100,6 +102,8 @@ class EfficiencyPanel(QWidget):
                     layout.addWidget(self._row(f))
                     if f.key == "camera_pulsed":
                         layout.addWidget(self.camera_note)  # right under the camera's own switches
+                    if f.key == "app_watch":
+                        layout.addWidget(self._build_app_lists())
 
         # --- automatic saver -----------------------------------------------------
         heading = QLabel("Low battery")
@@ -121,6 +125,37 @@ class EfficiencyPanel(QWidget):
         layout.addLayout(auto_row)
         layout.addWidget(self.auto_note)
         self.refresh()
+
+    def _build_app_lists(self) -> QWidget:
+        """Two short lists the student keeps: apps that are for learning, apps that distract. Comma-separated."""
+        box = QWidget()
+        grid = QGridLayout(box)
+        grid.setContentsMargins(18, 0, 0, 2)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(4)
+        self.learning_apps = QLineEdit(objectName="searchField", placeholderText="e.g. Safari, Spotify")
+        self.distracting_apps = QLineEdit(objectName="searchField", placeholderText="e.g. Mail")
+        for row, (label, field, key) in enumerate(
+            (("Also for learning", self.learning_apps, "learning_apps"), ("Also distracting", self.distracting_apps, "distracting_apps"))
+        ):
+            text = QLabel(label, objectName="muted")
+            grid.addWidget(text, row, 0)
+            grid.addWidget(field, row, 1)
+            field.editingFinished.connect(lambda f=field, k=key: self._save_apps(f, k))
+        note = QLabel("Messengers, social media, games and streaming count as distracting; PDF readers, notes and "
+                      "calculators as learning; anything else after two minutes in a row.", wordWrap=True, objectName="muted")
+        grid.addWidget(note, 2, 0, 1, 2)
+        self.app_lists = box
+        return box
+
+    def _save_apps(self, field: QLineEdit, key: str) -> None:
+        names = [name.strip() for name in field.text().split(",") if name.strip()]
+        if names == list(getattr(self.settings, key)):
+            return
+        setattr(self.settings, key, names)
+        other = "distracting_apps" if key == "learning_apps" else "learning_apps"  # one app, one list
+        setattr(self.settings, other, [a for a in getattr(self.settings, other) if a.casefold() not in {n.casefold() for n in names}])
+        self._saved()
 
     def _row(self, f: efficiency.Feature) -> QWidget:
         row = QWidget()
@@ -176,6 +211,10 @@ class EfficiencyPanel(QWidget):
             switch._set(1.0 if switch.isChecked() else 0.0)
             switch.blockSignals(False)
         self._rows["camera_pulsed"].setVisible(bool(s.camera_focus))
+        self.app_lists.setVisible(bool(s.app_watch))
+        for field, key in ((self.learning_apps, "learning_apps"), (self.distracting_apps, "distracting_apps")):
+            if not field.hasFocus():
+                field.setText(", ".join(getattr(s, key)))
         self.switches["ai_recheck"].setEnabled(bool(s.local_ai))
         current = efficiency.current_profile(s)
         for key, button in self._profile_buttons.items():

@@ -204,3 +204,89 @@ class EfficiencyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PhoneAndAppTests(unittest.TestCase):
+    def test_looking_down_at_paper_is_fine_for_long(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 2, pitch=35, held="paper")
+        t = feed(meter, t, 6 * MIN, pitch=35)
+        self.assertEqual(meter.drift_reason(t), "")
+        self.assertGreater(meter.summary(0)["down"], 0.9)
+
+    def test_looking_down_with_nothing_seen_counts_as_away_after_a_while(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 3 * MIN, pitch=35)
+        self.assertEqual(meter.drift_reason(t), "", "three minutes are given the benefit of the doubt")
+        t = feed(meter, t, 4 * MIN, pitch=35)
+        self.assertEqual(meter.drift_reason(t), "away")
+
+    def test_a_phone_in_hand_breaks_focus_quickly(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 2 * MIN)
+        t = feed(meter, t, 2, pitch=35, held="phone")
+        t = feed(meter, t, 40, pitch=35)
+        self.assertEqual(meter.drift_reason(t), "phone")
+        self.assertIn("on the phone", describe(meter.summary(0)))
+
+    def test_vision_labels_phone_beats_paper(self):
+        from universe.services.camera_attention import held_from
+
+        class Label:
+            def __init__(self, name, confidence):
+                self.name, self.c = name, confidence
+
+            def identifier(self):
+                return self.name
+
+            def confidence(self):
+                return self.c
+
+        self.assertEqual(held_from([Label("phone", 0.6), Label("document", 0.5)]), "phone")
+        self.assertEqual(held_from([Label("handwriting", 0.5), Label("phone", 0.1)]), "paper")
+        self.assertEqual(held_from([Label("dog", 0.9)]), "")
+
+    def test_app_kinds_and_the_students_own_lists(self):
+        from universe.services import app_focus
+
+        self.assertEqual(app_focus.kind("WhatsApp", False), "distracting")
+        self.assertEqual(app_focus.kind("Preview", False), "learning")
+        self.assertEqual(app_focus.kind("Safari", False), "other")
+        self.assertEqual(app_focus.kind("Python", True), "learning", "UniVerse itself")
+        self.assertEqual(app_focus.kind("Safari", False, learning=["safari"]), "learning")
+        self.assertEqual(app_focus.kind("Mail", False, learning=["Mail"]), "learning", "their word wins")
+
+    def test_distracting_apps_count_at_once_others_after_a_grace(self):
+        from universe.services import app_focus
+
+        meter = app_focus.AppMeter()
+        t = 0
+        for _ in range(12):
+            meter.add(t, "UniVerse", "learning")
+            t += 5
+        for _ in range(14):
+            meter.add(t, "WhatsApp", "distracting")
+            t += 5
+        self.assertEqual(meter.drift_app(t), "WhatsApp")
+        meter = app_focus.AppMeter()
+        for _ in range(20):
+            meter.add(t, "Safari", "other")
+            t += 5
+        self.assertEqual(meter.drift_app(t), "", "a short look up is fine")
+        for _ in range(30):
+            meter.add(t, "Safari", "other")
+            t += 5
+        self.assertEqual(meter.drift_app(t), "Safari")
+        self.assertIn("Safari", app_focus.describe(meter.summary(0)))
+
+    def test_drift_reason_reaches_the_timer_and_the_report(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(12 * MIN, tired=False, drifting=True, gone=0, why="WhatsApp")
+        self.assertEqual(t.tick(12 * MIN), "due")
+        self.assertEqual((t.reason, t.drift_why), ("drifting", "WhatsApp"))
+        events = [{"type": "focus", "at": "2026-11-20T09:30:00+00:00", "minutes": 20, "ended": "drifting",
+                   "apps": {"elsewhere": 0.3, "apps": [["WhatsApp", 4.0]]}, "camera": {"screen": 0.6, "phone_min": 2.5}}]
+        text = "\n".join(focus_timer.focus_report(events))
+        self.assertIn("WhatsApp 4 min", text)
+        self.assertIn("Phone in hand", text)

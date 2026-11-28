@@ -58,7 +58,8 @@ class FocusTimer:
     scores: list[float] = field(default_factory=list)  # accuracy of each finished block
     break_minutes: int = SHORT_BREAK
     eyes_tired: bool = False  # the camera sees fatigue right now (attention.AttentionMeter.fatigued)
-    drifting: bool = False  # the camera sees the student look away much of the time
+    drifting: bool = False  # the camera or the app check sees attention going elsewhere
+    drift_why: str = ""  # "phone", "away", or the name of the app pulling focus away
 
     # --- what the student does ---------------------------------------------
 
@@ -92,15 +93,22 @@ class FocusTimer:
             self.extra = max(0, int(elapsed + SNOOZE - self.focus_minutes + 0.999))
             self.state, self.reason = "focus", self.reason if self.reason in ("tired", "drifting") else ""
 
-    def observe(self, now: float, tired: bool, drifting: bool, gone: float | None) -> None:
-        """What the camera sees: fatigue, drifting off, seconds without a face (None: not known)."""
+    def observe(self, now: float, tired: bool, drifting: bool, gone: float | None, why: str = "") -> None:
+        """What the camera and the app check see: fatigue, drifting off and why, seconds without a face (None: not known)."""
         self.eyes_tired, self.drifting = tired, drifting
+        if drifting and why:
+            self.drift_why = why
         if self.state not in ("focus", "due") or gone is None:
             return
         if gone >= GONE_BREAK:
             self.state = "idle"  # up and away for long: that rest already happened
         elif gone < 60:
             self.last_active = now  # in front of the screen, reading: that is learning too, typed or not
+
+    def present(self, now: float) -> None:
+        """Learning without typing, e.g. reading the slides in a PDF app: the block goes on."""
+        if self.state in ("focus", "due"):
+            self.last_active = now
 
     def back(self, now: float) -> None:
         self._focus(now)
@@ -147,6 +155,7 @@ class FocusTimer:
 
     def _focus(self, now: float) -> None:
         self.eyes_tired = self.drifting = False
+        self.drift_why = ""
         self.state, self.started, self.reason, self.extra, self.results = "focus", now, "", 0, []
 
     def _adapt(self) -> None:
@@ -170,7 +179,7 @@ def recall_prompt(german: bool) -> str:
 
 # --- the record for Claude -----------------------------------------------------------
 
-ENDINGS = {"time": "on time", "tired": "tired", "drifting": "drifting off", "break": "break taken early", "idle": "stopped", "away": "walked away"}
+ENDINGS = {"time": "on time", "tired": "tired", "drifting": "drifting off (phone, other apps or looking away)", "break": "break taken early", "idle": "stopped", "away": "walked away"}
 PARTS_OF_DAY = ((5, "morning"), (12, "afternoon"), (17, "evening"), (22, "night"))
 
 
@@ -187,6 +196,7 @@ def focus_report(events: list[dict]) -> list[str]:
     the camera saw. Built from the "focus" events the Tutor writes after each block."""
     from datetime import datetime
 
+    from .app_focus import describe as describe_apps
     from .attention import describe
 
     blocks = []
@@ -244,9 +254,22 @@ def focus_report(events: list[dict]) -> list[str]:
             text += f", eyes closed {sum(perclos) / len(perclos):.0%} on average (above about 15 % means tired)"
         lines.append(text + f", {yawns} yawns in all.")
 
+    elsewhere = [e["apps"] for _, e in blocks if isinstance(e.get("apps"), dict) and e["apps"]]
+    if elsewhere:
+        totals: dict[str, float] = {}
+        for apps in elsewhere:
+            for name, minutes_there in apps.get("apps") or ():
+                totals[name] = totals.get(name, 0) + float(minutes_there)
+        share = sum(a.get("elsewhere", 0) for a in elsewhere) / len(elsewhere)
+        top = ", ".join(f"{name} {m:.0f} min" for name, m in sorted(totals.items(), key=lambda kv: -kv[1])[:4])
+        lines.append(f"- Other apps during focus blocks: {share:.0%} of the time on average" + (f"; most: {top}" if top else "") + ".")
+    phone = sum(float((e.get("camera") or {}).get("phone_min") or 0) for _, e in blocks)
+    if phone:
+        lines.append(f"- Phone in hand during focus blocks (camera): {phone:.0f} min in all.")
+
     lines.append("- Latest blocks:")
     for at, e in blocks[-8:][::-1]:
-        camera = describe(e.get("camera") or {})
+        camera = "; ".join(x for x in (describe(e.get("camera") or {}), describe_apps(e.get("apps") or {})) if x)
         answers = f", {e.get('right', 0)}/{e.get('answers', 0)} right" if e.get("answers") else ""
         lines.append(f"  - {at:%a %d %b %H:%M}: {float(e.get('minutes') or 0):.0f} min{answers}, {ENDINGS.get(e.get('ended', ''), e.get('ended', ''))}" + (f"; {camera}" if camera else ""))
     return lines

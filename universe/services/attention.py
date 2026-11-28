@@ -4,7 +4,10 @@ The camera half (camera_attention.py) hands in one ``Sample`` every half second 
 face there, where does it point, how open are the eyes and the mouth. This file turns those
 into what the break timer and the Claude export can use:
 
-* **Where you look:** at the screen, down (writing on paper, which is fine), away, or gone.
+* **Where you look:** at the screen, down, away, or gone. Down is split by what the camera
+  sees in the frame (Vision's image classifier, only while looking down): a phone counts as
+  distraction, paper, a pen or handwriting as note-taking, which is fine. Down with nothing
+  recognised is given the benefit of the doubt for DOWN_UNSURE seconds, then counts as away.
 * **PERCLOS:** the share of time the eyes are at least about 80 % closed, over a minute. The
   most reliable camera sign of fatigue (Wierwille & Ellsworth 1994; Dinges et al. 1998).
   Normal blinks last 0.1–0.3 s and barely count; tired eyes stay shut longer.
@@ -33,6 +36,8 @@ TIRED_FLOOR = 0.15  # PERCLOS above this is tired whatever the usual level
 TIRED_FACTOR = 1.8  # or this many times the usual level
 AWAY_SHARE = 0.4  # looking away or gone this much of the last minutes: focus drifts
 GONE_BREAK = 5 * 60  # seconds without a face during a focus block: that was a break
+DOWN_UNSURE = 3 * 60  # looking down this long with no paper or pen in sight counts as away
+PHONE_SECONDS = 30  # this much phone in the last five minutes: focus is broken
 
 
 @dataclass
@@ -43,6 +48,7 @@ class Sample:
     pitch: float = 0.0  # degrees, positive = head down
     eyes: float | None = None  # eye openness, height / width of the eye contour
     mouth: float | None = None  # mouth openness, height / width of the lips
+    held: str = ""  # while looking down, what the frame shows: "phone", "paper" or "" (not looked or nothing found)
 
 
 @dataclass
@@ -55,6 +61,9 @@ class Minute:
     down: int = 0
     away: int = 0
     gone: int = 0
+    phone: int = 0
+    seconds: float = 0.0  # time the samples cover (the camera may run in bursts)
+    phone_seconds: float = 0.0
     closed: int = 0
     eyes_seen: int = 0
     yawns: int = 0
@@ -77,6 +86,9 @@ class AttentionMeter:
     _yawned: bool = False
     last_face: float | None = None
     started: float | None = None
+    _down_since: float | None = None
+    _down_kind: str = ""  # what this stretch of looking down was found to be
+    _last_t: float | None = None
 
     # --- input ------------------------------------------------------------------
 
@@ -85,9 +97,15 @@ class AttentionMeter:
             self.started = s.t
         if s.face:
             self.last_face = s.t
+        step = min(2.0, s.t - self._last_t) if self._last_t is not None else 0.0  # gaps between bursts are not time seen
+        self._last_t = s.t
         minute = self._minute(s.t)
         minute.samples += 1
-        setattr(minute, where(s), getattr(minute, where(s)) + 1)
+        minute.seconds += step
+        kind = self._kind(s)
+        setattr(minute, kind, getattr(minute, kind) + 1)
+        if kind == "phone":
+            minute.phone_seconds += step
         if s.face and s.eyes is not None and abs(s.yaw) < SCREEN_YAW * 1.5:
             self._open_window.append(s.eyes)
             self.open_level = _quantile(self._open_window, 0.8)
@@ -95,6 +113,26 @@ class AttentionMeter:
             if self.open_level and s.eyes < self.open_level * CLOSED:
                 minute.closed += 1
         self._watch_mouth(s, minute)
+
+    def _kind(self, s: Sample) -> str:
+        """Where the sample counts, with looking down judged by what the frame showed in this stretch."""
+        kind = where(s)
+        if kind != "down":
+            self._down_since, self._down_kind = None, ""
+            return kind
+        if self._down_since is None:
+            self._down_since = s.t
+        if s.held:
+            self._down_kind = s.held  # the latest look wins: the phone may be put away again
+        if self._down_kind == "phone":
+            return "phone"
+        if self._down_kind != "paper" and s.t - self._down_since > DOWN_UNSURE:
+            return "away"
+        return "down"
+
+    @property
+    def looking_down(self) -> bool:
+        return self._down_since is not None
 
     def _minute(self, t: float) -> Minute:
         if not self.minutes or t - self.minutes[-1].start >= WINDOW:
@@ -130,12 +168,18 @@ class AttentionMeter:
         return sum(m.yawns for m in self.recent(now, 5 * 60)) >= 3
 
     def drifting(self, now: float) -> bool:
-        """Looking away or gone for a large share of the last five minutes (looking down is writing, not drifting)."""
+        """The phone, or looking away for a large share of the last five minutes (see drift_reason)."""
+        return bool(self.drift_reason(now))
+
+    def drift_reason(self, now: float) -> str:
+        """'phone' when the phone keeps coming out, 'away' when the eyes are off the screen, else ''."""
         rows = self.recent(now, 5 * 60)
+        if sum(m.phone_seconds for m in rows) >= PHONE_SECONDS:
+            return "phone"
         samples = sum(m.samples for m in rows)
         if samples < 120:  # about a minute of readings
-            return False
-        return sum(m.away + m.gone for m in rows) / samples > AWAY_SHARE
+            return ""
+        return "away" if sum(m.away + m.gone + m.phone for m in rows) / samples > AWAY_SHARE else ""
 
     def gone_for(self, now: float) -> float:
         """Seconds since a face was last seen (0 while one is there)."""
@@ -156,6 +200,9 @@ class AttentionMeter:
             "away": round(sum(m.away + m.gone for m in rows) / samples, 2),
             "yawns": sum(m.yawns for m in rows),
         }
+        phone = sum(m.phone_seconds for m in rows)
+        if phone >= 5:
+            out["phone_min"] = round(phone / 60, 1)
         if seen >= 20:
             out["perclos"] = round(sum(m.closed for m in rows) / seen, 3)
         return out
@@ -169,7 +216,8 @@ class AttentionMeter:
     def reset(self) -> None:
         self.minutes.clear()
         self._mouth_since, self._yawned = None, False
-        self.last_face = self.started = None
+        self.last_face = self.started = self._last_t = None
+        self._down_since, self._down_kind = None, ""
 
 
 def where(s: Sample) -> str:
@@ -204,9 +252,11 @@ def describe(summary: dict) -> str:
         return ""
     parts = [f"at the screen {summary['screen']:.0%}"]
     if summary.get("down"):
-        parts.append(f"looking down (notes) {summary['down']:.0%}")
+        parts.append(f"looking down at notes {summary['down']:.0%}")
     if summary.get("away"):
         parts.append(f"away {summary['away']:.0%}")
+    if summary.get("phone_min"):
+        parts.append(f"on the phone {summary['phone_min']:g} min")
     if "perclos" in summary:
         parts.append(f"eyes closed {summary['perclos']:.0%}")
     if summary.get("yawns"):

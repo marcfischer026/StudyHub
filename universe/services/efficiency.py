@@ -32,8 +32,9 @@ class Feature:
 
 
 FEATURES = (
-    Feature("camera_focus", "Camera focus check", "Spots tired eyes and drifting off, so breaks come when they help most. No image is kept.", 2, "learning"),
+    Feature("camera_focus", "Camera focus check", "Spots tired eyes, the phone in your hand and drifting off, so breaks come when they help most. No image is kept.", 2, "learning"),
     Feature("camera_pulsed", "Camera in short bursts", "Looks 6 seconds out of every 30: about a fifth of the power, rougher readings.", -1, "learning"),
+    Feature("app_watch", "Notice other apps", "Counts time in messengers, social media or games during a focus block. Only the app's name is read.", 1, "learning"),
     Feature("ai_recheck", "Second look at wrong answers", "The local AI checks answers the automatic grader marked wrong.", 2, "learning"),
     Feature("tutor_spelling", "Spelling marks", "Underlines misspelled words in your answers.", 1, "learning"),
     Feature("live_check", "Live check while recording", "Transcribes a few seconds every 30 s to show what the microphone understands.", 2, "background"),
@@ -46,7 +47,7 @@ KEYS = tuple(f.key for f in FEATURES)
 PROFILES = {
     "max": {k: True for k in KEYS} | {"camera_pulsed": False},
     "balanced": {k: True for k in KEYS} | {"camera_pulsed": True},
-    "saver": {k: False for k in KEYS} | {"tutor_spelling": True, "camera_pulsed": True},
+    "saver": {k: False for k in KEYS} | {"tutor_spelling": True, "app_watch": True, "camera_pulsed": True},
 }
 PROFILE_NAMES = {"max": "Max learning", "balanced": "Balanced", "saver": "Battery saver"}
 

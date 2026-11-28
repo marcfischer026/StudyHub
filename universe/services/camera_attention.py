@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Callable
 
-from .attention import Sample, openness
+from .attention import Sample, openness, where
 
 try:  # macOS only
     import objc
@@ -33,7 +33,7 @@ try:  # macOS only
     from CoreMedia import CMTimeMake
     from dispatch import DISPATCH_QUEUE_SERIAL, dispatch_queue_create
     from Foundation import NSObject
-    from Vision import VNDetectFaceLandmarksRequest, VNImageRequestHandler
+    from Vision import VNClassifyImageRequest, VNDetectFaceLandmarksRequest, VNImageRequestHandler
 except ImportError:  # pragma: no cover - not on macOS or packages missing
     objc = None
 
@@ -41,6 +41,10 @@ except ImportError:  # pragma: no cover - not on macOS or packages missing
 NOT_ASKED, RESTRICTED, DENIED, ALLOWED = 0, 1, 2, 3
 FPS = 5  # what the camera delivers; Vision looks at every second or third of them
 EVERY = 0.4  # seconds between two looks at a frame
+CLASSIFY_EVERY = 4.0  # while looking down: seconds between two looks at what is in the frame
+PHONE_LABELS = ("phone",)
+PAPER_LABELS = ("handwriting", "pen", "document", "book", "newspaper", "checkbook")
+SURE = 0.25  # Vision's confidence a label needs to count
 
 
 def available() -> bool:
@@ -80,6 +84,18 @@ def sample_from(observations, t: float) -> Sample:
     return Sample(t=t, face=True, yaw=yaw, pitch=pitch, eyes=eyes, mouth=mouth)
 
 
+def held_from(observations) -> str:
+    """'phone', 'paper' or '' from Vision's image labels; a phone wins over paper next to it."""
+    found = {str(o.identifier()): float(o.confidence()) for o in (observations or ())}
+    phone = max((found.get(label, 0.0) for label in PHONE_LABELS), default=0.0)
+    paper = max((found.get(label, 0.0) for label in PAPER_LABELS), default=0.0)
+    if phone >= SURE and phone >= paper * 0.7:
+        return "phone"
+    if paper >= SURE:
+        return "paper"
+    return ""
+
+
 def _degrees(value) -> float:
     if value is None:
         return 0.0
@@ -108,6 +124,7 @@ if objc is not None:
                 return None
             self.callback = callback
             self.last = 0.0
+            self.last_classify = 0.0
             return self
 
         def captureOutput_didOutputSampleBuffer_fromConnection_(self, output, buffer, connection):
@@ -120,6 +137,12 @@ if objc is not None:
                 handler = VNImageRequestHandler.alloc().initWithCMSampleBuffer_options_(buffer, {})
                 ok, _error = handler.performRequests_error_([request], None)
                 sample = sample_from(request.results() if ok else None, now)
+                # Looking down: phone or paper? Only then, and only every few seconds: the classifier costs more.
+                if where(sample) == "down" and now - self.last_classify >= CLASSIFY_EVERY:
+                    self.last_classify = now
+                    classify = VNClassifyImageRequest.alloc().init()
+                    ok, _error = handler.performRequests_error_([classify], None)
+                    sample.held = held_from(classify.results() if ok else None)
             except Exception:  # a frame Vision cannot read: skip it, never crash the queue
                 return
             self.callback(sample)

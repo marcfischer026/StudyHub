@@ -93,6 +93,9 @@ class Settings:
     focus_minutes: int = 25  # Tutor tab: learned length of a focus block before a break (services/focus_timer.py)
     camera_focus: bool = False  # opt-in: the camera spots tired eyes and drifting off while learning (services/attention.py); no image is kept
     camera_pulsed: bool = False  # the camera runs in short bursts (6 s of every 30): far less power, rougher readings
+    app_watch: bool = True  # notice time in other apps (messengers, games…) during a focus block; only the app's name is read (services/app_focus.py)
+    learning_apps: list = field(default_factory=list)  # apps the student marked as learning apps, beyond the built-in ones
+    distracting_apps: list = field(default_factory=list)  # apps the student marked as distracting
     attention_perclos: float = 0.06  # the student's usual share of closed eyes, learned from calm focus blocks
     saver_below: int = 0  # Efficiency: on battery below this percent switch to Battery saver by itself; 0 = never
     saver_restore: dict = field(default_factory=dict)  # what the automatic Battery saver switched off, to bring it back
