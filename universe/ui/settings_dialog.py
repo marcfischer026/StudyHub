@@ -246,15 +246,15 @@ class SettingsDialog(QDialog):
         )
 
     def _tutor_tab(self) -> QWidget:
-        self.tutor_spelling = QCheckBox("Fix spelling as I type my answer (capitals and typos)")
+        self.tutor_spelling = QCheckBox("Underline spelling mistakes in my answer")
         self.tutor_spelling.setChecked(self.settings.tutor_spelling)
         return _form(
             (None, self.tutor_spelling),
             (
                 None,
                 _hint(
-                    "When a word is finished it gets its capital (German nouns, the start of a sentence) and an obvious "
-                    "typo is fixed. ⌘Z takes a fix back. Formulas and single letters stay as typed."
+                    "A faint dotted line marks a word that looks wrong (a missing capital, a typo); hover over it to see "
+                    "the suggestion. Nothing you type is changed. Formulas and single letters are left alone."
                 ),
             ),
             (None, _hint("The calculator (type 10*5= and the result appears) is switched on per subject, next to Send in the Tutor tab.")),

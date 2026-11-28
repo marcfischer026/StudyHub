@@ -1,6 +1,7 @@
-"""Spelling help for the Tutor's answer field: capitals and typos, fixed as a word is finished.
+"""Spelling help for the Tutor's answer field: capitals and typos, marked but never changed.
 
-Words are checked with the macOS spell checker (German nouns get their capital: "funktion" →
+The answer field underlines a word that looks wrong and shows the suggestion on hover; what the
+student typed stays exactly as typed. Words are checked with the macOS spell checker (German nouns get their capital: "funktion" →
 "Funktion"); a sentence starts with a capital. Without the spell checker (another platform,
 no pyobjc) only the sentence start is fixed. Math stays as typed: no word with digits, no
 single letters (variables, answer letters), nothing in capitals (acronyms) is touched.
@@ -72,15 +73,23 @@ def fix_word(word: str, before: str = "", language: str = "auto", checker: Check
     return fixed
 
 
-def fix_text(text: str, language: str = "auto", checker: Checker | None = None) -> str:
-    """Every word of ``text`` fixed, e.g. an answer sent before its last word was finished."""
-    out, last = [], 0
+def suggestions(text: str, language: str = "auto", checker: Checker | None = None) -> list[tuple[int, int, str]]:
+    """``(start, end, suggestion)`` for every word of ``text`` that looks misspelled. Nothing is changed."""
+    found = []
     for match in re.finditer(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", text):
         start, end = match.span()
-        if end < len(text) and (text[end].isdigit() or text[end] == "_") or start > 0 and (text[start - 1].isdigit() or text[start - 1] == "_"):
-            continue  # part of something like x2 or 3x: math, not a word
-        out.append(text[last:start])
-        out.append(fix_word(match.group(), text[:start], language, checker))
-        last = end
-    out.append(text[last:])
-    return "".join(out)
+        if end < len(text) and (text[end].isdigit() or text[end] == "_") or start > 0 and (text[start - 1].isdigit() or text[start - 1] in "_\\"):
+            continue  # part of something like x2, 3x or \frac: math, not a word
+        if text[:start].count("$") % 2:
+            continue  # inside $…$: a formula
+        fixed = fix_word(match.group(), text[:start], language, checker)
+        if fixed != match.group():
+            found.append((start, end, fixed))
+    return found
+
+
+def fix_text(text: str, language: str = "auto", checker: Checker | None = None) -> str:
+    """``text`` with every suggestion taken (the tests' way to see all suggestions at once)."""
+    for start, end, fixed in reversed(suggestions(text, language, checker)):
+        text = text[:start] + fixed + text[end:]
+    return text

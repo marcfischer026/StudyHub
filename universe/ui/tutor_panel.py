@@ -16,9 +16,9 @@ import re
 import time
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
-from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QVBoxLayout
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QInputMethodEvent, QPalette, QTextCharFormat
+from PySide6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QToolButton, QToolTip, QVBoxLayout
 from shiboken6 import isValid
 
 from ..config import Settings
@@ -92,6 +92,12 @@ class TutorPanel(ScopedPanel):
         self.input.returnPressed.connect(self.send)
         self.input.textEdited.connect(self._typed)
         self._fixing = False
+        # Spelling is only marked, never changed: a faint dotted line under a word, the suggestion on hover.
+        self._misspelled: list[tuple[int, int, str]] = []
+        self.input.textChanged.connect(self._mark_spelling)
+        self.input.cursorPositionChanged.connect(lambda _old, _new: self._mark_spelling())
+        self.input.installEventFilter(self)
+        self.language.currentIndexChanged.connect(lambda _i: self._mark_spelling())
         # The calculator is a quiet icon at the end of the answer field: grey while off, accent while on.
         self.calc = self.input.addAction(icons.icon("calculator", CALC_OFF), QLineEdit.ActionPosition.TrailingPosition)
         self.calc.setCheckable(True)
@@ -266,7 +272,6 @@ class TutorPanel(ScopedPanel):
         return search
 
     def send(self) -> None:
-        self._fix_last_word()
         text = self.input.text().strip()
         if text and not self.busy and self.subject is not None:
             self.input.clear()
@@ -328,7 +333,7 @@ class TutorPanel(ScopedPanel):
     # --- answer field: spelling and calculator -----------------------------------
 
     def _typed(self, text: str) -> None:
-        """A key in the answer field: a finished sum gets its result, a finished word its spelling."""
+        """A key in the answer field: a finished sum gets its result (spelling is only marked, see _mark_spelling)."""
         cursor = self.input.cursorPosition()
         if self._fixing or cursor == 0:
             return
@@ -338,27 +343,40 @@ class TutorPanel(ScopedPanel):
             if result is not None:
                 self._replace(cursor, cursor, result)
             return
-        if last.isspace() or last in ".,!?;:)":
-            self._fix_word_before(cursor - 1)
 
-    def _fix_last_word(self) -> None:
-        """Send fixes the word the student did not finish with a space."""
-        self._fix_word_before(len(self.input.text()))
+    def _mark_spelling(self) -> None:
+        """Underline the words that look misspelled; the word still being typed is left alone."""
+        text, cursor = self.input.text(), self.input.cursorPosition()
+        found = []
+        if getattr(self.settings, "tutor_spelling", True) and text.strip():
+            found = spelling.suggestions(text, self.language.currentData() or "auto", spelling.default_checker())
+            found = [item for item in found if item[1] != cursor]
+        if found == self._misspelled:
+            return
+        self._misspelled = found
+        line = QColor(style.DANGER)
+        line.setAlphaF(0.45)  # a hint, not an alarm
+        mark = QTextCharFormat()
+        mark.setUnderlineStyle(QTextCharFormat.UnderlineStyle.DotLine)
+        mark.setUnderlineColor(line)
+        # A QLineEdit takes text formats only through an input-method event; positions count from the cursor.
+        attributes = [QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.TextFormat, start - cursor, end - start, mark) for start, end, _ in found]
+        QApplication.sendEvent(self.input, QInputMethodEvent("", attributes))
 
-    def _fix_word_before(self, end: int) -> None:
-        if not getattr(self.settings, "tutor_spelling", True):
-            return
-        before = self.input.text()[:end]
-        match = _LAST_WORD.search(before)
-        if match is None:
-            return
-        start = match.start()
-        if start > 0 and (before[start - 1].isdigit() or before[start - 1] in "_\\") or before.count("$") % 2:
-            return  # part of a formula (x2, \frac, $…$): math stays as typed
-        word = match.group()
-        fixed = spelling.fix_word(word, before[:start], self.language.currentData() or "auto", spelling.default_checker())
-        if fixed != word:
-            self._replace(start, end, fixed)
+    def _suggestion_at(self, x: int) -> str | None:
+        position = self.input.cursorPositionAt(QPoint(x, self.input.height() // 2))
+        for start, end, fixed in self._misspelled:
+            if start <= position <= end:
+                return f"{self.input.text()[start:end]} → {fixed}"
+        return None
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.input and event.type() == QEvent.Type.ToolTip:
+            tip = self._suggestion_at(event.pos().x())
+            if tip:
+                QToolTip.showText(event.globalPos(), tip, self.input)
+                return True
+        return super().eventFilter(watched, event)
 
     def _replace(self, start: int, end: int, text: str) -> None:
         """Put ``text`` over start..end as an edit of its own: ⌘Z takes it back."""
@@ -817,8 +835,6 @@ class TutorPanel(ScopedPanel):
 _RIGHT = re.compile(r"^(richtig|genau|korrekt|stimmt|super|sehr gut|perfekt|exakt|correct|exactly|right|yes|great|perfect|excellent|well done)\b", re.I)
 _WRONG = re.compile(r"^(nicht ganz|fast|leider|falsch|nein|nicht richtig|not quite|almost|close|incorrect|wrong|no\b|unfortunately)", re.I)
 
-
-_LAST_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*$")
 
 _CHOICE_MARK = re.compile(r"\s+[✓✗] \((?:right|wrong; right is .*)\)$")  # the hint for the tutor, not for the student's eyes
 

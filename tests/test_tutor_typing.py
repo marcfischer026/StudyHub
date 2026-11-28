@@ -1,4 +1,4 @@
-"""Tests for the Tutor's answer field: spelling fixes and the calculator."""
+"""Tests for the Tutor's answer field: spelling marks and the calculator."""
 
 from __future__ import annotations
 
@@ -90,14 +90,23 @@ class AnswerFieldTests(unittest.TestCase):
         QTest.keyClicks(self.panel.input, text)
         return self.panel.input.text()
 
-    def test_words_are_fixed_as_they_are_finished_and_undo_takes_it_back(self):
-        self.assertEqual(self.type("die funktion "), "Die Funktion ")
-        QTest.keyClick(self.panel.input, Qt.Key_Z, Qt.ControlModifier)
-        self.assertEqual(self.panel.input.text(), "Die funktion ")
+    def test_words_are_only_marked_never_changed(self):
+        self.assertEqual(self.type("die funktion ist"), "die funktion ist")
+        marked = {self.panel.input.text()[start:end]: fixed for start, end, fixed in self.panel._misspelled}
+        self.assertEqual(marked, {"die": "Die", "funktion": "Funktion"})  # "ist" is still being typed
+
+    def test_hover_shows_the_suggestion(self):
+        self.type("die funktion ")
+        start = self.panel.input.text().index("funktion")
+        self.panel.input.setCursorPosition(start + 3)
+        x = self.panel.input.cursorRect().center().x()
+        self.panel.input.setCursorPosition(len(self.panel.input.text()))
+        self.assertEqual(self.panel._suggestion_at(x), "funktion → Funktion")
 
     def test_spelling_can_be_switched_off(self):
         self.panel.settings.tutor_spelling = False
         self.assertEqual(self.type("die funktion "), "die funktion ")
+        self.assertEqual(self.panel._misspelled, [])
 
     def test_calculator_only_when_switched_on(self):
         self.assertEqual(self.type("10*5="), "10*5=")

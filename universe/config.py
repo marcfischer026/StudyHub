@@ -91,7 +91,7 @@ class Settings:
     whisper_language: str = "auto"  # default; each subject can override it
     tutor_language: str = "auto"  # "auto" (the material's language), "de" or "en"
     focus_minutes: int = 25  # Tutor tab: learned length of a focus block before a break (services/focus_timer.py)
-    tutor_spelling: bool = True  # Tutor tab: fix capitals and typos in the answer field as a word is finished (services/spelling.py)
+    tutor_spelling: bool = True  # Tutor tab: underline misspelled words in the answer field, suggestion on hover; never changes them (services/spelling.py)
     calculator_subjects: list = field(default_factory=list)  # Tutor tab: subjects whose answer field works out "10*5=" (services/calculator.py)
     whisper_threads: int = 8
     sample_rate: int = 16_000  # whisper.cpp expects 16 kHz mono
