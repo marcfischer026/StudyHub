@@ -20,7 +20,7 @@ Nothing is judged before it can be: the first CALIBRATE looks at the screen lear
 this face's eyes are, and fatigue needs MIN_EYES looks (about a minute at the screen) in the
 last three minutes. Until then the meter says "calibrating", not "tired".
 
-While the tutor (the local AI) is writing its reply, and for WAIT_GRACE seconds after, the
+While the tutor (the local AI) is writing its reply, and a moment (WAIT_GRACE) after, the
 student has nothing to do but wait: looking away, the phone or nobody in front of the camera
 then count as "waiting", never as drifting. Fatigue still counts: the eyes are only measured
 at the screen anyway.
@@ -57,7 +57,7 @@ AWAY_SHARE = 0.4  # looking away or gone this much of the last minutes: focus dr
 GONE_BREAK = 5 * 60  # seconds without a face during a focus block: that was a break
 DOWN_UNSURE = 3 * 60  # looking down this long with no paper or pen in sight counts as away
 PHONE_SECONDS = 10  # this much phone in the last five minutes: focus is broken
-WAIT_GRACE = 15.0  # seconds after the tutor's reply that still count as waiting (putting the phone away)
+WAIT_GRACE = 5.0  # seconds after the tutor's reply that still count as waiting (the reply is quick: a moment to look back)
 
 
 @dataclass
