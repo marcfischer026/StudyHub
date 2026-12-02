@@ -20,7 +20,10 @@ and ten minutes without any message count as a break already taken.
 
 With the camera check on (attention.py), two more signs bring the break early: the eyes stay
 closed longer than the student's usual (PERCLOS) or they yawn again and again ("tired"), or
-they look away from the screen much of the time ("drifting"). Five minutes without a face in
+they look away from the screen much of the time ("drifting"). The plan the Tutor tab shows
+follows these signs: a tiring student sees the break come at the ten-minute mark and grow to ten
+minutes (fatigue needs more rest than a lapse of attention); a drifting one keeps the short
+break, with the phone left behind. Five minutes without a face in
 front of the camera count as a break already taken.
 """
 
@@ -31,6 +34,7 @@ from dataclasses import dataclass, field
 
 FOCUS_START, FOCUS_MIN, FOCUS_MAX, STEP = 25, 15, 50, 5
 SHORT_BREAK, LONG_BREAK, BLOCKS_PER_LONG = 5, 20, 4
+TIRED_BREAK = 10  # minutes: tired eyes or slipping answers need more rest than the usual five
 SNOOZE = 5  # minutes "a bit longer" adds
 IDLE = 10 * 60  # seconds without a message: the student is away, that is a break of its own
 EARLY_AFTER = 10 * 60  # an early break never comes before this many seconds of a block
@@ -60,6 +64,7 @@ class FocusTimer:
     eyes_tired: bool = False  # the camera sees fatigue right now (attention.AttentionMeter.fatigued)
     drifting: bool = False  # the camera or the app check sees attention going elsewhere
     drift_why: str = ""  # "phone", "away", or the name of the app pulling focus away
+    break_why: str = ""  # why the running break is as long as it is: "tired", "drifting", "long" or ""
 
     # --- what the student does ---------------------------------------------
 
@@ -79,11 +84,13 @@ class FocusTimer:
     def take_break(self, now: float) -> None:
         if self.state not in ("focus", "due"):
             return
+        self.break_minutes, self.break_why = self.next_break(), self.signs()
+        if self.break_minutes == LONG_BREAK:
+            self.break_why = "long"
         self._adapt()
         self.blocks += 1
         if self.results:
             self.scores.append(self._accuracy(self.results))
-        self.break_minutes = LONG_BREAK if self.blocks % BLOCKS_PER_LONG == 0 else SHORT_BREAK
         self.state, self.started, self.reason = "break", now, ""
 
     def snooze(self, now: float) -> None:
@@ -138,6 +145,45 @@ class FocusTimer:
         if self.state == "break":
             return max(0, math.ceil(self.break_minutes * 60 - (now - self.started)))
         return 0
+
+    # --- the plan the Tutor tab shows ------------------------------------------
+
+    def signs(self) -> str:
+        """What the camera, the app check and the answers say about this block: "tired", "drifting" or ""."""
+        if self.reason in ("tired", "drifting"):
+            return self.reason
+        if self.tired():
+            return "tired"
+        return "drifting" if self.drifting else ""
+
+    def next_break(self) -> int:
+        """Minutes the coming break should last: long after every fourth block, longer when tired."""
+        if (self.blocks + 1) % BLOCKS_PER_LONG == 0:
+            return LONG_BREAK
+        return TIRED_BREAK if self.signs() == "tired" else SHORT_BREAK
+
+    def plan(self, now: float) -> dict:
+        """When the next break comes and how long it is, fitted to the signs of this block.
+
+        in: seconds until it is suggested (0 once due) · minutes: its length · why: "time",
+        "tired" or "drifting" · early: it comes before the planned end of the block."""
+        why = self.signs()
+        if self.state == "due":
+            return {"in": 0, "minutes": self.next_break(), "why": self.reason or "time", "early": self.reason in ("tired", "drifting")}
+        left = self.left(now) if self.state == "focus" else 0
+        if self.state == "focus" and why and self.extra == 0:
+            soon = max(0, math.ceil(EARLY_AFTER - (now - self.started)))
+            if soon < left:
+                return {"in": soon, "minutes": self.next_break(), "why": why, "early": True}
+        return {"in": left, "minutes": self.next_break(), "why": "time", "early": False}
+
+    def break_tip(self) -> str:
+        """The tip for the running break, fitted to why it was needed."""
+        if self.break_why == "tired":
+            return TIPS[3]  # rest with closed eyes restores alertness
+        if self.break_why == "drifting" and self.drift_why == "phone":
+            return TIPS[2]
+        return TIPS[self.blocks % len(TIPS)]
 
     def tired(self) -> bool:
         """Answers are getting worse (below the student's usual level, or three of the last four wrong), or the camera sees tired eyes."""

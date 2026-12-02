@@ -561,6 +561,8 @@ class TutorPanel(ScopedPanel):
             why = self._drift_words(t.drift_why)
         else:
             why = f"{t.focus_minutes + t.extra} minutes of focus done."
+        if self._break_length() == focus_timer.TIRED_BREAK:
+            why += " Make it a longer one: tiredness needs more rest."
         app = t.drift_why if t.reason == "drifting" and t.drift_why not in ("", "phone", "away") else ""
         wrong = f" &nbsp;·&nbsp; <a href='apps:learning:{quote(app)}' style='color:{c['muted']}'>{html.escape(app)} is for learning</a>" if app else ""
         return (
@@ -579,8 +581,31 @@ class TutorPanel(ScopedPanel):
         return f"{html.escape(why)} keeps pulling you away: take a proper break, then come back without it."
 
     def _break_length(self) -> int:
+        return self.timer.next_break()
+
+    SIGN_WORDS = {"tired": "You're tiring", "drifting": "Attention is slipping"}
+
+    def _plan_text(self, now: float) -> str:
+        """The focus line: when the next break comes, how long it is, and what moved it."""
         t = self.timer
-        return focus_timer.LONG_BREAK if (t.blocks + 1) % focus_timer.BLOCKS_PER_LONG == 0 else focus_timer.SHORT_BREAK
+        plan = t.plan(now)
+        block = f"⏱ Focus block {t.blocks + 1}"
+        length = f"{plan['minutes']}-min break"
+        if t.state == "due":
+            return f"{block} · {length} suggested at the end of the tutor's reply"
+        minutes = (plan["in"] + 59) // 60
+        when = f"in {minutes} min" if minutes > 0 else "now"
+        if plan["early"]:
+            return f"{block} · {self.SIGN_WORDS[plan['why']]}: {length} {when}, earlier than planned"
+        if t.signs() == "tired" and plan["minutes"] == focus_timer.TIRED_BREAK:
+            return f"{block} · {length} {when}, longer because you're tiring"
+        return f"{block} · {length} {when}"
+
+    def _break_line(self, now: float) -> str:
+        t = self.timer
+        left = t.left(now)
+        why = {"tired": " · longer, to rest from tiredness", "long": " · the long one after four blocks"}.get(t.break_why, "")
+        return f"<b>Break · {left // 60}:{left % 60:02d}</b>{why} &nbsp;{t.break_tip()}"
 
     def _choice_html(self, index: int, turn: tutor.Turn, choice: tutor.Choice, c: dict) -> str:
         picked = self._picked(index)
@@ -715,16 +740,11 @@ class TutorPanel(ScopedPanel):
         elif not self._clock.isActive() or self._clock.interval() != interval:
             self._clock.start(interval)
         c = self._colors()
-        if state == "focus":
-            minutes = (t.left(now) + 59) // 60
-            text = f"⏱ Focus block {t.blocks + 1} · break in {minutes} min"
-            self.focus_label.setText(f"<span style='color:{c['muted']}'>{text}</span>")
-        elif state == "due":
-            self.focus_label.setText(f"<span style='color:{c['muted']}'>⏱ Focus block {t.blocks + 1} · a break is suggested at the end of the tutor's reply</span>")
+        if state in ("focus", "due"):
+            color = c["muted"] if not t.plan(now)["early"] and state == "focus" else c["accent"]
+            self.focus_label.setText(f"<span style='color:{color}'>{html.escape(self._plan_text(now))}</span>")
         elif state == "break":
-            left = t.left(now)
-            tip = focus_timer.TIPS[t.blocks % len(focus_timer.TIPS)]
-            self.focus_label.setText(f"<b>Break · {left // 60}:{left % 60:02d}</b> &nbsp;{tip}")
+            self.focus_label.setText(self._break_line(now))
         elif state == "back":
             self.focus_label.setText("<b>Break is over.</b> One question about what came before, then on.")
 
@@ -801,8 +821,7 @@ class TutorPanel(ScopedPanel):
             why = {"tired": "your focus is fading", "drifting": drift}.get(t.reason, f"{t.focus_minutes + t.extra} minutes of focus done")
             return f"<b>⏱ Time for a {self._break_length()}-min break</b> · {why}."
         if t.state == "break":
-            left = t.left(now)
-            return f"<b>Break · {left // 60}:{left % 60:02d}</b> &nbsp;{focus_timer.TIPS[t.blocks % len(focus_timer.TIPS)]}"
+            return self._break_line(now)
         if t.state == "back":
             return "<b>Break is over.</b> The next question is the recall: what do you still know?"
         return ""

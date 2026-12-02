@@ -79,5 +79,63 @@ class FocusTimerTests(unittest.TestCase):
         self.assertEqual(t.state, "focus")
 
 
+class SmartPlanTests(unittest.TestCase):
+    """The plan the Tutor tab shows follows the attention signs."""
+
+    def test_without_signs_the_plan_is_the_learned_block(self):
+        t = FocusTimer()
+        t.activity(0)
+        plan = t.plan(3 * MIN)
+        self.assertEqual((plan["in"], plan["minutes"], plan["why"], plan["early"]), (22 * MIN, 5, "time", False))
+
+    def test_tired_eyes_move_the_break_to_the_tick_and_make_it_longer(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(4 * MIN, tired=True, drifting=False, gone=0)
+        plan = t.plan(4 * MIN)
+        self.assertEqual((plan["in"], plan["minutes"], plan["why"], plan["early"]), (6 * MIN, focus_timer.TIRED_BREAK, "tired", True))
+        t.activity(10 * MIN)
+        t.observe(10 * MIN, tired=True, drifting=False, gone=0)
+        self.assertEqual(t.tick(10 * MIN), "due")
+        t.take_break(10 * MIN)
+        self.assertEqual((t.break_minutes, t.break_why), (focus_timer.TIRED_BREAK, "tired"))
+        self.assertEqual(t.break_tip(), focus_timer.TIPS[3])
+
+    def test_drifting_brings_the_break_early_but_keeps_it_short(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(2 * MIN, tired=False, drifting=True, gone=0, why="phone")
+        plan = t.plan(2 * MIN)
+        self.assertEqual((plan["in"], plan["minutes"], plan["why"]), (8 * MIN, 5, "drifting"))
+        t.take_break(2 * MIN)
+        self.assertEqual(t.break_tip(), focus_timer.TIPS[2], "phone away")
+
+    def test_signs_gone_the_plan_goes_back_to_normal(self):
+        t = FocusTimer()
+        t.activity(0)
+        t.observe(2 * MIN, tired=True, drifting=False, gone=0)
+        t.observe(3 * MIN, tired=False, drifting=False, gone=0)
+        self.assertFalse(t.plan(3 * MIN)["early"])
+        self.assertEqual(t.plan(3 * MIN)["minutes"], 5)
+
+    def test_after_snoozing_the_plan_keeps_the_promised_time(self):
+        t = FocusTimer()
+        t.activity(0)
+        for m in range(1, 26):
+            t.activity(m * MIN - 1)
+        t.tick(25 * MIN)
+        t.snooze(25 * MIN)
+        t.observe(26 * MIN, tired=True, drifting=False, gone=0)
+        plan = t.plan(26 * MIN)
+        self.assertFalse(plan["early"])
+        self.assertEqual(plan["in"], 4 * MIN)
+
+    def test_the_fourth_break_stays_long_even_when_tired(self):
+        t = FocusTimer(blocks=3)
+        t.activity(0)
+        t.observe(MIN, tired=True, drifting=False, gone=0)
+        self.assertEqual(t.next_break(), focus_timer.LONG_BREAK)
+
+
 if __name__ == "__main__":
     unittest.main()

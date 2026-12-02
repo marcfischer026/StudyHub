@@ -372,8 +372,12 @@ class AttentionPanel(QWidget):
         early = focus_timer.EARLY_AFTER / 60
         self.block_title.setText(f"Focus block · {minutes:.0f} of {length} min")
         self.block_gauge.set(minutes, early, float(length))
+        plan = timer.plan(now)
         if timer.state == "due":
-            self.block_note.setText("Break is due: take it after this answer.")
+            self.block_note.setText(f"Break is due: {plan['minutes']} min, take it after this answer.")
+        elif plan["early"]:
+            sign = "tiredness" if plan["why"] == "tired" else "slipping attention"
+            self.block_note.setText(f"Signs of {sign}: the break moves to the {early:.0f}-min tick and lasts {plan['minutes']} min.")
         elif minutes < early:
             self.block_note.setText(f"No early break before {early:.0f} min (the tick): a slow start is not tiredness.")
         else:
