@@ -23,6 +23,7 @@ WHERE = (
     ("screen", "At the screen", "#007AFF", "#0A84FF"),
     ("down", "Notes / desk", "#2A9DB0", "#30B0C7"),
     ("phone", "Phone", "#C26E00", "#CC780A"),
+    ("wait", "Waiting for tutor", "#8E5BD6", "#A47CE6"),
     ("away", "Away / no face", "#A1A1A6", "#636366"),
 )
 GOOD, WARN, BAD = ("#248A3D", "#30D158"), ("#B25000", "#FF9F0A"), ("#D70015", "#FF453A")
@@ -328,7 +329,8 @@ class AttentionPanel(QWidget):
         method = QLabel(
             "Eyes are measured only while you face the screen; looking down at notes lowers the lids and never counts. "
             "Blinks are ignored: only closures of 0.8 s and longer add up. The first ~20 s learn how open your eyes are, "
-            "and nothing is judged before about a minute at the screen. The camera image is never kept.",
+            "and nothing is judged before about a minute at the screen. While the tutor writes its reply (and 15 s after), "
+            "looking away, the phone and other apps are not counted: waiting is not drifting. The camera image is never kept.",
             objectName="effCaption",
             wordWrap=True,
         )
@@ -400,6 +402,8 @@ class AttentionPanel(QWidget):
         live = where.get(report["now"], "")
         if report["eyes_now"] is not None:
             live += f" · eyes {min(1.0, report['eyes_now']) * 100:.0f} % open"
+        if report["waiting"]:
+            live = "waiting for the tutor · " + live
         self.live.setText(live)
         if state == "calibrating":
             done = min(report["calibration"], report["evidence"])
@@ -418,10 +422,13 @@ class AttentionPanel(QWidget):
         elif state == "drifting" and report["drift"] == "phone":
             self.why.setText(f"Phone seen for {report['shares'].get('phone_seconds', 0):.0f} s in the last 5 minutes (limit: {report['phone_limit']} s).")
         elif state == "drifting":
-            away = report["shares"].get("away", 0) + report["shares"].get("phone", 0)
+            sh = report["shares"]
+            away = (sh.get("away", 0) + sh.get("phone", 0)) / max(1e-9, sh["judged"] / sh["samples"])
             self.why.setText(f"Away from screen and notes {_pct(away)} of the last 5 minutes (limit: {_pct(report['away_limit'])}).")
         elif state == "waiting":
             self.why.setText("The camera is starting; the first readings come in a moment.")
+        elif report["waiting"]:
+            self.why.setText("The tutor is writing its reply: looking away or at your phone while you wait is not counted.")
         else:
             self.why.setText("Eyes open, looking at the screen or your notes. No sign of fatigue.")
 
@@ -439,11 +446,12 @@ class AttentionPanel(QWidget):
         )
         self.eyes.gauge.set(perclos, limit, max(0.3, limit * 2))
         shares = report["shares"]
-        focus = shares.get("screen", 0.0) + shares.get("down", 0.0) if shares else None
+        judged = shares["judged"] / shares["samples"] if shares and shares["judged"] else 0.0  # waiting for the tutor left out
+        focus = (shares.get("screen", 0.0) + shares.get("down", 0.0)) / judged if judged else None
         self.screen.show_value(
             _pct(focus),
             f"notes {_pct(shares.get('down'))}" if shares else "",
-            "Share of the last 5 minutes facing the screen or the notes on the desk.",
+            "Share of the last 5 minutes facing the screen or the notes on the desk. Time waiting for the tutor is left out of the limit.",
         )
         self.screen.gauge.set(focus, 1 - report["away_limit"], 1.0, over_is_bad=False)
         self.yawns.show_value(str(report["yawns"]), f"limit {report['yawn_limit']} in 5 min", "Mouth wide open 2.5 s or longer.")
@@ -468,11 +476,15 @@ class AttentionPanel(QWidget):
                 put("eyes", f"{_pct(perclos)} of {_pct(report['limit'])}", BAD if report["tired_why"] == "eyes" else GOOD)
             put("yawns", f"{report['yawns']} of {report['yawn_limit']}", BAD if report["tired_why"] == "yawns" else GOOD)
             shares = report["shares"]
-            if shares.get("samples", 0) < 120:
+            if report["waiting"]:
+                put("away", "paused: tutor replying", None)
+                put("phone", "paused: tutor replying", None)
+            elif shares.get("judged", 0) < 120:
                 put("away", "collecting", None)
                 put("phone", "collecting", None)
             else:
-                away = shares.get("away", 0) + shares.get("phone", 0)
+                judged = shares["judged"] / shares["samples"]  # the share not spent waiting for the tutor
+                away = (shares.get("away", 0) + shares.get("phone", 0)) / judged
                 put("away", f"{_pct(away)} of {_pct(report['away_limit'])}", WARN if report["drift"] == "away" else GOOD)
                 phone = shares.get("phone_seconds", 0.0)
                 put("phone", f"{phone:.0f} s of {report['phone_limit']} s", WARN if report["drift"] == "phone" else GOOD)
@@ -486,4 +498,7 @@ class AttentionPanel(QWidget):
             put("answers", f"{right} of {len(results)} right", WARN if weak else GOOD)
         apps = getattr(tutor, "apps", None)
         app = apps.drift_app(now) if apps is not None and timer is not None and timer.state in ("focus", "due") else ""
-        put("apps", app or "none", WARN if app else (GOOD if apps is not None else None))
+        if report is not None and report["waiting"] and not app:
+            put("apps", "paused: tutor replying", None)
+        else:
+            put("apps", app or "none", WARN if app else (GOOD if apps is not None else None))

@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
 
 from universe.config import Settings  # noqa: E402
-from universe.services import efficiency, focus_timer  # noqa: E402
+from universe.services import attention, efficiency, focus_timer  # noqa: E402
 from universe.services.attention import AttentionMeter, Sample, describe, openness, where  # noqa: E402
 from universe.services.focus_timer import FocusTimer  # noqa: E402
 
@@ -376,6 +376,44 @@ class FatigueNoFalseAlarmTests(unittest.TestCase):
         self.assertEqual(report["state"], "tired")
         self.assertEqual(report["tired_why"], "eyes")
         self.assertGreater(report["perclos"], report["limit"])
+
+
+
+class WaitingForTheTutorTests(unittest.TestCase):
+    """While the local AI writes its reply, the student waits: that is not drifting."""
+
+    def test_looking_away_or_at_the_phone_while_the_tutor_writes_is_not_drifting(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 2 * MIN)
+        meter.set_waiting(True, t)
+        t = feed(meter, t, 90, yaw=70)
+        t = feed(meter, t, 30, pitch=35, held="phone")
+        meter.set_waiting(False, t)
+        t = feed(meter, t, 10, held="")  # the grace after the reply: putting the phone away
+        self.assertEqual(meter.drift_reason(t), "")
+        self.assertGreater(meter.summary(0)["waiting"], 0.3)
+
+    def test_after_the_grace_the_phone_counts_again(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 2 * MIN)
+        meter.set_waiting(True, t)
+        meter.set_waiting(False, t + 1)
+        t = feed(meter, t + 1 + attention.WAIT_GRACE, 15, pitch=35, held="phone")
+        self.assertEqual(meter.drift_reason(t), "phone")
+
+    def test_a_few_seconds_of_phone_are_enough_now(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, MIN)
+        t = feed(meter, t, 12, pitch=35, held="phone")
+        self.assertEqual(meter.drift_reason(t), "phone")
+
+    def test_other_apps_while_waiting_do_not_count(self):
+        from universe.services.app_focus import AppMeter
+
+        apps = AppMeter()
+        for i in range(60):
+            apps.add(i * 5.0, "Safari", "distracting", waiting=True)
+        self.assertEqual(apps.drift_app(300.0), "")
 
 
 if __name__ == "__main__":

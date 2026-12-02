@@ -68,7 +68,13 @@ class AppMeter:
     _other_since: float | None = None
     _other_name: str = ""
 
-    def add(self, t: float, name: str, what: str) -> Look:
+    def add(self, t: float, name: str, what: str, waiting: bool = False) -> Look:
+        """``waiting``: the tutor is writing its reply, so another app in front is no drifting."""
+        if waiting:
+            self._other_since, self._other_name = None, ""  # the grace for an "other" app starts after the wait
+            look = Look(t, name, what, False)
+            self.looks.append(look)
+            return look
         if what == "other":
             if self._other_name != name or self._other_since is None:
                 self._other_since, self._other_name = t, name

@@ -151,6 +151,13 @@ class AttentionWatch(QObject):
         if self.wanted and isinstance(sample, Sample):
             self.meter.add(sample)
 
+    def tutor_waiting(self, on: bool) -> None:
+        """The tutor starts or finishes a reply: time spent waiting for it is never drifting."""
+        self.meter.set_waiting(on, time.monotonic())
+
+    def waiting(self, now: float | None = None) -> bool:
+        return self.meter.waiting_at(time.monotonic() if now is None else now)
+
     def reading(self, now: float | None = None) -> tuple[bool, str, float | None]:
         """(tired, why focus drifts or '', seconds without a face) for the break timer; calm and unknown while off."""
         if self.state != "on":

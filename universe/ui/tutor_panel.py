@@ -434,6 +434,7 @@ class TutorPanel(ScopedPanel):
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
+        self.attention.tutor_waiting(busy)  # waiting for the reply is no drifting off
         # The answer field stays enabled while the tutor thinks: a disabled field loses the
         # keyboard focus to the topic box, and the student wants to type the next answer right away.
         for widget in (self.send_btn, self.start_btn):
@@ -759,7 +760,7 @@ class TutorPanel(ScopedPanel):
         name, own = front
         now = time.monotonic()
         what = app_focus.kind(name, own, self.settings.learning_apps, self.settings.distracting_apps)
-        self.apps.add(now, name, what)
+        self.apps.add(now, name, what, waiting=self.attention.waiting(now))
         if what == "learning" and not own:
             self.timer.present(now)  # reading the slides in Preview is learning too
 

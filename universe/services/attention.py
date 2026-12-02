@@ -20,6 +20,11 @@ Nothing is judged before it can be: the first CALIBRATE looks at the screen lear
 this face's eyes are, and fatigue needs MIN_EYES looks (about a minute at the screen) in the
 last three minutes. Until then the meter says "calibrating", not "tired".
 
+While the tutor (the local AI) is writing its reply, and for WAIT_GRACE seconds after, the
+student has nothing to do but wait: looking away, the phone or nobody in front of the camera
+then count as "waiting", never as drifting. Fatigue still counts: the eyes are only measured
+at the screen anyway.
+
 Everything is measured against the student's own level, not fixed limits: how open "open" is
 depends on the face, the camera angle and glasses. The usual PERCLOS is learned across
 sessions and kept in the settings.
@@ -51,7 +56,8 @@ TIRED_FACTOR = 1.8  # or this many times the usual level
 AWAY_SHARE = 0.4  # looking away or gone this much of the last minutes: focus drifts
 GONE_BREAK = 5 * 60  # seconds without a face during a focus block: that was a break
 DOWN_UNSURE = 3 * 60  # looking down this long with no paper or pen in sight counts as away
-PHONE_SECONDS = 30  # this much phone in the last five minutes: focus is broken
+PHONE_SECONDS = 10  # this much phone in the last five minutes: focus is broken
+WAIT_GRACE = 15.0  # seconds after the tutor's reply that still count as waiting (putting the phone away)
 
 
 @dataclass
@@ -76,6 +82,7 @@ class Minute:
     away: int = 0
     gone: int = 0
     phone: int = 0
+    wait: int = 0  # off the screen while waiting for the tutor: not counted against focus
     seconds: float = 0.0  # time the samples cover (the camera may run in bursts)
     phone_seconds: float = 0.0
     closed: int = 0
@@ -109,6 +116,8 @@ class AttentionMeter:
     _down_since: float | None = None
     _down_kind: str = ""  # what this stretch of looking down was found to be
     _last_t: float | None = None
+    _waiting: bool = False  # the tutor is writing its reply
+    _waited_until: float | None = None  # when it last finished
 
     # --- input ------------------------------------------------------------------
 
@@ -123,6 +132,8 @@ class AttentionMeter:
         minute.samples += 1
         minute.seconds += step
         kind = self._kind(s)
+        if kind in ("away", "gone", "phone") and self.waiting_at(s.t):
+            kind = "wait"
         setattr(minute, kind, getattr(minute, kind) + 1)
         self.last, self.last_kind = s, kind
         if kind == "phone":
@@ -173,6 +184,15 @@ class AttentionMeter:
         if self._down_kind != "paper" and s.t - self._down_since > DOWN_UNSURE:
             return "away"
         return "down"
+
+    def set_waiting(self, on: bool, t: float) -> None:
+        """The tutor starts (True) or finishes (False) a reply."""
+        if self._waiting and not on:
+            self._waited_until = t
+        self._waiting = on
+
+    def waiting_at(self, t: float) -> bool:
+        return self._waiting or (self._waited_until is not None and t - self._waited_until < WAIT_GRACE)
 
     @property
     def looking_down(self) -> bool:
@@ -240,7 +260,9 @@ class AttentionMeter:
             "down": sum(m.down for m in rows) / samples,
             "phone": sum(m.phone for m in rows) / samples,
             "away": sum(m.away + m.gone for m in rows) / samples,
+            "wait": sum(m.wait for m in rows) / samples,
             "samples": samples,
+            "judged": samples - sum(m.wait for m in rows),
             "phone_seconds": sum(m.phone_seconds for m in rows),
         }
 
@@ -253,7 +275,7 @@ class AttentionMeter:
         rows = self.recent(now, 5 * 60)
         if sum(m.phone_seconds for m in rows) >= PHONE_SECONDS:
             return "phone"
-        samples = sum(m.samples for m in rows)
+        samples = sum(m.samples - m.wait for m in rows)  # waiting for the tutor is not learning time to judge
         if samples < 120:  # about a minute of readings
             return ""
         return "away" if sum(m.away + m.gone + m.phone for m in rows) / samples > AWAY_SHARE else ""
@@ -287,6 +309,7 @@ class AttentionMeter:
                     "down": m.share("down"),
                     "phone": m.share("phone"),
                     "away": (m.away + m.gone) / m.samples,
+                    "wait": m.wait / m.samples,
                     "perclos": m.perclos,
                     "yawns": m.yawns,
                 }
@@ -308,6 +331,7 @@ class AttentionMeter:
             "phone_limit": PHONE_SECONDS,
             "now": self.last_kind if self.last is not None else "",
             "eyes_now": self.eyes_now,
+            "waiting": self.waiting_at(now),
             "timeline": timeline,
         }
 
@@ -322,6 +346,7 @@ class AttentionMeter:
             "screen": round(sum(m.screen for m in rows) / samples, 2),
             "down": round(sum(m.down for m in rows) / samples, 2),
             "away": round(sum(m.away + m.gone for m in rows) / samples, 2),
+            "waiting": round(sum(m.wait for m in rows) / samples, 2),
             "yawns": sum(m.yawns for m in rows),
         }
         phone = sum(m.phone_seconds for m in rows)
@@ -381,6 +406,8 @@ def describe(summary: dict) -> str:
         parts.append(f"looking down at notes {summary['down']:.0%}")
     if summary.get("away"):
         parts.append(f"away {summary['away']:.0%}")
+    if summary.get("waiting"):
+        parts.append(f"waiting for the tutor {summary['waiting']:.0%}")
     if summary.get("phone_min"):
         parts.append(f"on the phone {summary['phone_min']:g} min")
     if "perclos" in summary:
