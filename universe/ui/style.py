@@ -358,6 +358,7 @@ def stylesheet(t: Tokens | None = None) -> str:
     QLabel#effSection {{ font-size: 10px; font-weight: 600; letter-spacing: 0.6px; color: {t.muted}; }}
     QLabel#effValueText {{ font-size: 13px; color: {t.muted}; }}
     QLabel#effCaption {{ font-size: 11px; color: {t.muted}; }}
+    QLabel#attValue {{ font-size: 22px; font-weight: 600; color: {t.text}; }}
     QToolButton#effMode {{
         background: {t.hover}; border: 2px solid transparent; border-radius: {l}px;
         padding: 5px 3px; color: {t.text}; font-size: 12px;

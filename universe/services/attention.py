@@ -10,8 +10,15 @@ into what the break timer and the Claude export can use:
   recognised is given the benefit of the doubt for DOWN_UNSURE seconds, then counts as away.
 * **PERCLOS:** the share of time the eyes are at least about 80 % closed, over a minute. The
   most reliable camera sign of fatigue (Wierwille & Ellsworth 1994; Dinges et al. 1998).
-  Normal blinks last 0.1–0.3 s and barely count; tired eyes stay shut longer.
-* **Yawns:** the mouth wide open for two seconds or more.
+  Only slow closures count: the eyes shut on two looks in a row (about 0.8 s and more).
+  Normal blinks last 0.1–0.3 s and never count; tired eyes stay shut longer.
+  Eyes are only measured while the face points at the screen: looking down at notes or the
+  keyboard lowers the lids, which is not tiredness.
+* **Yawns:** the mouth wide open, far wider than this face's resting mouth, for 2.5 s or more.
+
+Nothing is judged before it can be: the first CALIBRATE looks at the screen learn how open
+this face's eyes are, and fatigue needs MIN_EYES looks (about a minute at the screen) in the
+last three minutes. Until then the meter says "calibrating", not "tired".
 
 Everything is measured against the student's own level, not fixed limits: how open "open" is
 depends on the face, the camera angle and glasses. The usual PERCLOS is learned across
@@ -29,9 +36,16 @@ SCREEN_YAW, SCREEN_PITCH = 25.0, 20.0  # degrees: inside this the face points at
 DOWN_PITCH = SCREEN_PITCH  # head tilted further than this: writing or reading on paper
 CLOSED = 0.55  # eye openness below this share of the student's own "open" counts as closed
 YAWN_MOUTH = 0.55  # mouth height / width above this is a wide-open mouth
-YAWN_SECONDS = 2.0
+YAWN_REST = 2.5  # and this many times the face's own resting mouth (laughing or talking stays below)
+YAWN_SECONDS = 2.5
+YAWN_LIMIT = 3  # yawns in five minutes that count as tired
+CALIBRATE = 50  # looks at the screen (about 20 s) before "open" is known for this face
+MIN_EYES = 150  # looks at the screen in the window before PERCLOS says anything (about a minute)
+SLOW_CLOSURE = 2  # closed on this many looks in a row: a slow closure, not a blink
+RUN_GAP = 1.0  # seconds: a longer gap between looks breaks a run of closed looks
+PERCLOS_SECONDS = 3 * 60
 WINDOW = 60.0  # seconds one minute row covers
-USUAL_PERCLOS = 0.06  # until the student's own level is known
+USUAL_PERCLOS = 0.03  # until the student's own level is known (slow closures only)
 TIRED_FLOOR = 0.15  # PERCLOS above this is tired whatever the usual level
 TIRED_FACTOR = 1.8  # or this many times the usual level
 AWAY_SHARE = 0.4  # looking away or gone this much of the last minutes: focus drifts
@@ -82,6 +96,12 @@ class AttentionMeter:
     minutes: deque = field(default_factory=lambda: deque(maxlen=120))
     open_level: float | None = None  # how open the eyes are when open, for this face
     _open_window: deque = field(default_factory=lambda: deque(maxlen=240))
+    _mouth_window: deque = field(default_factory=lambda: deque(maxlen=240))
+    _closed_run: int = 0  # looks in a row with the eyes shut
+    _closed_last: float | None = None
+    last: Sample | None = None  # the newest reading, for the Attention page
+    last_kind: str = ""
+    eyes_now: float | None = None  # the newest eye openness against this face's open level (1 = fully open)
     _mouth_since: float | None = None
     _yawned: bool = False
     last_face: float | None = None
@@ -104,15 +124,39 @@ class AttentionMeter:
         minute.seconds += step
         kind = self._kind(s)
         setattr(minute, kind, getattr(minute, kind) + 1)
+        self.last, self.last_kind = s, kind
         if kind == "phone":
             minute.phone_seconds += step
-        if s.face and s.eyes is not None and abs(s.yaw) < SCREEN_YAW * 1.5:
-            self._open_window.append(s.eyes)
-            self.open_level = _quantile(self._open_window, 0.8)
-            minute.eyes_seen += 1
-            if self.open_level and s.eyes < self.open_level * CLOSED:
-                minute.closed += 1
+        self._watch_eyes(s, kind, minute)
         self._watch_mouth(s, minute)
+
+    def _watch_eyes(self, s: Sample, kind: str, minute: Minute) -> None:
+        """PERCLOS from slow closures, only while the face points at the screen."""
+        if kind != "screen" or s.eyes is None:
+            self.eyes_now = None
+            self._closed_run = 0  # looking down or away breaks a run: lowered lids are not closed eyes
+            return
+        self._open_window.append(s.eyes)
+        self.open_level = _quantile(self._open_window, 0.8)
+        self.eyes_now = s.eyes / self.open_level if self.open_level else None
+        if not self.calibrated:
+            return
+        minute.eyes_seen += 1
+        if s.eyes >= self.open_level * CLOSED:
+            self._closed_run = 0
+            return
+        if self._closed_last is None or s.t - self._closed_last > RUN_GAP:
+            self._closed_run = 0
+        self._closed_last = s.t
+        self._closed_run += 1
+        if self._closed_run == SLOW_CLOSURE:
+            minute.closed += SLOW_CLOSURE  # the first look of the run counts too, now that it is not a blink
+        elif self._closed_run > SLOW_CLOSURE:
+            minute.closed += 1
+
+    @property
+    def calibrated(self) -> bool:
+        return len(self._open_window) >= CALIBRATE
 
     def _kind(self, s: Sample) -> str:
         """Where the sample counts, with looking down judged by what the frame showed in this stretch."""
@@ -140,7 +184,10 @@ class AttentionMeter:
         return self.minutes[-1]
 
     def _watch_mouth(self, s: Sample, minute: Minute) -> None:
-        wide = s.face and s.mouth is not None and s.mouth > YAWN_MOUTH
+        if s.face and s.mouth is not None:
+            self._mouth_window.append(s.mouth)
+        rest = _quantile(self._mouth_window, 0.5) if len(self._mouth_window) >= CALIBRATE else None
+        wide = s.face and s.mouth is not None and s.mouth > max(YAWN_MOUTH, (rest or 0.0) * YAWN_REST)
         if not wide:
             self._mouth_since, self._yawned = None, False
             return
@@ -155,17 +202,47 @@ class AttentionMeter:
     def recent(self, now: float, seconds: float) -> list[Minute]:
         return [m for m in self.minutes if now - m.start < seconds + WINDOW and m.samples]
 
-    def perclos(self, now: float, seconds: float = 3 * 60) -> float | None:
+    def eyes_seen(self, now: float, seconds: float = PERCLOS_SECONDS) -> int:
+        return sum(m.eyes_seen for m in self.recent(now, seconds))
+
+    def perclos(self, now: float, seconds: float = PERCLOS_SECONDS) -> float | None:
         rows = [m for m in self.recent(now, seconds) if m.eyes_seen]
         closed, seen = sum(m.closed for m in rows), sum(m.eyes_seen for m in rows)
-        return closed / seen if seen >= 20 else None
+        return closed / seen if seen >= MIN_EYES else None
+
+    @property
+    def tired_limit(self) -> float:
+        """PERCLOS above this is tired: the floor, or well above this student's usual level."""
+        return max(TIRED_FLOOR, self.usual_perclos * TIRED_FACTOR)
+
+    def yawns(self, now: float) -> int:
+        return sum(m.yawns for m in self.recent(now, 5 * 60))
 
     def fatigued(self, now: float) -> bool:
         """Eyes closing for longer than usual, or yawning again and again."""
+        return bool(self.fatigue_reason(now))
+
+    def fatigue_reason(self, now: float) -> str:
+        """'eyes', 'yawns' or '': which sign says tired."""
         value = self.perclos(now)
-        if value is not None and value > max(TIRED_FLOOR, self.usual_perclos * TIRED_FACTOR):
-            return True
-        return sum(m.yawns for m in self.recent(now, 5 * 60)) >= 3
+        if value is not None and value > self.tired_limit:
+            return "eyes"
+        return "yawns" if self.yawns(now) >= YAWN_LIMIT else ""
+
+    def shares(self, now: float, seconds: float = 5 * 60) -> dict:
+        """Where the face pointed in the last minutes, as shares of the readings."""
+        rows = self.recent(now, seconds)
+        samples = sum(m.samples for m in rows)
+        if not samples:
+            return {}
+        return {
+            "screen": sum(m.screen for m in rows) / samples,
+            "down": sum(m.down for m in rows) / samples,
+            "phone": sum(m.phone for m in rows) / samples,
+            "away": sum(m.away + m.gone for m in rows) / samples,
+            "samples": samples,
+            "phone_seconds": sum(m.phone_seconds for m in rows),
+        }
 
     def drifting(self, now: float) -> bool:
         """The phone, or looking away for a large share of the last five minutes (see drift_reason)."""
@@ -186,6 +263,53 @@ class AttentionMeter:
         if self.last_face is None:
             return now - self.started if self.started is not None else 0.0
         return max(0.0, now - self.last_face)
+
+    def report(self, now: float) -> dict:
+        """Everything behind the verdict, for the Attention page: what was measured, against which limit."""
+        seen = self.eyes_seen(now)
+        perclos = self.perclos(now)
+        tired_why = self.fatigue_reason(now)
+        drift = self.drift_reason(now)
+        if self.last is None:
+            state = "waiting"
+        elif not self.calibrated or perclos is None:
+            state = "tired" if tired_why else "calibrating"
+        else:
+            state = "tired" if tired_why else "drifting" if drift else "focused"
+        timeline = []
+        for m in list(self.minutes)[-30:]:
+            if not m.samples:
+                continue
+            timeline.append(
+                {
+                    "ago": max(0.0, now - m.start),
+                    "screen": m.share("screen"),
+                    "down": m.share("down"),
+                    "phone": m.share("phone"),
+                    "away": (m.away + m.gone) / m.samples,
+                    "perclos": m.perclos,
+                    "yawns": m.yawns,
+                }
+            )
+        return {
+            "state": state,
+            "tired_why": tired_why,
+            "drift": drift,
+            "calibration": min(1.0, len(self._open_window) / CALIBRATE),
+            "evidence": min(1.0, seen / MIN_EYES),
+            "eyes_seen": seen,
+            "perclos": perclos,
+            "limit": self.tired_limit,
+            "usual": self.usual_perclos,
+            "yawns": self.yawns(now),
+            "yawn_limit": YAWN_LIMIT,
+            "shares": self.shares(now),
+            "away_limit": AWAY_SHARE,
+            "phone_limit": PHONE_SECONDS,
+            "now": self.last_kind if self.last is not None else "",
+            "eyes_now": self.eyes_now,
+            "timeline": timeline,
+        }
 
     def summary(self, since: float) -> dict:
         """Numbers for one focus block, for the events file and the Claude export."""
@@ -216,6 +340,8 @@ class AttentionMeter:
     def reset(self) -> None:
         self.minutes.clear()
         self._mouth_since, self._yawned = None, False
+        self._closed_run, self._closed_last = 0, None
+        self.last, self.last_kind, self.eyes_now = None, "", None
         self.last_face = self.started = self._last_t = None
         self._down_since, self._down_kind = None, ""
 

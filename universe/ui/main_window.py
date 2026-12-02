@@ -190,6 +190,7 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self.activity = ActivityIndicator(self.jobs, settings)
         self.activity.workspace = self.workspace  # the compute dashboard counts open work in it
+        self.activity.tutor = self.ai.tutor  # the Attention page explains its focus check
         self.statusBar().addPermanentWidget(self.activity)
         self.activity.models.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.jobs.changed.connect(self._on_jobs_changed)

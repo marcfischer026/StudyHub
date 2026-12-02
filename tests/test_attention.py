@@ -225,8 +225,6 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(loaded.saver_restore, {"local_ai": True})
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PhoneAndAppTests(unittest.TestCase):
@@ -341,3 +339,44 @@ class CameraPermissionTests(unittest.TestCase):
         if camera_attention.objc is None:
             self.skipTest("macOS only")
         self.assertTrue(camera_attention.can_ask(), "from a terminal, the terminal app asks")
+
+
+class FatigueNoFalseAlarmTests(unittest.TestCase):
+    """The camera must not call a student tired who has just sat down."""
+
+    def test_no_verdict_before_calibration_and_a_minute_at_the_screen(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 40, eyes=0.05)  # squinting into a bright window from the first second
+        self.assertIsNone(meter.perclos(t))
+        self.assertFalse(meter.fatigued(t))
+        self.assertEqual(meter.report(t)["state"], "calibrating")
+
+    def test_blinks_never_count(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, 30)
+        while t < 4 * MIN:  # a single closed look every two seconds: lots of quick blinks
+            t = feed(meter, t, 1.6, eyes=0.3)
+            t = feed(meter, t, 0.4, eyes=0.05)
+        self.assertEqual(meter.perclos(t), 0.0)
+        self.assertFalse(meter.fatigued(t))
+
+    def test_lowered_lids_while_looking_down_are_not_tired(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, MIN)
+        t = feed(meter, t, 4 * MIN, pitch=35, eyes=0.08)  # reading notes on the desk
+        self.assertFalse(meter.fatigued(t))
+
+    def test_report_names_the_reason(self):
+        meter = AttentionMeter()
+        t = feed(meter, 0, MIN)
+        while t < 6 * MIN:
+            t = feed(meter, t, 2, eyes=0.3)
+            t = feed(meter, t, 1.2, eyes=0.05)
+        report = meter.report(t)
+        self.assertEqual(report["state"], "tired")
+        self.assertEqual(report["tired_why"], "eyes")
+        self.assertGreater(report["perclos"], report["limit"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -35,6 +35,7 @@ from ..services import efficiency, lmstudio, local_llm
 from ..services.jobcontrol import JobControl
 from ..services.system_monitor import Snapshot, SystemMonitor
 from . import icons
+from .attention_panel import AttentionPanel
 from .efficiency_panel import EfficiencyPanel, Group, Stepper, section, setting_row
 from .switch import Switch
 from .style import WARNING
@@ -339,7 +340,8 @@ class ActivityIndicator(QWidget):
     def __init__(self, jobs: JobManager, settings: Settings, parent=None):
         super().__init__(parent)
         self.jobs, self.settings = jobs, settings
-        self.page = 0  # the popover's page last shown: 0 Activity, 1 Efficiency
+        self.page = 0  # the popover's page last shown: 0 Activity, 1 Efficiency, 2 Attention
+        self.tutor = None  # set by the main window: the Tutor panel, whose focus check the Attention page explains
         self.models = ModelKeeper(jobs, settings, self)
         self.models.changed.connect(self.refresh)
         self.monitor = SystemMonitor()
@@ -543,13 +545,24 @@ class ActivityPopup(QFrame):
         self.efficiency_scroll.setWidget(self.efficiency)
         self.efficiency_scroll.viewport().setAutoFillBackground(False)
         self.efficiency.setAutoFillBackground(False)
-        self.pages = (self.page_activity, self.efficiency_scroll)
+        # The Attention page: what the camera focus check sees and why it says tired (attention_panel.py).
+        self.attention = AttentionPanel()
+        self.attention_scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame)
+        self.attention_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.attention_scroll.setWidget(self.attention)
+        self.attention_scroll.viewport().setAutoFillBackground(False)
+        self.attention.setAutoFillBackground(False)
+        self.pages = (self.page_activity, self.efficiency_scroll, self.attention_scroll)
         self.page_buttons = QButtonGroup(self, exclusive=True)
         track = QFrame(objectName="segmentTrack")
         track_row = QHBoxLayout(track)
         track_row.setContentsMargins(2, 2, 2, 2)
         track_row.setSpacing(2)
-        for index, (name, tip) in enumerate((("Activity", "What the local AI is doing"), ("Efficiency", "What may use the battery"))):
+        for index, (name, tip) in enumerate((
+                ("Activity", "What the local AI is doing"),
+                ("Efficiency", "What may use the battery"),
+                ("Attention", "What the focus check measures, and why"),
+            )):
             button = QToolButton(objectName="segmentItem", text=name, checkable=True)
             button.setToolTip(tip)
             self.page_buttons.addButton(button, index)
@@ -640,10 +653,13 @@ class ActivityPopup(QFrame):
         self.indicator.page = index
         for i, page in enumerate(self.pages):
             page.setVisible(i == index)
-        self.setMinimumWidth(400 if index == 1 else 380)
+        self.setMinimumWidth({1: 400, 2: 440}.get(index, 380))
         self.head.setVisible(index == 0)  # title, Overview and Pause belong to what runs, not to the settings
         if index == 1:
             self.efficiency.refresh()
+        if index == 2:
+            self.attention.tutor = self.indicator.tutor
+            self.attention.refresh()
         self._shown = None  # another page, another size: measure again
         self.refresh()
 
@@ -834,6 +850,9 @@ class ActivityPopup(QFrame):
         return "\n".join(f"{a} {b} {c}" for a, b, c in self._compute_rows)
 
     def refresh(self) -> None:
+        if self.attention_scroll.isVisibleTo(self):  # every two seconds while open: the Attention page reads live
+            self.attention.tutor = self.indicator.tutor
+            self.attention.refresh()
         self._refresh_models()
         self._scan_open_work()
         self._refresh_compute()
@@ -893,16 +912,17 @@ class ActivityPopup(QFrame):
         """
         width = max(self.minimumWidth(), self.sizeHint().width())
         room = max(200, self.parentWidget().height() - 60) if self.parentWidget() else 10_000
-        if self.efficiency_scroll.isVisibleTo(self):
+        scroll = next((sc for sc in (self.efficiency_scroll, self.attention_scroll) if sc.isVisibleTo(self)), None)
+        if scroll is not None:
             inner = width - 32  # the popover's side margins
-            content = self.efficiency.layout().totalHeightForWidth(inner)
-            content = content if content > 0 else self.efficiency.sizeHint().height()
+            content = scroll.widget().layout().totalHeightForWidth(inner)
+            content = content if content > 0 else scroll.widget().sizeHint().height()
             others = 70  # page switch and margins
-            self.efficiency_scroll.setFixedHeight(max(120, min(content, room - others)))
+            scroll.setFixedHeight(max(120, min(content, room - others)))
         height = self.layout().totalHeightForWidth(width)  # wrapped labels at the real width
         # No usable height-for-width: the scroll area has none, and a layout not yet settled reports a pixel or so.
         self.layout().activate()
-        if height < 80 or self.efficiency_scroll.isVisibleTo(self):
+        if height < 80 or scroll is not None:
             height = self.sizeHint().height()
         else:  # rich-text tables under-report their height for a width: never less than the plain hint
             height = max(height, self.sizeHint().height())
