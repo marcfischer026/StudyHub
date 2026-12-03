@@ -340,6 +340,12 @@ class IndexTests(unittest.TestCase):
         index.remove_lecture("Week 1")
         self.assertEqual(index._table().count_rows(), 0)
 
+    def test_first_search_builds_the_index_and_finds(self):
+        subject = Workspace(Path(tempfile.mkdtemp())).create_subject("Finance")
+        subject.create_lecture("Week 1").write_notes("The internal rate of return makes NPV zero.")
+        hits = SubjectIndex(subject, HashingEmbedder()).search("internal rate of return", limit=1)
+        self.assertEqual([hit.source for hit in hits], ["notes"])  # not empty on the very first search
+
     def test_past_exams_and_tasks_belong_to_no_lecture(self):
         subject = Workspace(Path(tempfile.mkdtemp())).create_subject("Finance")
         lecture = subject.create_lecture("Week 1")

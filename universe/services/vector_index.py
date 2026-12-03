@@ -62,7 +62,10 @@ class SentenceTransformerEmbedder:
     def __init__(self, model_name: str):
         from sentence_transformers import SentenceTransformer
 
-        self._model = SentenceTransformer(model_name)
+        # CPU on purpose: the GPU is often full with the local models (MPS then fails with
+        # "Insufficient Memory" and search would drop to the hashing fallback), and a
+        # MiniLM model embeds a query in milliseconds on the CPU anyway.
+        self._model = SentenceTransformer(model_name, device="cpu")
         self.dim = int(self._model.get_sentence_embedding_dimension())
         self.id = "st_" + re.sub(r"\W+", "_", model_name).lower()
 
@@ -208,6 +211,7 @@ class SubjectIndex:
             return []
         if table.count_rows() == 0:  # e.g. a new embedding model: build its index on first use
             self.index_all()
+            table = self._table()  # the old handle still sees the empty version
             if table.count_rows() == 0:
                 return []
         vector = self.embedder.embed([query])[0]
