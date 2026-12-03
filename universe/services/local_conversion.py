@@ -42,7 +42,7 @@ except ImportError:  # optional: helper servers are then left to exit on their o
     psutil = None
 
 from .. import config
-from . import pdf_conversion, pdf_tools
+from . import lmstudio, pdf_conversion, pdf_tools
 from .jobcontrol import JobControl
 
 if TYPE_CHECKING:
@@ -105,6 +105,25 @@ def executable(engine: str) -> Path:
 def installed() -> bool:
     """Marker is needed; MinerU only adds its second opinion."""
     return executable(MARKER).exists()
+
+
+def free_gpu() -> list[str]:
+    """Unloads every model LM Studio holds, since Marker and MinerU need the GPU memory: next to
+    a 9B model a 24 GB Mac runs out ("MPS ... Insufficient Memory"). LM Studio loads the model
+    again when sorting or the tutor next asks for it. Returns the names of what was unloaded."""
+    from . import local_llm  # late: local_llm pulls in more than a conversion needs
+
+    url = config.Settings.load().local_llm_url
+    roots = dict.fromkeys(lmstudio.server_root(u) for u in ((url,) if url else local_llm.DEFAULT_URLS))
+    freed = []
+    for root in roots:
+        for inst in lmstudio.loaded_instances(root) or ():
+            try:
+                lmstudio.unload(root, inst.instance_id)
+                freed.append(inst.name)
+            except (OSError, RuntimeError):
+                pass  # the conversion may still fit; if not, its error says why
+    return freed
 
 
 def _environment() -> dict[str, str]:
@@ -199,6 +218,11 @@ def _run(command: list[str], log: Path, control: JobControl | None, watch: Calla
         control.checkpoint()  # a stop shows as Cancelled, not as a failed converter
     if code:
         tail = log.read_text(encoding="utf-8", errors="replace")[-LOG_TAIL:]
+        if "Insufficient Memory" in tail or "OutOfMemory" in tail:
+            raise ConverterError(
+                f"{Path(command[0]).name} ran out of GPU memory. Quit other apps that use the GPU "
+                "(a model loaded in LM Studio or Ollama, a game, video editing) and convert again."
+            )
         raise ConverterError(f"{Path(command[0]).name} stopped with code {code}:\n{tail}")
 
 
@@ -507,6 +531,7 @@ def _convert_documents(view: "SubjectView", control: JobControl | None, progress
         if control is not None:
             control.checkpoint()
         batch = items[first : first + CHUNK_PAGES]
+        free_gpu()  # before every run: sorting may have loaded the model again meanwhile
         try:
             results = convert_batch(batch, figures, control, lambda text, within: tracker.show(text, within, len(batch)))
         except ConverterError as exc:

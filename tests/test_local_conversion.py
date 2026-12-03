@@ -17,6 +17,17 @@ os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
 from universe.services import local_conversion, pdf_conversion  # noqa: E402
 from universe.services.local_conversion import MARKER, MATH, MINERU, TABLE, TEXT, _Page  # noqa: E402
 from tests.test_pdf_conversion import Fixture, make_pdf  # noqa: E402
+from universe.services import lmstudio  # noqa: E402
+
+_NO_LMSTUDIO = mock.patch.object(lmstudio, "loaded_instances", return_value=None)  # never touch the real LM Studio
+
+
+def setUpModule():
+    _NO_LMSTUDIO.start()
+
+
+def tearDownModule():
+    _NO_LMSTUDIO.stop()
 
 
 class FakePage:
@@ -218,6 +229,33 @@ class ConvertTests(Fixture):
         tracker.done = 40
         tracker.show("Marker reads 40 pages", 0.5, 40)
         self.assertEqual(statuses[-1].text, "60% of 100 pages · about 7 min left\nMarker reads 40 pages")
+
+class GpuTests(unittest.TestCase):
+    def test_lm_studio_models_are_unloaded_before_a_conversion(self):
+        qwen = lmstudio.Instance("qwen3.5-9b", "qwen3.5-9b", "Qwen3.5 9B", "llm", 10.7, 8192)
+        with (
+            mock.patch.object(lmstudio, "loaded_instances", side_effect=lambda root: [qwen] if root == "http://localhost:1234" else None),
+            mock.patch.object(lmstudio, "unload") as unload,
+        ):
+            self.assertEqual(local_conversion.free_gpu(), ["Qwen3.5 9B"])
+        unload.assert_called_once_with("http://localhost:1234", "qwen3.5-9b")
+
+    def test_a_refused_unload_does_not_stop_the_conversion(self):
+        qwen = lmstudio.Instance("q", "q", "Q", "llm", 10.7, 8192)
+        with (
+            mock.patch.object(lmstudio, "loaded_instances", return_value=[qwen]),
+            mock.patch.object(lmstudio, "unload", side_effect=RuntimeError("busy")),
+        ):
+            self.assertEqual(local_conversion.free_gpu(), [])
+
+    def test_running_out_of_gpu_memory_says_what_to_do(self):
+        folder = Path(tempfile.mkdtemp())
+        crash = "print('MPS command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)'); raise SystemExit(1)"
+        with self.assertRaises(local_conversion.ConverterError) as caught:
+            local_conversion._run([sys.executable, "-c", crash], folder / "x.log", None)
+        self.assertIn("ran out of GPU memory", str(caught.exception))
+        self.assertIn("LM Studio", str(caught.exception))
+
 
 class HelperTests(unittest.TestCase):
     def test_only_processes_from_the_converters_folder_are_stopped(self):
