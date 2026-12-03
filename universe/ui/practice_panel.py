@@ -75,6 +75,7 @@ class PracticePanel(ScopedPanel):
     sourceActivated = Signal(dict)  # a durable source
     answered = Signal()  # the history grew
     attempted = Signal(bool)  # an answer was recorded: right or not, for the shared break rhythm
+    active = Signal()  # the student is practising (a session began, they type): the focus block runs
     setupRequested = Signal()  # nothing to practise yet: show the way to Claude
 
     def __init__(self, parent=None, settings: Settings | None = None):
@@ -140,6 +141,8 @@ class PracticePanel(ScopedPanel):
         self.answer_line = QLineEdit(placeholderText="Your result")
         self.answer_text = QPlainTextEdit(placeholderText="Write your answer first.")
         self.answer_text.setFixedHeight(100)
+        self.answer_line.textEdited.connect(lambda _t: self.active.emit())
+        self.answer_text.textChanged.connect(self._typed)
         self.hint_label = text_label(muted=True, selectable=True)
         self.hint_btn = QPushButton("Hint (caps how well this counts)")
         self.hint_btn.clicked.connect(self.show_hint)
@@ -325,6 +328,10 @@ class PracticePanel(ScopedPanel):
         self.timer.start()
         self._begin(mock.questions, "mock")
 
+    def _typed(self) -> None:
+        if not self.answer_text.isReadOnly() and self.answer_text.toPlainText():
+            self.active.emit()
+
     def _begin(self, session: list[dict], mode: str) -> None:
         self.session, self.mode, self.position, self.results = session, mode, 0, []
         self._reviewing = []
@@ -335,6 +342,7 @@ class PracticePanel(ScopedPanel):
             widget.hide()
         self.end_btn.setText("Finish mock" if mode == "mock" else "End session")
         self._show_question()
+        self.active.emit()
 
     # --- one question -------------------------------------------------------
 

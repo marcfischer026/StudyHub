@@ -42,6 +42,7 @@ class PromptTests(unittest.TestCase):
         for mode in tutor.MODES:
             prompt = tutor.system_prompt(mode, "Finanzen", "Bilanz", [])
             self.assertIn(tutor.STYLE[mode], prompt)
+            self.assertIn(tutor.PRECISION, prompt)  # exam-level precision in every way of learning
             self.assertIn('"Bilanz"', prompt)
         self.assertIn("from zero", tutor.opener("zero", "Bilanz"))
         self.assertIn(tutor.WHOLE_COURSE, tutor.opener("quiz", ""))

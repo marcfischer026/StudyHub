@@ -84,6 +84,7 @@ class TutorPanel(ScopedPanel):
         # Which app is in front, every few seconds during a focus block (no camera, no permission needed).
         self.apps = app_focus.AppMeter()
         self._app_clock = QTimer(self, interval=app_focus.CHECK_EVERY * 1000, timeout=self._look_at_apps)
+        self.last_block: dict = {}  # how the finished block went, shown on through the break and between blocks
         self.focus = self._build_focus()
         self.mode.currentIndexChanged.connect(self._show_saved_path)
         self.topic.currentTextChanged.connect(self._show_saved_path)
@@ -729,7 +730,7 @@ class TutorPanel(ScopedPanel):
     def _render_focus(self) -> None:
         t, now = self.timer, time.monotonic()
         state = t.state
-        self.focus.setVisible(state != "idle")
+        self.focus.setVisible(self.focus_visible())
         self.break_btn.setVisible(state == "focus")
         self.snooze_btn.setVisible(False)  # a due break is offered at the end of the tutor's reply
         self.back_btn.setVisible(state in ("break", "back"))
@@ -742,11 +743,14 @@ class TutorPanel(ScopedPanel):
         c = self._colors()
         if state in ("focus", "due"):
             color = c["muted"] if not t.plan(now)["early"] and state == "focus" else c["accent"]
-            self.focus_label.setText(f"<span style='color:{color}'>{html.escape(self._plan_text(now))}</span>")
+            line = f"<span style='color:{color}'>{html.escape(self._plan_text(now))}</span>"
         elif state == "break":
-            self.focus_label.setText(self._break_line(now))
+            line = self._break_line(now)
         elif state == "back":
-            self.focus_label.setText("<b>Break is over.</b> One question about what came before, then on.")
+            line = "<b>Break is over.</b> One question about what came before, then on."
+        else:
+            line = f"<span style='color:{c['muted']}'>⏱ Between blocks · the next one starts with your next message</span>"
+        self.focus_label.setText(line + self.attention_html())
 
     def take_break(self) -> None:
         now = time.monotonic()
@@ -826,6 +830,58 @@ class TutorPanel(ScopedPanel):
             return "<b>Break is over.</b> The next question is the recall: what do you still know?"
         return ""
 
+    def focus_visible(self) -> bool:
+        """The focus bar stays for the whole sitting: from the first block on, through breaks and between blocks."""
+        return self.timer.state != "idle" or bool(self.last_block)
+
+    ATTENTION_WORDS = {"tired": "tiring", "drifting": "slipping", "": "steady"}
+    DRIFT_WORDS = {"phone": "phone", "away": "looking away"}
+
+    def attention_html(self) -> str:
+        """The second line of the focus bar: attention now and the answers of this block; during a
+        break and between blocks how the last block ended, so the end of a block can be read too."""
+        t = self.timer
+        c = self._colors()
+        if t.state in ("focus", "due"):
+            signs, right, answers, head = t.signs(), sum(t.results), len(t.results), "Attention now"
+            why = t.drift_why
+        elif self.last_block:
+            b = self.last_block
+            signs, right, answers, why = b["signs"], b["right"], b["answers"], b["why"]
+            head = f"Last block ({b['minutes']:.0f} min)"
+        else:
+            return ""
+        word = self.ATTENTION_WORDS.get(signs, "steady")
+        if signs == "drifting" and why:
+            word += f" ({self.DRIFT_WORDS.get(why, why)})"
+        color = c["right"] if not signs else c["wrong"]
+        parts = [f"{head}: <b style='color:{color}'>{html.escape(word)}</b>"]
+        if answers:
+            parts.append(f"{right}/{answers} answers right")
+        if t.scores and t.state in ("focus", "due"):
+            parts.append(f"usual {round(sum(t.scores) / len(t.scores) * 100)} %")
+        return f"<br><span style='color:{c['muted']}'>" + " · ".join(parts) + "</span>"
+
+    def strip_text(self) -> str:
+        """The focus bar for the Practice tab: the same plan, break and attention as here."""
+        now = time.monotonic()
+        state = self.timer.state
+        if state == "focus":
+            line = f"<span>{html.escape(self._plan_text(now))}</span>"
+        elif state == "idle":
+            line = "⏱ Between blocks · the next one starts with your next answer"
+        else:
+            line = self.break_text()
+        return line + self.attention_html()
+
+    def note_active(self) -> None:
+        """The student works in the Practice tab: the focus block starts or goes on. Typing calls this
+        on every key, so within a running block only every half minute counts."""
+        now = time.monotonic()
+        if self.timer.state == "focus" and now - self.timer.last_active < 30:
+            return
+        self._learning()
+
     def note_practice(self, right: bool) -> None:
         """An answer in the Practice tab: practising is learning too, so the same break rhythm counts it."""
         self.timer.activity(time.monotonic())
@@ -847,6 +903,10 @@ class TutorPanel(ScopedPanel):
             "answers": len(t.results),
             "right": sum(t.results),
             "ended": (t.reason or "break") if how == "break" else how,  # time · tired · drifting · break · idle · away
+        }
+        self.last_block = {
+            "minutes": fields["minutes"], "answers": fields["answers"], "right": fields["right"],
+            "signs": t.signs(), "why": t.drift_why,
         }
         if camera:
             fields["camera"] = camera

@@ -82,6 +82,10 @@ class AIPanel(QWidget):
         self.practice.answered.connect(self._on_answered)
         # One break rhythm for all learning: practice answers count for the Tutor's focus timer too.
         self.practice.attempted.connect(self.tutor.note_practice)
+        self.practice.active.connect(self.tutor.note_active)
+        # The focus bar's answer count and attention follow each practice answer (connected after the tutor).
+        self.practice.attempted.connect(lambda _right: self._render_break_strip())
+        self.practice.active.connect(self._render_break_strip)
         self.practice.setupRequested.connect(self.show_export)
         self.guide.changed.connect(self.refresh)
         self.progress.examChanged.connect(self.refresh_except_progress)
@@ -100,11 +104,12 @@ class AIPanel(QWidget):
         self.set_scope(None, None)
 
     def _build_break_strip(self) -> QFrame:
-        """The Tutor's break, shown above the other tabs: the rhythm holds wherever the student learns."""
+        """The Tutor's break, shown above the other tabs: the rhythm holds wherever the student learns.
+        On the Practice tab it is the whole focus bar, for the whole sitting: block, break and attention."""
         strip = QFrame(objectName="tutorFocus")
         self.break_label = QLabel(wordWrap=True)
         self.break_label.setTextFormat(Qt.TextFormat.RichText)
-        self.strip_take = QPushButton("Take the break")
+        self.strip_take = QPushButton("Take a break")
         self.strip_take.clicked.connect(self.tutor.take_break)
         self.strip_snooze = QPushButton("5 more minutes")
         self.strip_snooze.clicked.connect(self.tutor.snooze_break)
@@ -120,12 +125,14 @@ class AIPanel(QWidget):
 
     def _render_break_strip(self) -> None:
         state = self.tutor.timer.state
-        show = self.tabs.currentWidget() is not self.tutor and state in ("due", "break", "back")
+        current = self.tabs.currentWidget()
+        practising = current is self.practice and self.tutor.focus_visible()
+        show = practising or (current is not self.tutor and state in ("due", "break", "back"))
         self.break_strip.setVisible(show)
         if not show:
             return
-        self.break_label.setText(self.tutor.break_text())
-        self.strip_take.setVisible(state == "due")
+        self.break_label.setText(self.tutor.strip_text() if practising else self.tutor.break_text())
+        self.strip_take.setVisible(state == "due" or (practising and state == "focus"))
         self.strip_snooze.setVisible(state == "due")
         self.strip_back.setVisible(state in ("break", "back"))
 

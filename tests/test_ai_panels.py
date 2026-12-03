@@ -1077,6 +1077,46 @@ class ProgressTabTests(Base):
         self.assertTrue(form.suggestion.isHidden())
 
 
+
+class PracticeFocusBarTests(Base):
+    """The focus block of the Tutor shows on the Practice tab too, and stays across blocks."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = AIPanel(self.professors)
+        self.addCleanup(self.host.deleteLater)
+        self.seed()
+        self.host.set_scope(self.subject, None)
+        self.host.tabs.setCurrentWidget(self.host.practice)
+
+    def test_a_practice_session_starts_a_block_and_shows_it(self):
+        self.assertTrue(self.host.break_strip.isHidden())  # nothing learned yet in this sitting
+        self.host.practice.start()
+        self.assertEqual(self.host.tutor.timer.state, "focus")
+        self.assertFalse(self.host.break_strip.isHidden())
+        self.assertIn("Focus block 1", self.host.break_label.text())
+        self.assertIn("Attention now", self.host.break_label.text())
+        self.assertFalse(self.host.strip_take.isHidden())
+
+    def test_attention_of_the_last_block_stays_through_the_break(self):
+        self.host.practice.start()
+        timer = self.host.tutor.timer
+        timer.started -= 20 * 60  # twenty minutes into the block
+        timer.results = [True, False, True]
+        timer.drifting, timer.drift_why = True, "phone"
+        self.host.strip_take.click()
+        self.assertEqual(timer.state, "break")
+        text = self.host.break_label.text()
+        self.assertIn("Last block (20 min)", text)
+        self.assertIn("slipping (phone)", text)
+        self.assertIn("2/3 answers right", text)
+        timer.state = "idle"  # the break is long over, no new block yet
+        self.host._render_break_strip()
+        self.assertFalse(self.host.break_strip.isHidden())
+        self.assertIn("Between blocks", self.host.break_label.text())
+        self.assertIn("Last block", self.host.break_label.text())
+        self.assertTrue(self.host.tutor.focus_visible())
+
 class MainWindowTests(Base):
     def setUp(self):
         for name in ("QMessageBox",):
