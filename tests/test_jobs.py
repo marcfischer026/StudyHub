@@ -266,6 +266,30 @@ class ActivityPopupTests(unittest.TestCase):
         indicator.popup.close()
         window.close()
 
+    def test_each_page_gets_its_own_width_and_stays_inside_the_window(self):
+        """Back from the wider Attention page, Efficiency shrinks again instead of reaching past the window."""
+        from PySide6.QtWidgets import QMainWindow
+
+        window = QMainWindow()
+        window.resize(1000, 800)
+        indicator = ActivityIndicator(JobManager(), Settings())
+        indicator.timer.stop()
+        window.statusBar().addPermanentWidget(indicator)
+        window.show()
+        app.processEvents()
+        indicator.toggle_popup()
+        popup = indicator.popup
+        widths = {}
+        for page in (1, 2, 1):
+            popup.show_page(page)
+            app.processEvents()
+            widths.setdefault(page, []).append(popup.width())
+            self.assertLessEqual(popup.geometry().right(), window.width(), f"page {page} reaches past the window")
+        self.assertEqual(widths[1][0], widths[1][1])
+        self.assertGreater(widths[2][0], widths[1][0])
+        popup.close()
+        window.close()
+
     def test_values_in_the_popover_change_in_place(self):
         """No dropdown windows in the popover (a click there could get lost): steppers change values right where they are."""
         from PySide6.QtTest import QTest

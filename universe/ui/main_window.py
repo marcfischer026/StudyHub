@@ -202,9 +202,13 @@ class MainWindow(QMainWindow):
         self._connect()
 
         self._restore_state()
-        # PDFs and audio can be dropped anywhere in the window, panels included.
+        # PDFs and audio can be dropped anywhere in the window, panels included. Not by an app-wide
+        # filter: that runs Python for every event of every widget and made the window lag while
+        # background work held the interpreter. Drops reach the window itself (dragEnterEvent
+        # below) unless a panel takes drops of its own; those panels get the filter.
         self.setAcceptDrops(True)
-        QApplication.instance().installEventFilter(self)
+        self._drop_watched: set[int] = set()
+        self._watch_drops()
         self.open_lecture(None)
         self.sidebar.select_by_name(settings.last_subject, settings.last_lecture)
         QTimer.singleShot(0, lambda: setattr(self, "_ready", True))
@@ -291,8 +295,35 @@ class MainWindow(QMainWindow):
             bar.addWidget(button)
         bar.addWidget(self._toggle_button("inspector", "panel-right", "Show or hide the inspector"))
 
+    def _watch_drops(self) -> None:
+        """The filter on each widget that takes drops itself, so files still land in the lecture there."""
+        for widget in self.findChildren(QWidget):
+            if widget.acceptDrops() and widget.window() is self and id(widget) not in self._drop_watched:
+                self._drop_watched.add(id(widget))
+                widget.installEventFilter(self)
+                widget.destroyed.connect(lambda _=None, key=id(widget): self._drop_watched.discard(key))
+
+    def dragEnterEvent(self, event) -> None:
+        self._watch_drops()  # panels built since: watch them for the next drag
+        if not self.eventFilter(self, event):
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        if not self.eventFilter(self, event):
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        if not self.eventFilter(self, event):
+            super().dropEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        # Presses nothing else took bubble up here: empty space, e.g. in the title strip.
+        if not self._drag_window_from_title_strip(self, event):
+            super().mousePressEvent(event)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        QTimer.singleShot(0, self, self._watch_drops)
         if self._native and self._native_toolbar is None:
             self._install_native_toolbar()
 

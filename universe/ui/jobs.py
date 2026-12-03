@@ -661,7 +661,9 @@ class ActivityPopup(QFrame):
             self.attention.tutor = self.indicator.tutor
             self.attention.refresh()
         self._shown = None  # another page, another size: measure again
+        self.layout().activate()  # drop the hidden page from the size hint before measuring
         self.refresh()
+        QTimer.singleShot(0, self, self._fit)  # and once more when the switch has settled
 
     def sync(self) -> None:
         """Before showing again: take what changed elsewhere while it was closed."""
@@ -910,7 +912,10 @@ class ActivityPopup(QFrame):
         This runs on every reading, so it leaves the geometry alone unless it must change. adjustSize alone settles a line short of what
         the wrapped labels need, so the height comes from the layout at the actual width.
         """
-        width = max(self.minimumWidth(), self.sizeHint().width())
+        # Each page is laid out for its own width; a wider hint (long words, a page just hidden) must not push past the window.
+        width = max(self.minimumWidth(), min(self.sizeHint().width(), self.minimumWidth() + 40))
+        if self.parentWidget():
+            width = min(width, self.parentWidget().width() - 12)
         room = max(200, self.parentWidget().height() - 60) if self.parentWidget() else 10_000
         scroll = next((sc for sc in (self.efficiency_scroll, self.attention_scroll) if sc.isVisibleTo(self)), None)
         if scroll is not None:
@@ -931,7 +936,10 @@ class ActivityPopup(QFrame):
             return
         if self.isVisible():
             bottom_right = self.geometry().bottomRight()
-            self.setGeometry(bottom_right.x() - width + 1, bottom_right.y() - height + 1, width, height)
+            x = bottom_right.x() - width + 1
+            if self.parentWidget():  # never past the window's right edge
+                x = max(6, min(x, self.parentWidget().width() - width - 6))
+            self.setGeometry(x, bottom_right.y() - height + 1, width, height)
         else:
             self.resize(width, height)
 

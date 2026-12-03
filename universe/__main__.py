@@ -44,6 +44,10 @@ def main() -> int:
     name = app_name()
     prepare_process(name)
     print(f"{datetime.now():%Y-%m-%d %H:%M} {name} {__version__} · {updater.app_dir()} · {sys.executable}", flush=True)
+    # Background work (search index, local models) runs in Python threads of this process. With the
+    # default 5 ms the interface waits that long for the interpreter at every event it handles in
+    # Python, and the window lags; 1 ms keeps it responsive at a small cost to that work.
+    sys.setswitchinterval(0.001)
     app = QApplication(sys.argv)
     app.setApplicationName("UniVerse")  # also names the settings; the same for both versions
     app.setApplicationDisplayName(name)
