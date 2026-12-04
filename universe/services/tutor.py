@@ -259,6 +259,7 @@ class Turn:
     german: str = ""  # an automatic turn's wording for German material
     step_done: bool = False  # the tutor said the current step of the learning path is learned
     picked: str = ""  # a multiple-choice reply: the option letter the student clicked
+    asks: list[str] = field(default_factory=list)  # the objectives the reply's check question tests (ASKS: line)
 
     @property
     def choice(self) -> Choice | None:
@@ -347,7 +348,8 @@ def search_query(subject: str, topic: str, history: list[Turn], path: LearningPa
     learning path the current step leads, so the passages stay with it and not with a tangent."""
     if path is not None and (step := path.step) is not None:
         recent = [t.text for t in history[-1:] if not t.auto and t.role == "user"]
-        return " ".join(part for part in (step.title, topic, *recent) if part)[-1000:]
+        goal = step.open_goals[0].statement if step.open_goals else ""  # the next objective to cover leads
+        return " ".join(part for part in (step.title, goal, topic, *recent) if part)[-1000:]
     recent = [t.text for t in history[-2:] if not t.auto]
     return " ".join(part for part in (topic or subject, *recent) if part)[-1000:]
 
@@ -368,8 +370,11 @@ def reply(
     messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits, language), hits, path, language)
     text = local_llm.complete(url, model, messages, timeout=300, ttl=settings.local_llm_unload_after, temperature=0.25, max_tokens=MAX_TOKENS)
     text, step_done = learning_path.strip_done(text) if path is not None else (text, False)
+    text, asks = learning_path.strip_asks(text) if path is not None else (text, [])
+    if path is not None and path.step is not None and not path.step.covered:
+        step_done = False  # objectives never asked: the tutor's word alone does not close the step
     text = _drop_unknown_citations(text, len(hits)) or "(The local AI sent an empty reply. Try asking again.)"
-    return Turn("assistant", text, hits, step_done=step_done)
+    return Turn("assistant", text, hits, step_done=step_done, asks=asks)
 
 
 def log_path(subject: Subject) -> Path:
@@ -391,6 +396,7 @@ def log_turn(subject: Subject, chat_id: str, mode: str, topic: str, turn: Turn) 
         "hits": [{"lecture": h.lecture, "source": h.source, "ref": h.ref, "text": h.text, "score": float(getattr(h, "score", 0.0))} for h in turn.sources],
         "german": turn.german,
         "step_done": turn.step_done,
+        "asks": turn.asks,
     }
     path = log_path(subject)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -445,6 +451,7 @@ def last_chat(subject: Subject) -> SavedChat | None:
         turns.append(Turn(
             str(record["role"]), str(record["text"]), _hits(record.get("hits")), auto=bool(record.get("auto")),
             german=str(record.get("german", "")), step_done=bool(record.get("step_done")),
+            asks=[str(x) for x in record.get("asks") or [] if x],
         ))
     for index, letter in picks.items():
         if 0 <= index < len(turns):

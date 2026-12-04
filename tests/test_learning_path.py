@@ -30,6 +30,12 @@ from universe.ui.tutor_panel import TutorPanel  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
+
+def tutor_panel_whole_course() -> str:
+    from universe.ui.tutor_panel import WHOLE_COURSE
+
+    return WHOLE_COURSE
+
 TOPICS = {
     "t_bilanz": {"title": "Bilanz", "importance": 3, "lectures": ["L03"]},
     "t_konten": {"title": "Konten", "importance": 2, "lectures": ["L01"]},
@@ -116,6 +122,61 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("- [x] Zweck", text)
         self.assertIn("- [ ] Aktiva", text)
 
+    def test_a_step_ticks_only_once_every_objective_was_asked_and_answered(self):
+        path = learning_path.from_study_data(TOPICS, OBJECTIVES, "")
+        bilanz = path.steps[1]
+        self.assertEqual([g.id for g in bilanz.goals], ["L03-o001", "L03-o002"], "importance 1 is left out")
+        path.go_to(1)
+        self.assertFalse(path.complete_current())
+        self.assertEqual((path.current, bilanz.done), (1, False))
+        self.assertEqual(path.mark_answered(["L03-o001"], "   "), [], "a blank answer covers nothing")
+        self.assertEqual(path.mark_answered(["L03-o001"], "Keine Ahnung"), [])
+        self.assertEqual(path.mark_answered(["l03-o001"], "Vermögen und Kapital"), ["L03-o001"])
+        self.assertFalse(path.complete_current())
+        path.mark_answered(["L03-o002"], "Links Vermögen, rechts Kapital")
+        self.assertTrue(path.complete_current())
+        self.assertTrue(bilanz.done)
+
+    def test_goals_survive_saving(self):
+        path = learning_path.from_study_data(TOPICS, OBJECTIVES, "")
+        path.go_to(1)
+        path.mark_answered(["L03-o002"], "Aktiva links")
+        learning_path.save(self.subject, path)
+        again = learning_path.load(self.subject, "")
+        self.assertEqual([(g.id, g.answered) for g in again.steps[1].goals], [("L03-o001", False), ("L03-o002", True)])
+        refreshed = learning_path.refresh(again, TOPICS, OBJECTIVES)
+        self.assertEqual([(g.id, g.answered) for g in refreshed.steps[1].goals], [("L03-o001", False), ("L03-o002", True)])
+
+    def test_the_export_names_objectives_never_asked(self):
+        path = learning_path.from_study_data(TOPICS, OBJECTIVES, "")
+        path.mark_answered(["L01-o001"], "Soll links")
+        path.complete_current()
+        learning_path.save(self.subject, path)
+        text = tutor.render_chats(self.subject, 10_000)
+        self.assertIn("- [x] Konten (1 of 1 objectives asked and answered)", text)
+        self.assertIn("never asked: L03-o001, L03-o002", text)
+
+    def test_prompt_lists_open_objectives_and_steers_back(self):
+        path = learning_path.from_study_data(TOPICS, OBJECTIVES, "")
+        path.go_to(1)
+        path.mark_answered(["L03-o001"], "Vermögen zeigen")
+        prompt = learning_path.prompt_part(path)
+        self.assertIn("[x] L03-o001", prompt)
+        self.assertIn("[ ] L03-o002: Aktiva und Passiva unterscheiden", prompt)
+        self.assertIn("Still open: L03-o002", prompt)
+        self.assertIn("steer back to L03-o002", prompt)
+        self.assertIn('"ASKS: L03-o002"', prompt)
+
+    def test_the_asks_line_is_taken_out_and_a_drifting_done_is_refused(self):
+        self.assertEqual(learning_path.strip_asks("Was steht links?\nASKS: L03-o002, L03-o001"), ("Was steht links?", ["L03-o002", "L03-o001"]))
+        path = learning_path.from_study_data(TOPICS, OBJECTIVES, "")
+        history = [tutor.Turn("user", "Start"), tutor.Turn("assistant", "Was ist ein Preis?"), tutor.Turn("user", "Geld")]
+        seen = {}
+        with mock.patch.object(local_llm, "find_server", return_value=("http://x", "m")), mock.patch.object(local_llm, "complete", return_value="Gut.\nASKS: L01-o001\nSTEP DONE"):
+            turn = tutor.reply("zero", "Finanzen", "", history, Settings(), search=lambda q: seen.setdefault("q", q) and [], path=path)
+        self.assertEqual((turn.text, turn.asks, turn.step_done), ("Gut.", ["L01-o001"], False))
+        self.assertIn("Soll und Haben", seen["q"], "the search follows the next open objective")
+
     def test_prompt_pins_the_current_step(self):
         path = LearningPath("Bilanz", [Step("Zweck", done=True), Step("Aktiva")], current=1)
         prompt = tutor.system_prompt("zero", "Finanzen", "Bilanz", [], path)
@@ -158,11 +219,11 @@ class TutorTabPathTests(unittest.TestCase):
         self.panel.mode.setCurrentIndex(self.panel.mode.findData("zero"))
         self.panel.topic.setCurrentText("Bilanz")
 
-    def answer(self, text: str, done: bool = False):
-        return mock.patch.object(tutor, "reply", return_value=tutor.Turn("assistant", text, step_done=done))
+    def answer(self, text: str, done: bool = False, asks: list[str] | None = None):
+        return mock.patch.object(tutor, "reply", return_value=tutor.Turn("assistant", text, step_done=done, asks=asks or []))
 
     def test_start_shows_the_path_and_a_learned_step_moves_on(self):
-        with self.answer("Was weißt du schon?"):
+        with self.answer("Wozu dient eine Bilanz?", asks=["L03-o001"]):
             self.panel.start()
             wait_until(lambda: not self.panel.busy)
         self.assertTrue(self.panel.progress.isVisible())
@@ -188,7 +249,8 @@ class TutorTabPathTests(unittest.TestCase):
 
     def test_a_new_chat_picks_up_the_saved_path(self):
         path = learning_path.from_study_data(TOPICS, OBJECTIVES, "Bilanz")
-        path.complete_current()
+        path.mark_answered(["L03-o001"], "Vermögen und Kapital zeigen")
+        self.assertTrue(path.complete_current())
         learning_path.save(self.subject, path)
         self.panel.new_chat()
         self.assertIn("1 of 2 steps learned", self.panel.progress_title.text())
@@ -197,6 +259,38 @@ class TutorTabPathTests(unittest.TestCase):
             wait_until(lambda: not self.panel.busy)
         self.assertIn("On to step 2", self.panel.history[0].text)
         self.assertIn("Schritt 2", self.panel.history[0].german)
+
+    def test_a_step_whose_objectives_were_never_asked_stays_open(self):
+        with self.answer("Erzähl mal, was weißt du?"):
+            self.panel.start()
+            wait_until(lambda: not self.panel.busy)
+        with self.answer("Super, das sitzt!", done=True):  # the tutor drifted: it never asked about L03-o001
+            self.panel.input.setText("Irgendwas über Preise")
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy and len(self.panel.history) == 4)
+        self.assertFalse(self.panel.history[-1].step_done)
+        self.assertNotIn("next:", self.panel.browser.toHtml())
+        self.assertIn("Still to be asked: L03-o001", self.panel.progress_title.text())
+        with self.answer("Wozu dient eine Bilanz?", asks=["L03-o001"]):
+            self.panel.complete_step()  # the button: refused, and the tutor is sent back to the open objective
+            wait_until(lambda: not self.panel.busy and len(self.panel.history) == 6)
+        self.assertEqual((self.panel.path.current, self.panel.path.done_count), (0, 0))
+        self.assertIn("L03-o001", self.panel.history[-2].text)
+        with self.answer("Ok", done=True):
+            self.panel.input.setText("weiß nicht")  # not an answer
+            self.panel.send()
+            wait_until(lambda: not self.panel.busy and len(self.panel.history) == 8)
+        self.assertFalse(self.panel.path.step.covered)
+        self.assertFalse(self.panel.history[-1].step_done)
+
+    def test_a_course_ticked_on_the_tutors_word_alone_is_opened_again(self):
+        old = LearningPath("", [Step("Konten", 3, done=True), Step("Bilanz", 3, done=True)], current=2)
+        learning_path.save(self.subject, old)
+        self.panel.topic.setCurrentText(tutor_panel_whole_course())
+        self.panel.new_chat()
+        self.assertEqual(self.panel.path.done_count, 0)
+        self.assertEqual(self.panel.path.current, 0)
+        self.assertEqual([g.id for g in self.panel.path.steps[1].goals], ["L03-o001", "L03-o002"])
 
     def test_clicking_a_step_works_on_it(self):
         with self.answer("Los geht's"):
