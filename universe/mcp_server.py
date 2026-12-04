@@ -69,6 +69,8 @@ INSTRUCTIONS = """UniVerse is the student's study app. Keep it simple for them:
    next_step recommends and why, and how to switch. If you already are that model, say so and start right away.
    If not, ask whether they want to switch first or go on with you, and wait for their answer.
 3. Do the step, then call next_step again, and give the advice again only when the recommended model changes.
+To study, use study (modes learn, gaps, review, mock, final, or auto) and log every answer with log_answer right away:
+coverage comes from UniVerse, never from your own judgment.
 When they say their usage limit is scarce, pass tight: true everywhere.
 When they ask for everything at once and you can start subagents: give each subject its own subagent (at most 3 at a time,
 never two on one subject), let each read its own material and report one line back. Not when their limit is scarce."""
@@ -245,6 +247,33 @@ def weak_spot_round(subject: str, kind: str = "questions") -> str:
     if build is None:
         raise ToolError('kind is "questions" or "session".')
     return build(_load(target), knowledge, store.events()) + TUTOR_NOTE.format(subject=target.name)
+
+
+def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
+    """A study session in one of the exam modes, with a fixed checklist from the practice data."""
+    from .services import study_modes
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    if not store.knowledge().objectives:
+        raise ToolError("This subject has no objectives yet: do a start_round first.")
+    try:
+        return study_modes.start(target, _load(target), store, mode, minutes)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def log_answer(subject: str, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0) -> str:
+    """One answer of a study session, saved at once, with what is still open."""
+    from .services import study_modes
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    try:
+        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 # --- filtering side talk -------------------------------------------------------
@@ -654,7 +683,16 @@ def _next_step(subject: str, tight: bool) -> str:
         what = f"A study round with start_round{' (tight: true)' if tight else ''}: {names}, about {plan.tokens:,} tokens to read." + local_note
         return f"Next for {target.name}: {what}\n{_advice('round tight' if tight else 'round')}"
     if knowledge.objectives:
-        what = "Everything is processed. Practise: new questions for the weak spots (weak_spot_round) or a tutor session (kind session)." + local_note
+        from datetime import datetime
+
+        from .services import practice, study_modes
+
+        cards = practice.replay(knowledge, store.events())
+        mode, why = study_modes.recommend(knowledge, cards, datetime.now(), claude_export._exam_date(view))
+        what = (
+            f"Everything is processed. Study: call study with mode {mode} ({study_modes.MODES[mode].name}), because {why}. "
+            "Other modes: learn, gaps, review, mock, final; or weak_spot_round for new questions in the app." + local_note
+        )
         return f"Next for {target.name}: {what}\n{_advice('tutor')}"
     return f"Next for {target.name}: nothing to do yet; add slides or recordings in UniVerse first.{local_note}\n{_advice('nothing')}"
 
@@ -761,6 +799,37 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         "(kind session), from their practice history. The answer goes back with submit_reply.",
         {"subject": _SUBJECT, "kind": {"type": "string", "enum": ["questions", "session"]}},
         ["subject"],
+    ),
+    "study": (
+        study,
+        "Starts a study session with the student in one of the exam modes, with a fixed checklist of objectives from "
+        "their practice data and the slides behind it. learn (Neu lernen): exam objectives never practised, teach then check. "
+        "gaps (Lücken schließen): what they answered wrong or blank. review (Wiederholen): quick recall of what is fading. "
+        "mock (Probeklausur): an exam under exam conditions, graded at the end. final (Endspurt): cheat sheet and quick check "
+        "for the last day or two. auto: the mode that helps most now. Follow the prompt it returns and log every answer "
+        "with log_answer. Calling it again the same day continues an unfinished session of that mode.",
+        {
+            "subject": _SUBJECT,
+            "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final"], "description": "Default auto."},
+            "minutes": {"type": "integer", "description": "How long the student has; sets how many objectives. Default per mode; mock: the exam's length."},
+        },
+        ["subject"],
+    ),
+    "log_answer": (
+        log_answer,
+        "Saves one answer from a study session as practice in UniVerse, right after the student answers, and says which "
+        "objectives of the checklist are still open. A blank or \"don't know\" answer counts as wrong. The session is "
+        "finished only when this says so.",
+        {
+            "subject": _SUBJECT,
+            "objective": {"type": "string", "description": "The objective id from the checklist, e.g. L01-o024."},
+            "question": {"type": "string", "description": "The question you asked."},
+            "answer": {"type": "string", "description": "The student's answer, exactly as given; empty if they gave none."},
+            "score": {"type": "number", "description": "0 to 1, strictly against the slides."},
+            "confidence": {"type": "string", "enum": ["sure", "unsure", "guess"], "description": "How sure the student said they were, if asked."},
+            "hints": {"type": "integer", "description": "Hints given before this answer."},
+        },
+        ["subject", "objective", "question", "answer", "score"],
     ),
     "pages_to_convert": (
         pages_to_convert,

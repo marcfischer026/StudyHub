@@ -335,6 +335,8 @@ def _answers(knowledge, events) -> list[_Answer]:
             continue
         key = event.get("q", "")
         question = questions.get(key) or {}
+        if not question and event.get("stem"):  # asked live by Claude in a study mode: no stored question
+            question = {"stem": event["stem"], "type": event.get("qtype") or "short"}
         objective = _canon(question.get("objective") or event.get("o") or "", aliases)
         topic = objectives.get(objective, {}).get("topic") or question.get("topic") or event.get("topic") or ""
         graded = event_id in grades
@@ -375,7 +377,8 @@ def replay(knowledge, events, exam_date: date | None = None) -> dict[str, Card]:
         if not answer.objective:
             continue
         card = cards.setdefault(answer.objective, Card(answer.objective))
-        card.seen[answer.question_id] = answer.at
+        if answer.question_id:
+            card.seen[answer.question_id] = answer.at
         if answer.stale:
             continue
         if card.memory is None:
