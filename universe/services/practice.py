@@ -335,6 +335,8 @@ def _answers(knowledge, events) -> list[_Answer]:
             continue
         key = event.get("q", "")
         question = questions.get(key) or {}
+        if not question and event.get("stem"):  # asked live by Claude in a study mode: no stored question
+            question = {"stem": event["stem"], "type": event.get("qtype") or "short"}
         objective = _canon(question.get("objective") or event.get("o") or "", aliases)
         topic = objectives.get(objective, {}).get("topic") or question.get("topic") or event.get("topic") or ""
         graded = event_id in grades
@@ -348,12 +350,22 @@ def _answers(knowledge, events) -> list[_Answer]:
         rating = event.get("rating")
         if graded or rating not in (1, 2, 3):
             rating = rating_for(score, confidence, int(_float(event.get("hints"), 0)), question)
+        if _blank(event, question):  # nothing written is never right, whatever grade it got
+            score, correct, rating = 0.0, False, AGAIN
         stale = bool(question) and event.get("rev") is not None and event["rev"] != question.get("rev", 1)
         answers.append(
             _Answer(event_id, key, question, objective, topic, when, str(event.get("answer") or ""), score, correct, confidence,
                     event.get("mode") or "", event.get("by") or "", rating, graded, stale)
         )
     return answers
+
+
+def _blank(event: dict, question: dict) -> bool:
+    """An answer given empty. Flashcards are rated without typing; an event that never carried
+    an answer (an older import) says nothing either way."""
+    if "answer" not in event or question.get("type") == "card":
+        return False
+    return not str(event.get("answer") or "").strip()
 
 
 def replay(knowledge, events, exam_date: date | None = None) -> dict[str, Card]:
@@ -365,7 +377,8 @@ def replay(knowledge, events, exam_date: date | None = None) -> dict[str, Card]:
         if not answer.objective:
             continue
         card = cards.setdefault(answer.objective, Card(answer.objective))
-        card.seen[answer.question_id] = answer.at
+        if answer.question_id:
+            card.seen[answer.question_id] = answer.at
         if answer.stale:
             continue
         if card.memory is None:
@@ -376,7 +389,7 @@ def replay(knowledge, events, exam_date: date | None = None) -> dict[str, Card]:
         card.last_day = [*card.last_day, answer.rating] if same_day else [answer.rating]
         card.attempts += 1
         card.correct += answer.correct
-        card.lapses = card.memory.lapses
+        card.lapses += answer.rating == AGAIN  # FSRS counts only lapses a day or more apart
         card.last_seen = answer.at
     return cards
 
@@ -411,15 +424,28 @@ def _answered_on(card: Card | None, day: date) -> bool:
     return bool(card and card.last_seen and card.last_seen.date() == day)
 
 
+def recall_of(card: Card | None, when: datetime) -> float:
+    """Model recall, honest about the day the card was answered. FSRS counts whole days, so on
+    that day it says 100% even right after a wrong answer; there the day's answers are the
+    evidence: nothing if the last one was wrong, else the share answered right."""
+    if not card or not card.memory:
+        return 0.0
+    recall = fsrs.retrievability(card.memory, when)
+    if card.last_seen and card.last_day and when.date() == card.last_seen.date():
+        if card.last_day[-1] == AGAIN:
+            return 0.0
+        recall = min(recall, sum(r != AGAIN for r in card.last_day) / len(card.last_day))
+    return recall
+
+
 def _shortfall(objective: dict, card: Card | None, now: datetime) -> float:
-    recall = fsrs.retrievability(card.memory, now) if card and card.memory else 0.0
-    return WEIGHT[_importance(objective)] * (1 - recall)
+    return WEIGHT[_importance(objective)] * (1 - recall_of(card, now))
 
 
 def weakest(knowledge, cards: dict[str, Card], now: datetime, limit: int | None = None) -> list[dict]:
     """Practised objectives, most importance-weighted recall missing first."""
     practised = [(key, o) for key, o in _active_objectives(knowledge).items() if cards.get(key) and cards[key].memory]
-    practised.sort(key=lambda item: (-_shortfall(item[1], cards[item[0]], now), item[0]))
+    practised.sort(key=lambda item: (-_shortfall(item[1], cards[item[0]], now), -cards[item[0]].lapses, item[0]))
     return [o for _, o in practised[:limit]]
 
 
@@ -656,7 +682,7 @@ def _weighted_recall(objectives: dict[str, dict], cards: dict[str, Card], moment
     if not total:
         return None
     return sum(
-        WEIGHT[_importance(o)] * fsrs.retrievability(cards[key].memory, moment)
+        WEIGHT[_importance(o)] * recall_of(cards[key], moment)
         for key, o in objectives.items()
         if cards.get(key) and cards[key].memory
     ) / total
@@ -689,7 +715,7 @@ def readiness(knowledge, events, cards: dict[str, Card], now: datetime, exam_dat
         sure_right=sum(answer.correct for answer in sure) / len(sure) if sure else None,
         answers=len(answers),
         days_active=days_active,
-        weak=sum(fsrs.retrievability(cards[key].memory, now) < WEAK_RECALL for key in practised),
+        weak=sum(recall_of(cards[key], now) < WEAK_RECALL for key in practised),
         new=sum(not (cards.get(key) and cards[key].attempts) for key in objectives),
         days_left=max(0, (day - now.date()).days) if day else None,
     )
@@ -719,7 +745,7 @@ def topic_progress(knowledge, cards: dict[str, Card], events, now: datetime, exa
                 practised=len(practised),
                 recall_now=_weighted_recall(own, cards, now) if practised else None,
                 recall_at_exam=_weighted_recall(own, cards, moment) if practised and moment else None,
-                weak=sum(fsrs.retrievability(cards[k].memory, now) < WEAK_RECALL for k in practised),
+                weak=sum(recall_of(cards[k], now) < WEAK_RECALL for k in practised),
                 answers=answers[key],
                 correct=right[key],
             )
@@ -819,7 +845,7 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
     weak_lines = []
     for objective in weakest(knowledge, cards, now):
         card = cards[objective["id"]]
-        weak_lines.append(f"- {objective['id']} (importance {_importance(objective)}, recall {fsrs.retrievability(card.memory, now):.0%}, {card.attempts} answers, {card.lapses} lapses): {_short(objective.get('statement'), 160)}")
+        weak_lines.append(f"- {objective['id']} (importance {_importance(objective)}, recall {recall_of(card, now):.0%}, {card.attempts} answers, {card.lapses} lapses): {_short(objective.get('statement'), 160)}")
 
     newest = list(reversed(answers))
     sure_wrong = [a for a in newest if not a.correct and a.confidence == "sure"]

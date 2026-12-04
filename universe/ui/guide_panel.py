@@ -16,7 +16,7 @@ from PySide6.QtGui import QColor, QIcon, QPixmap, QTextDocument
 from PySide6.QtWidgets import QListWidget, QListWidgetItem, QVBoxLayout
 
 from ..professors import ProfessorStore
-from ..services import fsrs, practice
+from ..services import practice
 from ..services.study_store import Knowledge, StudyStore
 from ..services.subject_model import SubjectView, load_subject
 from ..storage import Lecture, Subject
@@ -244,7 +244,7 @@ class GuidePanel(ScopedPanel):
         rows = []
         for objective in objectives:
             card = self.cards.get(objective.get("id"))
-            recall = fsrs.retrievability(card.memory, now) if card and card.memory else None
+            recall = practice.recall_of(card, now) if card and card.memory else None
             state = f"{recall:.0%}" if recall is not None else "new"
             badge = f" <small style='color:{WARNING}'>· source not verified</small>" if objective.get("verified") is False else ""
             rows.append(

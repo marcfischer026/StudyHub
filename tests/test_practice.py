@@ -791,6 +791,59 @@ class Brief(unittest.TestCase):
         self.assertNotIn("answer 0!", text)
 
 
+class SameDayWeakSpots(unittest.TestCase):
+    """One study evening, wrong and blank answers: the weak-spot export said "recall 100%, 0 lapses"
+    for everything, because FSRS counts whole days and only counts lapses a day or more apart."""
+
+    def build(self):
+        k = knowledge(
+            [objective("L01-o003", importance=3), objective("L01-o016", importance=3), objective("L01-o024"), objective("L01-o035")],
+            [question(f"q{n}", key, type="short", answer="model") for n, key in enumerate(("L01-o003", "L01-o016", "L01-o024", "L01-o035"))],
+        )
+        evening = NOW.replace(hour=19)
+        events = [
+            attempt("q0", evening, score=0.0, confidence="unsure", answer="falsch", by="self"),
+            attempt("q1", evening, score=0.8, confidence="sure", answer="", by="self"),  # blank, though self-graded high
+            attempt("q2", evening, score=1.0, confidence="sure", answer="richtig", by="self"),
+            attempt("q3", evening, score=0.0, confidence="unsure", answer="falsch", by="self"),
+            attempt("q3", evening + timedelta(minutes=10), score=1.0, confidence="sure", answer="jetzt richtig", by="self"),
+        ]
+        return k, events, evening + timedelta(minutes=30)
+
+    def test_wrong_and_blank_answers_count_as_lapses_and_low_recall(self):
+        k, events, now = self.build()
+        cards = practice.replay(k, events)
+        self.assertEqual([cards[key].lapses for key in ("L01-o003", "L01-o016", "L01-o024", "L01-o035")], [1, 1, 0, 1])
+        self.assertEqual(cards["L01-o016"].correct, 0, "a blank answer is never right")
+        self.assertEqual(practice.recall_of(cards["L01-o003"], now), 0.0)
+        self.assertEqual(practice.recall_of(cards["L01-o016"], now), 0.0)
+        self.assertEqual(practice.recall_of(cards["L01-o024"], now), 1.0)
+        self.assertEqual(practice.recall_of(cards["L01-o035"], now), 0.5)
+
+    def test_the_weakest_list_and_weak_count_follow_the_answers(self):
+        k, events, now = self.build()
+        cards = practice.replay(k, events)
+        self.assertEqual([o["id"] for o in practice.weakest(k, cards, now)], ["L01-o003", "L01-o016", "L01-o035", "L01-o024"])
+        self.assertEqual(practice.readiness(k, events, cards, now, None).weak, 3)
+        text = practice.progress_brief(k, events, cards, now, {})
+        weakest = text[text.index("## Weakest objectives"):]
+        self.assertIn("L01-o003 (importance 3, recall 0%, 1 answers, 1 lapses)", weakest)
+        self.assertIn("L01-o016 (importance 3, recall 0%, 1 answers, 1 lapses)", weakest)
+        self.assertIn("L01-o024 (importance 2, recall 100%, 1 answers, 0 lapses)", weakest)
+        self.assertIn("3 weak", text)
+
+    def test_the_next_day_fsrs_takes_over_again(self):
+        k, events, now = self.build()
+        cards = practice.replay(k, events)
+        later = now + timedelta(days=2)
+        self.assertEqual(practice.recall_of(cards["L01-o003"], later), fsrs.retrievability(cards["L01-o003"].memory, later))
+
+    def test_flashcards_without_typing_are_not_blank(self):
+        k = knowledge([objective("o")], [question("c", "o", type="card")])
+        cards = practice.replay(k, [attempt("c", NOW, score=1.0, answer="", by="self")])
+        self.assertEqual((cards["o"].correct, cards["o"].lapses), (1, 0))
+
+
 class Interfaces(unittest.TestCase):
     def test_knowledge_may_be_an_object(self):
         class Knowledge:

@@ -1030,13 +1030,17 @@ def _tutor_targets(knowledge, cards: dict, now: datetime) -> list[dict]:
 
 def _weak_sources(view: SubjectView, knowledge, cards: dict, now: datetime, room: int) -> str:
     """As much as fits of the weakest objectives with what their sources say, each source once."""
-    title = "# The weakest objectives and their sources\n\n"
+    return objective_sources(view, knowledge, _tutor_targets(knowledge, cards, now), room, "# The weakest objectives and their sources\n\n")
+
+
+def objective_sources(view: SubjectView, knowledge, targets: list[dict], room: int, title: str, extra: dict[str, list[str]] | None = None) -> str:
+    """As much as fits of ``targets`` with what their sources say, each source once. ``extra``
+    adds lines under an objective (e.g. what the student got wrong on it)."""
     questions = _part(knowledge, "questions")
     stems: dict[str, list[str]] = {}
     for question in questions.values():
         if not question.get("retired"):
             stems.setdefault(question.get("objective", ""), []).append(" ".join(str(question.get("stem", "")).split())[:100])
-    targets = _tutor_targets(knowledge, cards, now)
     chunks: list[str] = []
     shown: set[str] = set()
     used = len(title)
@@ -1044,6 +1048,7 @@ def _weak_sources(view: SubjectView, knowledge, cards: dict, now: datetime, room
         key = objective.get("id", "")
         chunk = [f"## {key}, topic {objective.get('topic', '')}, importance {objective.get('importance', '')}: {objective.get('statement', '')}"]
         chunk += [f'Asked before: "{stem}"' for stem in stems.get(key, [])[:TUTOR_STEMS]]
+        chunk += (extra or {}).get(key, [])
         new = set()
         for source in objective.get("sources") or []:
             found = _source_text(view, source)

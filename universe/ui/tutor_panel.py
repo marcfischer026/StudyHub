@@ -11,6 +11,7 @@ links in that overview jump to a step. Replies show formulas and graphs (``ui.ri
 
 from __future__ import annotations
 
+import copy
 import html
 import re
 import time
@@ -209,7 +210,7 @@ class TutorPanel(ScopedPanel):
             if index >= 0:
                 box.setCurrentIndex(index)
         self.topic.setCurrentText(saved.topic or WHOLE_COURSE)
-        self.path = learning_path.load(self.subject, saved.topic) if saved.mode == "zero" else None
+        self.path = self._load_path(self.subject, saved.topic) if saved.mode == "zero" else None
         self._render()
         self.browser.verticalScrollBar().setValue(self.browser.verticalScrollBar().maximum())
         self._render_progress()
@@ -224,7 +225,7 @@ class TutorPanel(ScopedPanel):
             self._ask(tutor.opener(self.mode_key, self.topic_text), auto=True)
             return
         subject, topic, chat_id = self.subject, self.topic_text, self.chat_id
-        path = learning_path.load(subject, topic)
+        path = self._load_path(subject, topic)
         if path is None:
             knowledge = StudyStore(subject).knowledge()
             order = {lecture.uid: n for n, lecture in enumerate(subject.lectures())}
@@ -263,6 +264,19 @@ class TutorPanel(ScopedPanel):
         self.mode.setCurrentIndex(index)
         self.start()
 
+    @staticmethod
+    def _load_path(subject: Subject, topic: str) -> LearningPath | None:
+        """The saved path, with each step's objectives as the study data has them now."""
+        path = learning_path.load(subject, topic)
+        if path is None or path.origin != "study":
+            return path
+        try:
+            knowledge = StudyStore(subject).knowledge()
+        except Exception:
+            return path
+        order = {lecture.uid: n for n, lecture in enumerate(subject.lectures())}
+        return learning_path.refresh(path, knowledge.topics, knowledge.objectives, order)
+
     def _begin_path(self, path: LearningPath) -> None:
         self.path = path
         self._save_path()
@@ -292,6 +306,11 @@ class TutorPanel(ScopedPanel):
         if self.subject is None:
             return
         turn = tutor.Turn("user", text, auto=auto, german=german)
+        if not auto and self.path is not None and self.mode_key == "zero":
+            asked = next((t for t in reversed(self.history) if t.role == "assistant"), None)
+            if asked is not None and asked.asks and self.path.mark_answered(asked.asks, text):
+                self._save_path()
+                self._render_progress()
         self.history.append(turn)
         self._log(turn)
         self._set_busy(True)
@@ -299,7 +318,7 @@ class TutorPanel(ScopedPanel):
 
         subject, chat_id, mode, topic = self.subject, self.chat_id, self.mode_key, self.topic_text
         path = self.path if mode == "zero" else None
-        snapshot = LearningPath(path.topic, [learning_path.Step(s.title, s.importance, s.done) for s in path.steps], path.current) if path else None
+        snapshot = copy.deepcopy(path) if path else None
         worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), self.settings, self._search_for(subject), snapshot, self.language.currentData())
         worker.setAutoDelete(False)
         self._workers.add(worker)
@@ -316,8 +335,11 @@ class TutorPanel(ScopedPanel):
                 verdict = _verdict(tutor.parse_choice(answer.text)[0]) if answered else ""
                 if verdict:
                     self.timer.answer(verdict == "right")
-                if not answered or self.path is None or self.path.finished:
+                if not answered or self.path is None or self.path.finished or (self.path.step is not None and not self.path.step.covered):
                     answer.step_done = False
+                if answer.asks and self.path is not None:
+                    self.path.mark_asked(answer.asks)
+                    self._save_path()
                 self.history.append(answer)
                 self._log(answer)
                 self._set_busy(False)
@@ -971,7 +993,7 @@ class TutorPanel(ScopedPanel):
     def _show_saved_path(self, *_args) -> None:
         """Before Start, the overview shows how far a saved path for this topic got."""
         if not self.history:
-            self.path = learning_path.load(self.subject, self.topic_text) if self.subject and self.mode_key == "zero" else None
+            self.path = self._load_path(self.subject, self.topic_text) if self.subject and self.mode_key == "zero" else None
             if hasattr(self, "browser"):
                 self._render()
         self._render_progress()
@@ -989,6 +1011,11 @@ class TutorPanel(ScopedPanel):
             where += " · <b>path complete</b>, now a review across all steps"
         elif path.step is not None:
             where += f"<br>Now: step {path.current + 1}: {html.escape(path.step.title)}"
+            if path.step.goals:
+                left = path.step.open_goals
+                where += f" · {len(path.step.goals) - len(left)} of {len(path.step.goals)} objectives asked and answered"
+                if left:
+                    where += f"<br><small>Still to be asked: {html.escape(', '.join(goal.id for goal in left))}</small>"
         if path.origin == "ai":
             where += "<br><small>Drafted by the local AI from your material: the study data had no objectives for this topic yet.</small>"
         self.progress_title.setText(where)
@@ -1015,7 +1042,14 @@ class TutorPanel(ScopedPanel):
         """Tick the current step; in a running chat the tutor goes straight on to the next one."""
         if self.path is None or self.busy:
             return
-        self.path.complete_current()
+        step = self.path.step
+        if not self.path.complete_current():
+            missing = ", ".join(goal.id for goal in step.open_goals) if step else ""
+            self.hint.setText(f"Not ticked yet: the tutor still has to ask about {missing}.")
+            if self.history:
+                self._ask(f"Ask me about the open objectives of this step first: {missing}.", auto=True,
+                          german=f"Frag mich zuerst zu den offenen Lernzielen dieses Schritts ab: {missing}.")
+            return
         self._save_path()
         self._render_progress()
         if self.history:
