@@ -28,6 +28,7 @@ from .audio import recordings_from_mime
 from .style import ACCENT
 
 ROLE = Qt.ItemDataRole.UserRole
+ARCHIVE = "archive"  # ROLE of the Archive header row
 DROP_BG = QColor(ACCENT)
 GLASS_ROOM = 54  # under the list, for the floating add buttons
 DROP_BG.setAlpha(60)  # translucent accent: works in light and dark mode
@@ -101,6 +102,7 @@ class Sidebar(QWidget):
     subjectChanged = Signal(object)  # Subject metadata edited (e.g. abbreviation)
     recordingsDropped = Signal(list, object)  # list[Path], target Lecture
     examDateRequested = Signal(object)  # Subject
+    archivedChanged = Signal(object)  # Subject | Lecture just archived or brought back
 
     def __init__(self, workspace: Workspace, parent=None):
         super().__init__(parent)
@@ -122,6 +124,8 @@ class Sidebar(QWidget):
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._context_menu)
         self.tree.currentItemChanged.connect(self._on_current_changed)
+        self.tree.itemClicked.connect(self._on_clicked)
+        self._show_archive = False  # the Archive opens on a click and stays open until closed
 
         self.empty = QLabel("No subjects yet.\nCreate one for each course you take.", wordWrap=True)
         self.empty.setObjectName("muted")
@@ -168,45 +172,105 @@ class Sidebar(QWidget):
     def refresh(self, select: Subject | Lecture | None = None) -> None:
         self.tree.blockSignals(True)
         self.tree.clear()
-        target = None
         subjects = self.workspace.subjects()
         self.empty.setVisible(not subjects)
         self.tree.setVisible(bool(subjects))
+        if select is not None and (select.archived or isinstance(select, Lecture) and select.subject.archived):
+            self._show_archive = True  # what is to be selected must be in sight
+        archived: list[Subject | Lecture] = []
+        items: list[QTreeWidgetItem] = []
         for subject in subjects:
-            s_item = QTreeWidgetItem([subject.name])
-            s_item.setToolTip(0, subject.name)  # long names end in "…" in the tree
-            s_item.setIcon(0, icons.icon("library"))
-            s_item.setData(0, ROLE, subject)
-            font = s_item.font(0)
-            font.setBold(True)
-            s_item.setFont(0, font)
+            if subject.archived:
+                archived.append(subject)
+                continue
+            lectures = subject.lectures()
+            s_item = self._subject_item(subject, [lec for lec in lectures if not lec.archived])
             self.tree.addTopLevelItem(s_item)
-            if isinstance(select, Subject) and select.path == subject.path:
-                target = s_item
-            for lecture in subject.lectures():
-                l_item = QTreeWidgetItem([lecture.name])
-                l_item.setToolTip(0, lecture.name)
-                l_item.setIcon(0, icons.icon("audio-lines") if lecture.audio_files() else icons.icon("notebook-pen"))
-                l_item.setData(0, ROLE, lecture)
-                s_item.addChild(l_item)
-                if isinstance(select, Lecture) and select.path == lecture.path:
-                    target = l_item
+            items.append(s_item)
+            archived += [lec for lec in lectures if lec.archived]
         self.tree.expandAll()
+        self._archive_item = None
+        if archived:
+            header = QTreeWidgetItem([f"Archive ({len(archived)})"])
+            header.setData(0, ROLE, ARCHIVE)
+            header.setToolTip(0, "Archived subjects and lectures: kept on disk and in exports, out of the way. Click to show or hide.")
+            header.setFlags(Qt.ItemFlag.ItemIsEnabled)  # a header, not something to open
+            header.setForeground(0, self.palette().placeholderText())
+            self.tree.addTopLevelItem(header)
+            for obj in archived:
+                if isinstance(obj, Subject):
+                    child = self._subject_item(obj, obj.lectures())
+                else:
+                    child = self._lecture_item(obj, self._lecture_text(obj, True))
+                header.addChild(child)
+                items.append(child)
+                child.setExpanded(True)
+            self._archive_item = header
         self.tree.blockSignals(False)
         self._apply_filter(self.filter.text())
+        target = self._find(items, select) if select is not None else None
         if target is not None:
             self.tree.setCurrentItem(target)
 
+    def _subject_item(self, subject: Subject, lectures: list[Lecture]) -> QTreeWidgetItem:
+        item = QTreeWidgetItem([subject.name])
+        item.setToolTip(0, subject.name)  # long names end in "…" in the tree
+        item.setIcon(0, icons.icon("archive" if subject.archived else "library"))
+        item.setData(0, ROLE, subject)
+        item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)  # rows don't fold
+        font = item.font(0)
+        font.setBold(True)
+        item.setFont(0, font)
+        for lecture in lectures:
+            item.addChild(self._lecture_item(lecture))
+        return item
+
+    @staticmethod
+    def _lecture_text(lecture: Lecture, alone_in_archive: bool) -> str:
+        """In the Archive a lecture whose subject is still in use says which subject it is from."""
+        return f"{lecture.name} · {lecture.subject.name}" if alone_in_archive else lecture.name
+
+    @staticmethod
+    def _lecture_item(lecture: Lecture, text: str = "") -> QTreeWidgetItem:
+        item = QTreeWidgetItem([text or lecture.name])
+        item.setToolTip(0, text or lecture.name)
+        item.setIcon(0, icons.icon("audio-lines") if lecture.audio_files() else icons.icon("notebook-pen"))
+        item.setData(0, ROLE, lecture)
+        return item
+
+    @staticmethod
+    def _find(items: list[QTreeWidgetItem], select: Subject | Lecture) -> QTreeWidgetItem | None:
+        stack = list(items)
+        while stack:
+            item = stack.pop()
+            obj = item.data(0, ROLE)
+            if type(obj) is type(select) and obj.path == select.path:
+                return item
+            stack += [item.child(i) for i in range(item.childCount())]
+        return None
+
+    def _all_items(self) -> list[QTreeWidgetItem]:
+        found, stack = [], [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            found.append(item)
+            stack += [item.child(i) for i in range(item.childCount())]
+        return found
+
+    def _on_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
+        if item is self._archive_item:
+            self._show_archive = not self._show_archive
+            self._apply_filter(self.filter.text())
+
     def update_icons(self) -> None:
         """Lecture icons again after recordings moved: a waveform with recordings, a notebook without."""
-        for i in range(self.tree.topLevelItemCount()):
-            s_item = self.tree.topLevelItem(i)
-            for j in range(s_item.childCount()):
-                item = s_item.child(j)
-                lecture = item.data(0, ROLE)
-                if lecture.path.exists():
-                    item.setText(0, lecture.name)
-                    item.setIcon(0, icons.icon("audio-lines") if lecture.audio_files() else icons.icon("notebook-pen"))
+        for item in self._all_items():
+            lecture = item.data(0, ROLE)
+            if isinstance(lecture, Lecture) and lecture.path.exists():
+                text = self._lecture_text(lecture, item.parent() is not None and item.parent() is self._archive_item)
+                item.setText(0, text)
+                item.setToolTip(0, text)
+                item.setIcon(0, icons.icon("audio-lines") if lecture.audio_files() else icons.icon("notebook-pen"))
 
     def select_by_name(self, subject_name: str, lecture_name: str) -> None:
         subject = self.workspace.subject(subject_name) if subject_name else None
@@ -219,12 +283,14 @@ class Sidebar(QWidget):
         if item is None:
             return None
         obj = item.data(0, ROLE)
-        return obj.subject if isinstance(obj, Lecture) else obj
+        return obj.subject if isinstance(obj, Lecture) else obj if isinstance(obj, Subject) else None
 
     def _on_current_changed(self, current: QTreeWidgetItem | None, _previous) -> None:
         if current is None:
             return
         obj = current.data(0, ROLE)
+        if obj == ARCHIVE:
+            return
         if isinstance(obj, Lecture):
             self.lectureSelected.emit(obj)
         else:
@@ -232,16 +298,24 @@ class Sidebar(QWidget):
 
     def _apply_filter(self, text: str) -> None:
         needle = text.lower().strip()
+
+        def visit(item: QTreeWidgetItem, parent_hit: bool) -> bool:
+            hit = parent_hit or needle in item.text(0).lower()
+            children = [visit(item.child(i), hit) for i in range(item.childCount())]  # every child, no short cut
+            visible = not needle or hit or any(children)
+            item.setHidden(not visible)
+            return visible
+
         for i in range(self.tree.topLevelItemCount()):
-            s_item = self.tree.topLevelItem(i)
-            subject_hit = needle in s_item.text(0).lower()
-            any_child = False
-            for j in range(s_item.childCount()):
-                child = s_item.child(j)
-                visible = not needle or subject_hit or needle in child.text(0).lower()
-                child.setHidden(not visible)
-                any_child |= visible
-            s_item.setHidden(bool(needle) and not (subject_hit or any_child))
+            item = self.tree.topLevelItem(i)
+            if item is self._archive_item:
+                hits = [visit(item.child(j), False) for j in range(item.childCount())]
+                item.setHidden(bool(needle) and not any(hits))
+                opened = self._show_archive or bool(needle)  # a search looks in the Archive too
+                item.setExpanded(opened)
+                item.setIcon(0, icons.icon("chevron-down" if opened else "chevron-right"))
+            else:
+                visit(item, False)
 
     # --- actions ------------------------------------------------------------
 
@@ -272,13 +346,13 @@ class Sidebar(QWidget):
             self.refresh(select=lecture)
 
     def _only_subject(self) -> Subject | None:
-        subjects = self.workspace.subjects()
+        subjects = self.workspace.active_subjects()
         return subjects[0] if len(subjects) == 1 else None
 
     def _context_menu(self, pos) -> None:
         item = self.tree.itemAt(pos)
         menu = QMenu(self)
-        if item is None:
+        if item is None or item is self._archive_item:
             menu.addAction("New Subject…", self.new_subject)
         else:
             obj = item.data(0, ROLE)
@@ -291,8 +365,22 @@ class Sidebar(QWidget):
             menu.addAction("Assign Professor…", lambda: self.assignProfessorRequested.emit(obj))
             menu.addAction("Reveal in Finder", lambda: subprocess.run(["open", str(obj.path)]))
             menu.addSeparator()
+            if obj.archived:
+                menu.addAction(icons.icon("archive"), "Restore from Archive", lambda: self._set_archived(obj, False))
+            elif not (isinstance(obj, Lecture) and obj.subject.archived):  # its subject is in the Archive already
+                menu.addAction(icons.icon("archive"), "Archive", lambda: self._set_archived(obj, True))
             menu.addAction("Delete…", lambda: self._delete(obj))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _set_archived(self, obj: Subject | Lecture, archived: bool) -> None:
+        """Only a flag in its JSON: files, notes and study data stay where they are."""
+        try:
+            obj.set_archived(archived)
+        except OSError as exc:
+            QMessageBox.warning(self, "Archive", str(exc))
+            return
+        self.refresh(select=None if archived else obj)
+        self.archivedChanged.emit(obj)
 
     def _set_abbreviation(self, subject: Subject) -> None:
         text, ok = QInputDialog.getText(

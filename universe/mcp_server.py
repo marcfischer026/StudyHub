@@ -128,8 +128,11 @@ def _load(subject):
 def list_subjects() -> str:
     from .services.study_store import StudyStore
 
-    lines = []
+    lines, archived = [], []
     for subject in _workspace().subjects():
+        if subject.archived:
+            archived.append(subject.name)
+            continue
         knowledge = StudyStore(subject).knowledge()
         lectures = subject.lectures()
         exam = subject.exam.get("date") or "no exam date"
@@ -137,6 +140,8 @@ def list_subjects() -> str:
             f"- {subject.name}: {len(lectures)} lectures ({', '.join(l.name for l in lectures) or 'none'}), "
             f"{len(knowledge.objectives)} objectives, {len(knowledge.questions)} questions, exam: {exam}"
         )
+    if archived:  # still usable by name, just not on the list of work
+        lines.append(f"Archived (only on request): {', '.join(archived)}")
     return "\n".join(lines) or "No subjects yet. Create one in UniVerse first."
 
 
@@ -699,7 +704,7 @@ def _next_step(subject: str, tight: bool) -> str:
 
 def todos(tight: bool = False) -> str:
     """next_step for every subject in one call, the nearest exam first: the autopilot's plan."""
-    subjects = sorted(_workspace().subjects(), key=lambda s: (not s.exam.get("date"), s.exam.get("date") or "", s.name.lower()))
+    subjects = sorted(_workspace().active_subjects(), key=lambda s: (not s.exam.get("date"), s.exam.get("date") or "", s.name.lower()))
     if not subjects:
         return "No subjects yet. Create one in UniVerse first."
     blocks = []

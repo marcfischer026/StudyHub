@@ -22,6 +22,9 @@ Layout::
             figures/                 graphics clipped from PDFs into the notes (PNG + JSON with
                                      source, text and tables, which the Claude export uses)
 
+``"archived": true`` in subject.json or lecture.json puts it in the sidebar's Archive: out of the way and
+out of the to-dos, but nothing is moved or deleted, and an archived lecture still counts for its subject's exports.
+
 Every PDF folder may hold a ``tags.json``: {"file.pdf": ["Past exam", "Important"]}. A file
 without an entry has just the type tag of its folder, so older data needs no migration.
 Tag colours are in ``subject.json`` ("document_tags"). An ``imported.json`` next to it keeps each
@@ -303,6 +306,13 @@ class Lecture:
         return _uid(self, "l_")
 
     @property
+    def archived(self) -> bool:
+        return self.meta.get("archived") is True
+
+    def set_archived(self, archived: bool) -> None:
+        self.update_meta(archived=archived)
+
+    @property
     def professor_id(self) -> str:
         """Lecture-level professor, falling back to the subject default."""
         return self.meta.get("professor_id") or self.subject.professor_id
@@ -504,6 +514,13 @@ class Subject:
         return self.meta.get("professor_id", "")
 
     @property
+    def archived(self) -> bool:
+        return self.meta.get("archived") is True
+
+    def set_archived(self, archived: bool) -> None:
+        self.update_meta(archived=archived)
+
+    @property
     def exam(self) -> dict:
         """``{"date": "2027-02-12", "duration_min": 90, "aids": "…", "notes": "…"}``; every key optional."""
         saved = self.meta.get("exam")
@@ -604,6 +621,10 @@ class Subject:
         found = [Lecture(self, p) for p in self.lectures_dir.iterdir() if (p / "lecture.json").exists()]
         return sorted(found, key=lambda lec: (lec.meta.get("created", ""), lec.name))
 
+    def active_lectures(self) -> list[Lecture]:
+        """The lectures not archived: what the sidebar lists and the to-dos look at."""
+        return [lec for lec in self.lectures() if not lec.archived]
+
     def lecture(self, name: str) -> Lecture | None:
         path = self.lectures_dir / safe_name(name)
         return Lecture(self, path) if (path / "lecture.json").exists() else None
@@ -642,6 +663,10 @@ class Workspace:
     def subjects(self) -> list[Subject]:
         found = [Subject(p) for p in self.root.iterdir() if (p / "subject.json").exists()]
         return sorted(found, key=lambda s: s.name.lower())
+
+    def active_subjects(self) -> list[Subject]:
+        """The subjects not archived, e.g. a past semester's courses."""
+        return [s for s in self.subjects() if not s.archived]
 
     def subject(self, name: str) -> Subject | None:
         path = self.root / safe_name(name)

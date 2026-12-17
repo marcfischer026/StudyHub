@@ -173,7 +173,7 @@ class WelcomePage(QWidget):
             self.lectures.hide()
             return
 
-        lectures = subject.lectures()
+        lectures = subject.lectures() if subject.archived else subject.active_lectures()  # archived ones: in the sidebar's Archive
         self.title.setText(subject.name)
         self.subtitle.setText(
             f"{len(lectures)} lecture{'s' if len(lectures) != 1 else ''}. Open one below, or record a new lecture."
