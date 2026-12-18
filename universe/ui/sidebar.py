@@ -217,7 +217,6 @@ class Sidebar(QWidget):
         item.setToolTip(0, subject.name)  # long names end in "…" in the tree
         item.setIcon(0, icons.icon("archive" if subject.archived else "library"))
         item.setData(0, ROLE, subject)
-        item.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)  # rows don't fold
         font = item.font(0)
         font.setBold(True)
         item.setFont(0, font)
