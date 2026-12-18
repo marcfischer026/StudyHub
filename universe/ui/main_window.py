@@ -176,7 +176,7 @@ class MainWindow(QMainWindow):
         self.recordings = RecordingsPanel(
             self.audio,
             ensure_lecture=self.ensure_lecture,
-            lectures=lambda: [lec for subject in self.workspace.subjects() for lec in subject.lectures()],
+            lectures=lambda: [lec for subject in self.workspace.active_subjects() for lec in subject.active_lectures()],
         )
         self.workbench = Workbench(self.sidebar, self.center, self.documents)
         for key, title, widget, icon in (
@@ -589,6 +589,7 @@ class MainWindow(QMainWindow):
         self.sidebar.lectureRenamed.connect(self._lecture_renamed)
         self.sidebar.subjectChanged.connect(lambda _s: self.lecture and self.lecture_view.show_lecture(self.lecture))
         self.sidebar.examDateRequested.connect(self._edit_exam)
+        self.sidebar.archivedChanged.connect(lambda _obj: self.lecture is None and self.welcome.show_subject(self.subject))
 
         self.welcome.createSubject.connect(self.sidebar.new_subject)
         self.welcome.createLecture.connect(self.sidebar.new_lecture)
@@ -796,7 +797,7 @@ class MainWindow(QMainWindow):
             return self.lecture
         subject = self.subject or self.sidebar.current_subject()
         if subject is None:
-            subjects = self.workspace.subjects()
+            subjects = self.workspace.active_subjects()
             if len(subjects) == 1:
                 subject = subjects[0]
             elif subjects:

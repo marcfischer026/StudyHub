@@ -65,8 +65,8 @@ def find(workspace: Workspace, transcribe: bool = True, sort: bool = True, skip:
     """The open work in ``workspace``, oldest lecture folder first. ``skip`` holds audio
     files to leave out, e.g. the recording still being written."""
     backlog = Backlog()
-    for subject in workspace.subjects():
-        for lecture in subject.lectures():
+    for subject in workspace.active_subjects():  # the Archive is done with: no to-dos from it
+        for lecture in subject.active_lectures():
             try:
                 audio = lecture.audio_files()
                 done = {p.stem: p for p in lecture.transcripts()}
@@ -122,7 +122,7 @@ def unconverted_pdfs(workspace: Workspace, recheck: bool = True) -> list[PdfWork
     from .subject_model import load_subject  # heavy, and only needed here
 
     found = []
-    for subject in workspace.subjects():
+    for subject in workspace.active_subjects():
         try:
             view = load_subject(subject, pages=False, recordings=False)
         except Exception as exc:  # one broken subject must not stop the sweep
