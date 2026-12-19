@@ -312,8 +312,10 @@ def start(subject, view, store, mode: str, minutes: int | None = None, now: date
             extra.setdefault(i, []).insert(0, f"My record: recall {practice.recall_of(card, now):.0%}, {card.attempts} answers, {card.correct} right, {card.lapses:g} wrong.")
     ctx = didactics.context(subject, view, knowledge, events, cards, now, style)
     teaching, used = didactics.objective_notes(subject, knowledge, events, cards, ids, ctx)
+    from . import material
+
     for i, lines in teaching.items():
-        extra[i] = lines + extra.get(i, [])
+        extra[i] = lines + ["Relevance: " + " ".join(material.relevance(subject, view, knowledge, i))] + extra.get(i, [])
     modes = didactics.modes_block(used, didactics.offers(knowledge, events, now, didactics.confusables(subject, knowledge, events)))
     outgoing = claude_export._outgoing(view, knowledge)
     head = HEAD.format(subject=view.name, exam=claude_export._exam_sentence(view, now), name=spec.name, purpose=spec.purpose, minutes=minutes)

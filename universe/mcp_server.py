@@ -372,7 +372,8 @@ def log_signal(subject: str, signal: str, objective: str = "", topic: str = "", 
         raise ToolError(str(exc)) from exc
 
 
-def key_terms_update(subject: str, objective: str, add: list | None = None, remove: list | None = None, kind: str = "") -> str:
+def key_terms_update(subject: str, objective: str, add: list | None = None, remove: list | None = None, kind: str = "",
+                     needs_visual: bool | None = None, has_axes: bool | None = None) -> str:
     from .services import didactics
     from .services.study_store import StudyStore
 
@@ -380,10 +381,13 @@ def key_terms_update(subject: str, objective: str, add: list | None = None, remo
     knowledge = StudyStore(target).knowledge()
     try:
         parts = []
-        if add or remove or not kind:
+        visual = needs_visual is not None or has_axes is not None
+        if add or remove or not (kind or visual):
             parts.append(didactics.update_terms(target, knowledge, objective, add, remove))
         if kind:
             parts.append(didactics.set_kind(target, knowledge, objective, kind))
+        if visual:
+            parts.append(didactics.set_visual(target, knowledge, objective, needs_visual, has_axes))
         return " ".join(parts)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
@@ -398,6 +402,109 @@ def confusable_update(subject: str, members: list | None = None, distinguishing_
         return didactics.update_confusable(target, StudyStore(target).knowledge(), members, distinguishing_feature, src, remove)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
+
+
+# --- material on demand, notes, mock exams, exam facts (phase 4) --------------------------
+
+
+def _store(subject):
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    return target, StudyStore(target)
+
+
+def _tool(call):
+    try:
+        return call()
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def get_objective(subject: str, objective: str) -> str:
+    from .services import material
+
+    target, store = _store(subject)
+    return _tool(lambda: material.get_objective(target, _load(target), store, objective, STUDY_CHARS))
+
+
+def search_material(subject: str, query: str, kinds: list | None = None, lecture: str = "") -> str:
+    from .services import material
+
+    target = _subject(subject)
+    return _tool(lambda: material.search(_load(target), query, kinds, lecture))
+
+
+def get_page(subject: str, page: str, image: bool | None = None) -> list[dict]:
+    import pymupdf
+
+    from .services import material
+
+    target = _subject(subject)
+    text, document, view_page = _tool(lambda: material.page_text(target, _load(target), page))
+    out = [_text(text)]
+    if document is not None and (image if image is not None else material.wants_image(view_page)):
+        with pymupdf.open(document.path) as pdf:
+            pixmap = pdf[view_page.number - 1].get_pixmap(dpi=IMAGE_DPI)
+            out.append({"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(pixmap.tobytes("jpeg", jpg_quality=70)).decode()})
+    return out
+
+
+def flag_question(subject: str, question: str, reason: str, note: str = "") -> str:
+    from .services import practice
+
+    target, store = _store(subject)
+    if reason not in practice.FLAG_REASONS:
+        raise ToolError(f"reason is one of {', '.join(practice.FLAG_REASONS)}")
+    if question not in store.knowledge().questions:
+        raise ToolError(f"No stored question {question}. A question you wrote yourself needs no flag: correct the score with log_answer.")
+    store.flag_question_reason(question, reason, note)
+    void = reason in practice.VOID_FLAGS
+    return f"Flagged {question} ({reason}): not asked again" + ("; answers to it no longer count." if void else ".") + " Say so plainly to the student."
+
+
+def mock_exam(subject: str, minutes: int | None = None) -> str:
+    from .services import mock_exam as mocks
+
+    target, store = _store(subject)
+    return _tool(lambda: mocks.build(target, _load(target), store, minutes))
+
+
+def grade_mock(subject: str, answers: list | None = None, points: list | None = None, extra_tasks: list | None = None) -> str:
+    from .services import mock_exam as mocks
+
+    target, store = _store(subject)
+    return _tool(lambda: mocks.grade(target, store, _load(target), answers, points, extra_tasks))
+
+
+def save_note(subject: str, kind: str, title: str, md: str, svg: str = "", objectives: list | None = None, source: str = "", date: str = "") -> str:
+    from .services import notes
+
+    return _tool(lambda: notes.save(_subject(subject), kind, title, md, svg, objectives, source, date))
+
+
+def list_notes(subject: str, kind: str = "", read: str = "") -> str:
+    from .services import notes
+
+    target = _subject(subject)
+    if read:
+        kind_part, _, slug = read.partition("/")
+        return _tool(lambda: notes.read(target, kind_part, slug))
+    return notes.render_list(target, kind)
+
+
+def cheatsheet_update(subject: str, page: int | None = None, title: str = "", md: str = "", objectives: list | None = None,
+                      checked: bool | None = None, pages_allowed: int | None = None, note: str = "") -> str:
+    from .services import notes
+
+    target, store = _store(subject)
+    return _tool(lambda: notes.update_cheatsheet(target, store.knowledge(), page, title, md, objectives, checked, pages_allowed, note))
+
+
+def set_exam_facts(subject: str, facts: dict, source: str = "", status: str = "confirmed_by_student") -> str:
+    from .services import exam_facts
+
+    return _tool(lambda: exam_facts.update(_subject(subject), facts, source, status))
 
 
 # --- filtering side talk -------------------------------------------------------
@@ -1043,8 +1150,125 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "add": {"type": "array", "items": {"type": "object"}, "description": "[{term, synonyms_de[], synonyms_en[], src}]"},
             "remove": {"type": "array", "items": {"type": "string"}, "description": "Terms to drop."},
             "kind": {"type": "string", "enum": ["concept", "list", "model_2x2", "procedure", "formula", "calc", "definition", "auto"]},
+            "needs_visual": {"type": "boolean", "description": "Best shown as a picture."},
+            "has_axes": {"type": "boolean", "description": "A graph or matrix with axes: draw it for real."},
         },
         ["subject", "objective"],
+    ),
+    "get_objective": (
+        get_objective,
+        "One objective with everything behind it: its mode and presentation, key terms, confusable pairs, relevance with "
+        "the evidence ids, slide excerpts with [[SLxx p.yy]] markers, transcript lines, exam tasks, stems asked before and "
+        "the student's wrong answers. Use it instead of reading exports.",
+        {"subject": _SUBJECT, "objective": {"type": "string", "description": "The objective id, e.g. L01-o012."}},
+        ["subject", "objective"],
+    ),
+    "search_material": (
+        search_material,
+        "Finds words in the subject's slides (SL), exams (EX), tasks (TK), other documents (DO), transcripts (R) and notes "
+        "(N): each hit with its id and a line of context. Use it instead of grep.",
+        {
+            "subject": _SUBJECT,
+            "query": {"type": "string", "description": "Words that must all occur."},
+            "kinds": {"type": "array", "items": {"type": "string", "enum": ["SL", "EX", "TK", "DO", "R", "N"]}},
+            "lecture": {"type": "string", "description": "Only this lecture, e.g. L03."},
+        },
+        ["subject", "query"],
+    ),
+    "get_page": (
+        get_page,
+        "One page as Markdown with its data gaps, plus the page image when it has figures, formulas or tables (or pass "
+        "image), so you can read axis labels yourself.",
+        {
+            "subject": _SUBJECT,
+            "page": {"type": "string", "description": "Like SL34.p9."},
+            "image": {"type": "boolean", "description": "Force the image on or off."},
+        },
+        ["subject", "page"],
+    ),
+    "flag_question": (
+        flag_question,
+        "A stored question is faulty: wrong, ambiguous, not_in_material (answers to it stop counting) or irrelevant (just "
+        "not asked again). Use it when the student's reasoned objection holds.",
+        {
+            "subject": _SUBJECT,
+            "question": {"type": "string", "description": "The question id, e.g. q_L03_004."},
+            "reason": {"type": "string", "enum": ["wrong", "ambiguous", "not_in_material", "irrelevant"]},
+            "note": {"type": "string"},
+        },
+        ["subject", "question", "reason"],
+    ),
+    "mock_exam": (
+        mock_exam,
+        "A mock exam built like the real one (structure from the exam facts, unseen questions, points), keys kept in "
+        "UniVerse. Post it in one go; no hints until all answers are in. Then grade_mock.",
+        {"subject": _SUBJECT, "minutes": {"type": "integer", "description": "Default: the exam's length."}},
+        ["subject"],
+    ),
+    "grade_mock": (
+        grade_mock,
+        "Grades the open mock exam in two calls: first answers [{n, answer}] (from the photo or chat; plus extra_tasks "
+        "[{n, stem, objective, points, key}] for tasks you wrote), which returns the keys; then points [{n, points, "
+        "error_types}], which saves one attempt per task, closes it and keeps the result in the history.",
+        {
+            "subject": _SUBJECT,
+            "answers": {"type": "array", "items": {"type": "object"}},
+            "points": {"type": "array", "items": {"type": "object"}},
+            "extra_tasks": {"type": "array", "items": {"type": "object"}},
+        },
+        ["subject"],
+    ),
+    "save_note": (
+        save_note,
+        "Keeps what you make while studying in UniVerse, never in a Claude document: overview, concept_map, mnemonic, "
+        "formula_sheet, cheatsheet_page, current_affairs (needs source and date). Same kind and title again updates it.",
+        {
+            "subject": _SUBJECT,
+            "kind": {"type": "string", "enum": ["overview", "concept_map", "mnemonic", "formula_sheet", "cheatsheet_page", "current_affairs"]},
+            "title": {"type": "string"},
+            "md": {"type": "string", "description": "The note as Markdown (LaTeX for formulas)."},
+            "svg": {"type": "string", "description": "Optional drawing, the SVG document."},
+            "objectives": {"type": "array", "items": {"type": "string"}},
+            "source": {"type": "string"},
+            "date": {"type": "string"},
+        },
+        ["subject", "kind", "title", "md"],
+    ),
+    "list_notes": (
+        list_notes,
+        "The notes saved in UniVerse for a subject; read one with read \"kind/slug\".",
+        {"subject": _SUBJECT, "kind": {"type": "string"}, "read": {"type": "string", "description": "e.g. mnemonic/osi-schichten"}},
+        ["subject"],
+    ),
+    "cheatsheet_update": (
+        cheatsheet_update,
+        "The cheat-sheet planner: how many pages are allowed, what goes on each page, which objectives it covers, and "
+        "whether the student's handwritten page was checked (they send a photo: compare, then checked true). Returns the "
+        "plan with the central objectives on no page yet.",
+        {
+            "subject": _SUBJECT,
+            "page": {"type": "integer"},
+            "title": {"type": "string"},
+            "md": {"type": "string", "description": "The page's content; new content resets checked."},
+            "objectives": {"type": "array", "items": {"type": "string"}},
+            "checked": {"type": "boolean"},
+            "pages_allowed": {"type": "integer"},
+            "note": {"type": "string", "description": "What to fix on the handwritten page."},
+        },
+        ["subject"],
+    ),
+    "set_exam_facts": (
+        set_exam_facts,
+        "Saves an exam fact once so it is never asked again: calculator, formula_sheet, cheat_sheet, structure (parts and "
+        "points), points, rounding, definitions (tested / not_tested), solution_style (the lecturer's write-up rules), "
+        "excluded_sources (e.g. another lecturer's old exam EX14). null removes one.",
+        {
+            "subject": _SUBJECT,
+            "facts": {"type": "object"},
+            "source": {"type": "string", "description": "Where it comes from: the student, or an id like R22@7520."},
+            "status": {"type": "string", "enum": ["confirmed_by_student", "from_material", "guessed"]},
+        },
+        ["subject", "facts"],
     ),
     "confusable_update": (
         confusable_update,
@@ -1164,9 +1388,23 @@ def _text(text: str) -> dict:
     return {"type": "text", "text": text}
 
 
+READ_ONLY = frozenset({
+    "list_subjects", "next_step", "todos", "read_material", "profile_get", "plan_get", "get_objective", "search_material",
+    "get_page", "list_notes",
+})
+IDEMPOTENT = frozenset({"profile_update", "plan_update", "key_terms_update", "confusable_update", "save_note", "cheatsheet_update", "set_exam_facts"})
+
+
+def _annotations(name: str) -> dict:
+    if name in READ_ONLY:
+        return {"readOnlyHint": True}
+    return {"readOnlyHint": False, "destructiveHint": False, **({"idempotentHint": True} if name in IDEMPOTENT else {})}
+
+
 def _tool_list() -> list[dict]:
     return [
-        {"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required}}
+        {"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required},
+         "annotations": _annotations(name)}
         for name, (_, description, properties, required) in TOOLS.items()
     ]
 

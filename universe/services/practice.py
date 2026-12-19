@@ -37,7 +37,9 @@ WEAK_RECALL = 0.7
 HINT_CREDIT = 0.5  # a right answer after a hint shows the objective half known
 HINT_LAPSE = 0.5  # and counts as half a lapse
 NEAR_EXAM_DAYS = 14  # from here on, never-practised objectives join the weakest list
-META_TOPICS = frozenset({"t_lernplan"})  # an old workaround: a plan stored as a topic, no exam content
+META_TOPICS = frozenset({"t_lernplan"})
+FLAG_REASONS = ("wrong", "ambiguous", "not_in_material", "irrelevant")
+VOID_FLAGS = frozenset({"wrong", "ambiguous", "not_in_material"})  # irrelevant: right as it was, just not asked again  # an old workaround: a plan stored as a topic, no exam content
 BLOOM = {"remember": 0, "understand": 1, "apply": 2, "analyze": 3}
 RECALL_MIN_ANSWERS = 30
 RECALL_MIN_DAYS = 3
@@ -368,6 +370,7 @@ def _answers(knowledge, events) -> list[_Answer]:
             rating = min(rating, HARD)
         credit = 0.0 if not correct else score * (HINT_CREDIT if assisted == "hint" else 1.0)
         stale = bool(question) and event.get("rev") is not None and event["rev"] != question.get("rev", 1)
+        stale = stale or question.get("flag_reason") in VOID_FLAGS  # the question was faulty: its answers say nothing
         answers.append(
             _Answer(event_id, key, question, objective, topic, when, str(event.get("answer") or ""), score, correct, confidence,
                     event.get("mode") or "", event.get("by") or "", rating, graded, stale, assisted, credit)

@@ -46,6 +46,18 @@ MODES: dict[str, str] = {
     "RECALL": "Practised, fading or not yet sure: a question without input; a hint before the solution.",
     "APPLY": "Known (recall ≥ 80 %): a case question, pros and cons, transfer to a new situation.",
 }
+# How to show an objective of each kind (L4); always: formulas in LaTeX, never ASCII art or Unicode superscripts.
+PRESENTATION = {
+    "procedure": "a step table",
+    "calc": "a step table, one transformation per line",
+    "formula": "LaTeX",
+    "list": "a list, with a mnemonic offered",
+    "model_2x2": "a real 2×2 drawing (SVG or widget), axes labelled",
+    "definition": "the slide's wording first, then in plain words",
+    "concept": "a short picture or analogy, then the slide's terms",
+}
+PRESENTATION_RULE = "Formulas in LaTeX. Never ASCII art, never Unicode superscripts (x², ⁻¹): draw graphs and axes for real (SVG or widget)."
+FALLING_WINDOW = 5
 SESSION_OFFERS = {
     "LIGHT": "Offer in ONE line, never push: \"locker drüber?\" (a table with core idea and mnemonic, then mini questions in keywords).",
     "OVERVIEW": "Models get mixed up: offer a concept map (which model belongs where, axes labelled).",
@@ -82,6 +94,7 @@ def stored(subject) -> dict:
         "terms": {str(k): list(v) for k, v in (data.get("terms") or {}).items() if isinstance(v, list)},
         "confusables": [c for c in data.get("confusables") or [] if isinstance(c, dict)],
         "kinds": {str(k): str(v) for k, v in (data.get("kinds") or {}).items() if v in KINDS},
+        "visual": {str(k): dict(v) for k, v in (data.get("visual") or {}).items() if isinstance(v, dict)},
     }
 
 
@@ -264,7 +277,7 @@ def context(subject, view, knowledge, events, cards, now: datetime, requested: s
     return {
         "requested": requested.upper() if requested and requested.upper() in MODES else "",
         "hours_to_exam": hours, "no_prior": no_prior(knowledge, events, now), "errors": error_counts(knowledge, events),
-        "kinds": kinds, "now": now,
+        "kinds": kinds, "visual": data["visual"], "now": now,
     }
 
 
@@ -273,14 +286,37 @@ def offers(knowledge, events, now: datetime, pairs: list[dict]) -> list[str]:
     several confusions were logged lately. Offered, never forced."""
     lines = []
     today = [a for a in practice._answers(knowledge, events) if a.at.date() == now.date()]
-    tail, head = today[-4:], today[:-4]
-    falling = len(head) >= 4 and len(tail) == 4 and sum(a.correct for a in tail) / 4 < sum(a.correct for a in head) / len(head) - 0.25
+    tail, head = today[-FALLING_WINDOW:], today[:-FALLING_WINDOW]
+    falling = (len(head) >= FALLING_WINDOW and len(tail) == FALLING_WINDOW
+               and sum(a.correct for a in tail) / FALLING_WINDOW < sum(a.correct for a in head) / len(head) - 0.25)
     tired = any(e.get("signal") == "fatigue" and practice._when(e["at"]).date() == now.date() for e in signal_events(events, now, 1))
     if now.hour >= 20 or falling or tired:
         lines.append(SESSION_OFFERS["LIGHT"])
     if sum(1 for p in pairs if p.get("logged")) >= 3:  # mixed up in answers, not only similar on paper
         lines.append(SESSION_OFFERS["OVERVIEW"])
+    if line := time_of_day(knowledge, events, now):
+        lines.append(line)
     return lines
+
+
+def time_of_day(knowledge, events, now: datetime, least: int = 15) -> str:
+    """D8: what the student's own answers say about afternoons and evenings, once there is enough."""
+    buckets: dict[str, list[bool]] = {"afternoon": [], "evening": []}
+    for answer in practice._answers(knowledge, events):
+        if answer.stale:
+            continue
+        if 12 <= answer.at.hour < 18:
+            buckets["afternoon"].append(answer.correct)
+        elif answer.at.hour >= 18:
+            buckets["evening"].append(answer.correct)
+    if min(len(v) for v in buckets.values()) < least:
+        return ""
+    noon, night = (sum(v) / len(v) for v in buckets.values())
+    if noon - night < 0.1:
+        return ""
+    slot = "evening" if now.hour >= 18 else "afternoon"
+    advice = "prefer repetition over new material now" if slot == "evening" else "a good time for new, hard material"
+    return f"The student's own data: {noon:.0%} right in the afternoon, {night:.0%} in the evening, so {advice}. Mention it at most once, briefly."
 
 
 def objective_notes(subject, knowledge, events, cards, ids: list[str], ctx: dict) -> tuple[dict[str, list[str]], set[str]]:
@@ -293,6 +329,9 @@ def objective_notes(subject, knowledge, events, cards, ids: list[str], ctx: dict
         mode, why = mode_for(key, cards.get(key), ctx)
         used.add(mode)
         lines = [f"Mode {mode} ({why})."]
+        show = presentation(key, ctx.get("kinds", {}).get(key, ""), ctx.get("visual", {}).get(key, {}))
+        if show:
+            lines.append(f"Show it as {show}.")
         topic = objectives.get(key, {}).get("topic") or ""
         if (level := density(events, topic, ctx["now"])) < 0:
             lines.append(f"Input density for this topic: {level} (the student did not follow before): minimum, one picture.")
@@ -308,9 +347,20 @@ def objective_notes(subject, knowledge, events, cards, ids: list[str], ctx: dict
     return notes, used
 
 
+def presentation(key: str, kind: str, visual: dict) -> str:
+    parts = [PRESENTATION[kind]] if kind in PRESENTATION else []
+    if visual.get("has_axes"):
+        parts.append("a real graph with labelled axes")
+    elif visual.get("needs_visual") and kind != "model_2x2":
+        parts.append("a picture (SVG or widget)")
+    return ", plus ".join(parts)
+
+
 def modes_block(used: set[str], offer_lines: list[str]) -> str:
     lines = [f"- {mode}: {MODES[mode]}" for mode in MODES if mode in used]
     lines += [f"- {line}" for line in offer_lines]
+    if lines:
+        lines.append(f"- Presentation: {PRESENTATION_RULE}")
     return "<modes>\nEach objective below names its mode; teach it that way.\n" + "\n".join(lines) + "\n</modes>" if lines else ""
 
 
@@ -394,6 +444,19 @@ def update_confusable(subject, knowledge, members: list | None = None, distingui
     ]
     _save(subject, data)
     return f"Saved {pair_id}. They are asked side by side from now on."
+
+
+def set_visual(subject, knowledge, objective: str, needs_visual: bool | None = None, has_axes: bool | None = None) -> str:
+    key = practice._canon(objective.strip(), practice._part(knowledge, "aliases"))
+    if key not in practice._active_objectives(knowledge):
+        raise ValueError(f'No objective "{objective}".')
+    data = stored(subject)
+    own = data["visual"].setdefault(key, {})
+    for name, value in (("needs_visual", needs_visual), ("has_axes", has_axes)):
+        if value is not None:
+            own[name] = bool(value)
+    _save(subject, data)
+    return f"{key}: " + ", ".join(f"{k} {v}" for k, v in own.items()) + "."
 
 
 def set_kind(subject, knowledge, objective: str, kind: str) -> str:

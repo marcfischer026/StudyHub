@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from . import plan as plans
-from . import practice, profile, study_modes
+from . import exam_facts, material, practice, profile, study_modes
 
 WARMUP = 2
 HEADER_SHARE = 0.4  # of the whole brief, at most; the checklist with its sources gets the rest
@@ -20,7 +20,9 @@ SAVE_RULES = """<saving>
   as term_mixup, a mix-up with another objective as confused_with. Never collect answers to save later.
 - What the student shows about the teaching ("nicht verstanden", "keine ahnung vom fach", "nicht relevant",
   "zu wirr", tired): log_signal, then react as it says.
-- Overviews, mnemonics and cheat-sheet pages go into UniVerse, not into a Claude document.
+- Overviews, concept maps, mnemonics and formula sheets: save_note; cheat-sheet pages: cheatsheet_update. Never a
+  Claude document. Material: get_objective, search_material, get_page (never read whole exports).
+- A faulty question: flag_question. An exam fact the student tells you (calculator, structure): set_exam_facts.
 - The student asks you to change how you teach ("Formeln schöner", "weniger dicht"): profile_update with
   proposed_by student. You notice it yourself: proposed_by claude, then ask once.
 - At the end of a block: plan_update with a one-line log of what was done.
@@ -84,12 +86,17 @@ def warmup(knowledge, cards, now: datetime, limit: int = WARMUP, skipped=frozens
     return [f"- {key} (recall {recall:.0%}): {practice._short(q.get('stem'), 300)} | key: {_answer_key(q)}" for recall, key, q in due[:limit]]
 
 
-def _exam_facts(view) -> str:
-    exam = view.exam or {}
-    parts = [f"date {exam['date']}" if exam.get("date") else "", f"{exam['duration_min']} minutes" if exam.get("duration_min") else "",
-             f"aids: {exam['aids']}" if exam.get("aids") else "", practice._short(exam.get("notes"), 300)]
-    parts = [p for p in parts if p]
-    return ("; ".join(parts) + " (from the app's exam settings)") if parts else "none set: ask once for date, length and aids"
+def _exam_facts(subject, view) -> str:
+    text = exam_facts.render(subject, view)
+    if not (view.exam or {}).get("date"):
+        text = "No exam date in the app: ask once for date, length and aids, then set_exam_facts.\n" + text
+    if notes := practice._short((view.exam or {}).get("notes"), 300):
+        text += f"\nNotes from the app: {notes}"
+    missing = material.lectures_without_transcript(view)
+    if missing:
+        text += ("\nNo transcript for: " + ", ".join(missing[:12]) + ". What the lecturer stressed there is unknown: say "
+                 "\"dazu gibt es keine Aussage\" instead of guessing.")
+    return text
 
 
 def build(subject, view, store, mode: str = "auto", minutes: int | None = None, max_chars: int = 25_000, now: datetime | None = None,
@@ -102,7 +109,7 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
     parts = [
         "<profile>\nThe student's learning profile. It overrides your habits: follow it for every message.\n"
         + profile.render(subject) + "\n</profile>",
-        f"<exam>\n{_exam_facts(view)}\n</exam>",
+        f"<exam>\n{_exam_facts(subject, view)}\n</exam>",
         f"<plan>\n{plans.render(plan, max_chars=budget // 2)}\n</plan>",
     ]
     pending = pending_question(events)
