@@ -63,14 +63,16 @@ or, where that is enough, the PDF's own text; the image itself carries no stamp.
 with submit_converted (subject "{subject}"). Then call pages_to_convert again for the next pages."""
 
 
-INSTRUCTIONS = """UniVerse is the student's study app. Keep it simple for them:
-1. Find the subject (list_subjects if they did not name one), then call next_step for it before any other work.
-2. Before you start, tell them in one or two short sentences, in their language: what comes next, which model
-   next_step recommends and why, and how to switch. If you already are that model, say so and start right away.
-   If not, ask whether they want to switch first or go on with you, and wait for their answer.
-3. Do the step, then call next_step again, and give the advice again only when the recommended model changes.
-To study, use study (modes learn, gaps, review, mock, final, or auto) and log every answer with log_answer right away:
-coverage comes from UniVerse, never from your own judgment.
+INSTRUCTIONS = """UniVerse is the student's study app. They want to study, not to manage tools. Keep it simple for them:
+- A subject plus "lernen", "auto", "weiter", "abfragen" or "study" means: call study for it (mode auto unless they name one)
+  and start with the first step right away. Do not list options first.
+- Generate a question bank (weak_spot_round kind questions) only when they explicitly ask for new questions.
+- Otherwise, or for processing new material, call next_step first and do what it says. Name the model it recommends
+  in one line only when you are not that model; then go on, do not wait.
+- Log every answer with log_answer right away (with assisted and error_types): coverage comes from UniVerse,
+  never from your own judgment.
+- Use only UniVerse material; mark anything of your own in the chat as yours ("von mir").
+- Create nothing outside UniVerse while studying.
 When they say their usage limit is scarce, pass tight: true everywhere.
 When they ask for everything at once and you can start subagents: give each subject its own subagent (at most 3 at a time,
 never two on one subject), let each read its own material and report one line back. Not when their limit is scarce."""
@@ -269,14 +271,17 @@ def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
         raise ToolError(str(exc)) from exc
 
 
-def log_answer(subject: str, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0) -> str:
+def log_answer(
+    subject: str, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0,
+    assisted: str = "", error_types: list | None = None,
+) -> str:
     """One answer of a study session, saved at once, with what is still open."""
     from .services import study_modes
     from .services.study_store import StudyStore
 
     target = _subject(subject)
     try:
-        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints)
+        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints, assisted=assisted, error_types=error_types)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -422,7 +427,7 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     return todo, local
 
 
-def _accepted_note(view) -> str:
+def _accepted_note(view, brief: bool = False) -> str:
     from .services import pdf_conversion
 
     by_key = {d.key: d.ref for d in view.documents}
@@ -435,6 +440,10 @@ def _accepted_note(view) -> str:
         ]
 
     accepted, skipped = pages(pdf_conversion.ACCEPTED_WITH_WARNING, "warning"), pages(pdf_conversion.SKIPPED, "reason")
+    if brief:
+        if not (accepted or skipped):
+            return ""
+        return f"Data gaps: {len(accepted)} pages accepted with a warning (e.g. numbers missing), {len(skipped)} skipped; check a cited page against the original. List: next_step with details true."
     return "\n".join(filter(None, [
         f"Accepted with a warning, not served again: {', '.join(accepted)}." if accepted else "",
         f"Skipped, keeping their earlier conversion: {', '.join(skipped)}." if skipped else "",
@@ -642,14 +651,17 @@ def _sorting_note(target) -> str:
     return f"Sorting side talk is yours (the student chose Claude): {len(waiting)} lecture(s) with unsorted lines ({names}). Use segments_to_sort and submit_sorted first; it is cheap (Haiku is enough)."
 
 
-def next_step(subject: str, tight: bool = False) -> str:
-    """What to do next for a subject, and which model fits it: the first call of every chat.
-    Pages taken out of the queue (accepted with a warning, or skipped) are named at the end."""
+def next_step(subject: str, tight: bool = False, details: bool = False) -> str:
+    """What to do next for a subject, and which model fits it. Pages taken out of the queue
+    (accepted with a warning, or skipped) are named at the end while there is material to
+    process or ``details`` asks for them; otherwise they are one line, so studying stays quiet."""
     step = _next_step(subject, tight)
     sorting = _sorting_note(_subject(subject))
     if sorting:
         step = f"{sorting}\n{step}"
-    settled = _accepted_note(_load(_subject(subject)))
+    view = _load(_subject(subject))
+    studying = ": Everything is processed." in step  # nothing to convert or process: quiet
+    settled = _accepted_note(view, brief=studying and not details)
     return f"{step}\n{settled}" if settled else step
 
 
@@ -752,6 +764,7 @@ Mit Subagents (nur wenn du welche starten kannst, z. B. in Claude Code oder Cowo
 # --- MCP ---------------------------------------------------------------------
 
 _SUBJECT = {"type": "string", "description": "The subject's name, as list_subjects shows it."}
+ERROR_TYPES = ("begriff", "konzept", "verwechslung", "rechnung", "einheit_vorzeichen", "unvollstaendig", "struktur", "formal")
 
 TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     "list_subjects": (list_subjects, "The student's subjects in UniVerse, with lectures, objectives, questions and exam date.", {}, []),
@@ -764,9 +777,14 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "next_step": (
         next_step,
-        "Call this first, before any other work on a subject: what to do next and which Claude model fits it. "
-        "Tell the student the recommendation before you start.",
-        {"subject": _SUBJECT, "tight": {"type": "boolean", "description": "The student's usage limit is scarce."}},
+        "What to do next for a subject (convert pages, a study round, or which study mode) and which Claude model fits it. "
+        "Call it before processing new material. When the student just wants to study a subject, call study instead. "
+        "Mention the model in one line only if you are not the recommended one.",
+        {
+            "subject": _SUBJECT,
+            "tight": {"type": "boolean", "description": "The student's usage limit is scarce."},
+            "details": {"type": "boolean", "description": "List every page accepted with a warning or skipped (data gaps) instead of a one-line count."},
+        },
         ["subject"],
     ),
     "start_round": (
@@ -800,8 +818,9 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "weak_spot_round": (
         weak_spot_round,
-        "A prompt for new questions on the student's weakest topics (kind questions), or for an interactive tutor session "
-        "(kind session), from their practice history. The answer goes back with submit_reply.",
+        "Only when the student explicitly asks for new practice questions for the app: a prompt for new questions on their "
+        "weakest topics (kind questions), from their practice history; the answer goes back with submit_reply. "
+        "Not for studying: to study or be quizzed, call study. kind session is the older tutor prompt, kept for compatibility.",
         {"subject": _SUBJECT, "kind": {"type": "string", "enum": ["questions", "session"]}},
         ["subject"],
     ),
@@ -812,7 +831,10 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         "gaps (Lücken schließen): what they answered wrong or blank. review (Wiederholen): quick recall of what is fading. "
         "mock (Probeklausur): an exam under exam conditions, graded at the end. final (Endspurt): cheat sheet and quick check "
         "for the last day or two. auto: the mode that helps most now. Follow the prompt it returns and log every answer "
-        "with log_answer. Calling it again the same day continues an unfinished session of that mode.",
+        "with log_answer. Calling it again the same day continues an unfinished session of that mode. "
+        "This is the entry point whenever the student names a subject with \"lernen\", \"auto\", \"weiter\" or "
+        "\"abfragen\": call it and start right away, without listing options or generating question sets. "
+        "Use only UniVerse material and mark your own additions as yours.",
         {
             "subject": _SUBJECT,
             "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final"], "description": "Default auto."},
@@ -833,6 +855,14 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "score": {"type": "number", "description": "0 to 1, strictly against the slides."},
             "confidence": {"type": "string", "enum": ["sure", "unsure", "guess"], "description": "How sure the student said they were, if asked."},
             "hints": {"type": "integer", "description": "Hints given before this answer."},
+            "assisted": {
+                "type": "string", "enum": ["none", "hint", "solution", "notes"],
+                "description": "What helped: hint (right only after a hint, counts half), solution (you had to give it), notes (they looked it up). The last two count as wrong.",
+            },
+            "error_types": {
+                "type": "array", "items": {"type": "string", "enum": list(ERROR_TYPES)},
+                "description": "What went wrong, if anything. formal is a formality and costs no points (e.g. a missing ×100).",
+            },
         },
         ["subject", "objective", "question", "answer", "score"],
     ),

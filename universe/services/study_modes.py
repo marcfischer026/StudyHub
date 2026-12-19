@@ -289,7 +289,10 @@ def start(subject, view, store, mode: str, minutes: int | None = None, now: date
     )
 
 
-def log(subject, store, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0, now: datetime | None = None) -> str:
+def log(
+    subject, store, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0, now: datetime | None = None,
+    assisted: str = "", error_types: list | None = None,
+) -> str:
     """Saves one answer as a practice attempt and says what is still open in the session."""
     knowledge = store.knowledge()
     objectives = practice._active_objectives(knowledge)
@@ -304,10 +307,16 @@ def log(subject, store, objective: str, question: str, answer: str, score: float
     confidence = confidence if confidence in ("sure", "unsure", "guess") else ""
     session = load_session(subject)
     mode = session["mode"] if session else "chat"
-    rating = practice.rating_for(score, confidence, int(hints or 0), {"type": "short"})
+    assisted = assisted if assisted in ("hint", "solution", "notes") else ("hint" if hints else "none")
+    right = score >= practice.PASS and assisted not in ("solution", "notes")
+    rating = practice.rating_for(score, confidence, int(hints or 0) + (assisted == "hint"), {"type": "short"}) if right else practice.AGAIN
+    extra = {"assisted": assisted} if assisted != "none" else {}
+    errors = [str(e).strip().lower() for e in (error_types or []) if str(e).strip()]
+    if errors:
+        extra["error_types"] = errors
     store.append_event(
         "attempt", q="", o=key, topic=objectives[key].get("topic", ""), mode=f"claude-{mode}", stem=question.strip()[:1000], qtype="short",
-        answer=answer, correct=score >= practice.PASS, score=score, confidence=confidence, hints=int(hints or 0), ms=0, by="claude", rating=rating,
+        answer=answer, correct=right, score=score, confidence=confidence, hints=int(hints or 0), ms=0, by="claude", rating=rating, **extra,
     )
     if not session:
         return "Saved. (No study session is running: call study to start one.)"
@@ -317,7 +326,8 @@ def log(subject, store, objective: str, question: str, answer: str, score: float
     item["tries"] = int(item.get("tries") or 0) + 1
     item["score"] = score
     # Asked and answered: done. In learn and gaps a wrong answer gets one more go from another angle first.
-    item["done"] = score >= practice.PASS or session["mode"] not in ("learn", "gaps") or item["tries"] >= 2
+    item["done"] = right or session["mode"] not in ("learn", "gaps") or item["tries"] >= 2
     save_session(subject, session)
     retry = "" if item["done"] else f" Not right yet: explain what was missing and ask {key} once more from another angle."
-    return f"Saved ({'right' if score >= practice.PASS else 'wrong'}, {score:.0%}).{retry} {status_line(session)}"
+    help_note = f", {assisted}" if assisted != "none" else ""
+    return f"Saved ({'right' if right else 'wrong'}, {score:.0%}{help_note}).{retry} {status_line(session)}"
