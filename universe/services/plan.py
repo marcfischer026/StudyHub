@@ -36,6 +36,7 @@ def stored(subject) -> dict:
         "overrides": dict(data.get("overrides") or {}),
         "log": list(data.get("log") or []),
         "dauerbrenner": list(data.get("dauerbrenner") or []),
+        "skip_objectives": {str(k): v for k, v in (data.get("skip_objectives") or {}).items() if isinstance(v, dict)},
         "saved": bool(raw),
     }
 
@@ -73,24 +74,31 @@ def objective_status(card, clean: int, now: datetime) -> str:
     return "started"
 
 
-def dauerbrenner(knowledge, events, manual: list | None = None) -> list[dict]:
-    """Objectives that keep going wrong: wrong on two or more days; out again after right answers
-    without help on two later days. Plus what was added by hand."""
+def _mock(answer) -> bool:
+    return "mock" in (answer.mode or "")
+
+
+def dauerbrenner(knowledge, events, manual: list | None = None, skipped=()) -> list[dict]:
+    """Objectives that keep going wrong: wrong on two or more days, or wrong in a mock exam; out
+    again after right answers without help on two later days. Plus what was added by hand."""
     wrong: dict[str, set] = defaultdict(set)
     clean_after: dict[str, set] = defaultdict(set)
+    in_mock: set[str] = set()
     for answer in practice._answers(knowledge, events):
         if answer.stale or not answer.objective:
             continue
         if not answer.correct:
             wrong[answer.objective].add(answer.at.date())
             clean_after[answer.objective].clear()
+            if _mock(answer):
+                in_mock.add(answer.objective)
         elif answer.assisted == "none":
             clean_after[answer.objective].add(answer.at.date())
     objectives = practice._active_objectives(knowledge)
     out = [
-        {"id": key, "text": practice._short(objectives[key].get("statement"), 120), "auto": True, "wrong_days": len(days)}
+        {"id": key, "text": practice._short(objectives[key].get("statement"), 120), "auto": True, "wrong_days": len(days), "mock": key in in_mock}
         for key, days in wrong.items()
-        if key in objectives and len(days) >= 2 and len(clean_after[key]) < 2
+        if key in objectives and key not in skipped and (len(days) >= 2 or key in in_mock) and len(clean_after[key]) < 2
     ]
     out.sort(key=lambda d: (-d["wrong_days"], d["id"]))
     return out + [dict(item, auto=False) for item in manual or []]
@@ -119,10 +127,10 @@ def build(subject, view, knowledge, events, now: datetime | None = None) -> dict
     for key in order:
         topic = topics[key]
         own = sorted(by_topic.get(key, []))
-        states = {o: objective_status(cards.get(o), len(clean.get(o, ())), now) for o in own}
-        if own and all(s == "done" for s in states.values()):
+        states = {o: "skip" if o in data["skip_objectives"] else objective_status(cards.get(o), len(clean.get(o, ())), now) for o in own}
+        if own and all(s in ("done", "skip") for s in states.values()) and any(s == "done" for s in states.values()):
             auto = "done"
-        elif any(s != "open" for s in states.values()):
+        elif any(s in ("done", "started") for s in states.values()):
             auto = "started"
         else:
             auto = "open"
@@ -133,7 +141,36 @@ def build(subject, view, knowledge, events, now: datetime | None = None) -> dict
             "auto": override not in STATUSES, "objectives": states,
         })
     legacy = "" if data["saved"] else legacy_guide(knowledge)
-    return {"rows": rows, "log": data["log"][-LOG_KEEP:], "dauerbrenner": dauerbrenner(knowledge, events, data["dauerbrenner"]), "legacy": legacy}
+    from . import didactics
+
+    skipped = skipped_objectives(subject, knowledge)
+    return {
+        "rows": rows, "log": data["log"][-LOG_KEEP:], "dauerbrenner": dauerbrenner(knowledge, events, data["dauerbrenner"], skipped),
+        "terms": didactics.dauerbrenner_terms(subject, knowledge, events), "skips": data["skip_objectives"], "legacy": legacy,
+    }
+
+
+def skipped_objectives(subject, knowledge) -> set[str]:
+    """Objectives the student called not relevant, alone or with their topic."""
+    data = stored(subject)
+    topics = {k for k, v in data["overrides"].items() if v == "skip"}
+    return {k for k, o in practice._active_objectives(knowledge).items() if k in data["skip_objectives"] or o.get("topic") in topics}
+
+
+def skip(subject, knowledge, key: str, reason: str = "the student", now: datetime | None = None) -> str:
+    """Not relevant, says the student: an objective or a whole topic. Never suggested again, still shown."""
+    now = now or datetime.now()
+    data = stored(subject)
+    topics = practice._part(knowledge, "topics")
+    if key in practice._active_objectives(knowledge):
+        data["skip_objectives"][key] = {"reason": reason.strip() or "the student", "by": "student", "day": now.date().isoformat()}
+    elif key in topics and key not in META_TOPICS:
+        data["overrides"][key] = "skip"
+    else:
+        raise ValueError(f"No objective or topic {key}")
+    data.pop("saved", None)
+    write_json(path(subject), data)
+    return f"{key} skipped ({reason or 'the student'})."
 
 
 def render(plan: dict, detail: bool = False, max_chars: int = 6_000) -> str:
@@ -148,14 +185,20 @@ def render(plan: dict, detail: bool = False, max_chars: int = 6_000) -> str:
         mark = STATUSES[row["status"]] + ("" if row["auto"] else " (set by hand)")
         done = sum(s == "done" for s in row["objectives"].values())
         lines.append(f"{mark} {row['id']} {practice._short(row['title'], 70)} (importance {row['importance']}, {done}/{len(row['objectives'])} objectives done)")
+        skipped = [o for o, s in row["objectives"].items() if s == "skip"]
         if detail:
-            lines += [f"  {STATUSES[s]} {o}" for o, s in row["objectives"].items()]
+            lines += [f"  {STATUSES[s]} {o}" + (f" (skipped: {plan['skips'][o].get('reason')})" if o in plan.get("skips", {}) else "") for o, s in row["objectives"].items()]
+        elif skipped:
+            lines.append(f"  {STATUSES['skip']} skipped by the student: {', '.join(skipped)}")
     head = "Plan: " + ", ".join(f"{n} {STATUSES[s]}" for s, n in counts.items()) + f". {STATUSES['done']} = recall ≥ {DONE_RECALL:.0%} and {DONE_CLEAN} right answers without help."
     text = head + "\n" + "\n".join(lines)
     if plan["dauerbrenner"]:
         text += "\nDauerbrenner (keep mixing these in):\n" + "\n".join(
-            f"- {d['id']}: {d['text']}" + (f" (wrong on {d['wrong_days']} days)" if d.get("auto") else " (added by hand)") for d in plan["dauerbrenner"]
+            f"- {d['id']}: {d['text']}" + ((" (wrong in a mock exam)" if d.get("mock") and d["wrong_days"] < 2 else f" (wrong on {d['wrong_days']} days)") if d.get("auto") else " (added by hand)")
+            for d in plan["dauerbrenner"]
         )
+    if plan.get("terms"):
+        text += "\nTerms mixed up on several days: " + "; ".join(f"{t['term']} ({t['id']})" for t in plan["terms"][:10])
     if plan["log"]:
         text += "\nLog: " + " | ".join(f"{entry.get('day')}: {entry.get('text')}" for entry in plan["log"][-5:])
     if plan["legacy"]:
@@ -169,7 +212,8 @@ def render(plan: dict, detail: bool = False, max_chars: int = 6_000) -> str:
 
 
 def update(subject, knowledge, order: list | None = None, status: dict | None = None, log: str = "",
-           add_dauerbrenner: list | None = None, remove_dauerbrenner: list | None = None, now: datetime | None = None) -> str:
+           add_dauerbrenner: list | None = None, remove_dauerbrenner: list | None = None, unskip: list | None = None,
+           now: datetime | None = None) -> str:
     """Hand-set parts of the plan. ``status`` maps a topic to done/started/open/skip, or auto to drop the override."""
     now = now or datetime.now()
     data = stored(subject)
@@ -204,6 +248,9 @@ def update(subject, knowledge, order: list | None = None, status: dict | None = 
         gone = {str(x) for x in remove_dauerbrenner}
         data["dauerbrenner"] = [d for d in data["dauerbrenner"] if d.get("id") not in gone]
         changed.append("-" + ",".join(sorted(gone)))
+    for key in unskip or []:
+        if data["skip_objectives"].pop(str(key), None) is not None:
+            changed.append(f"{key} back in")
     data.pop("saved", None)
     write_json(path(subject), data)
     return "Plan saved" + (f": {', '.join(changed)}." if changed else " (the old t_lernplan guide is no longer shown).")

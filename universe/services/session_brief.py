@@ -16,8 +16,10 @@ HEADER_SHARE = 0.4  # of the whole brief, at most; the checklist with its source
 SAVE_RULES = """<saving>
 - Right after you ask a question: log_question (subject "{subject}", objective id, the question). If the chat ends
   before the answer, the next session starts with it.
-- Right after the answer: log_answer with assisted (none, hint, solution, notes) and error_types. Never collect
-  answers to save later.
+- Right after the answer: log_answer with assisted (none, hint, solution, notes) and error_types; a wrong term
+  as term_mixup, a mix-up with another objective as confused_with. Never collect answers to save later.
+- What the student shows about the teaching ("nicht verstanden", "keine ahnung vom fach", "nicht relevant",
+  "zu wirr", tired): log_signal, then react as it says.
 - Overviews, mnemonics and cheat-sheet pages go into UniVerse, not into a Claude document.
 - The student asks you to change how you teach ("Formeln schöner", "weniger dicht"): profile_update with
   proposed_by student. You notice it yourself: proposed_by claude, then ask once.
@@ -67,13 +69,13 @@ def _answer_key(question: dict) -> str:
     return practice._short(key, 300) or practice._short(question.get("explain"), 300)
 
 
-def warmup(knowledge, cards, now: datetime, limit: int = WARMUP) -> list[str]:
+def warmup(knowledge, cards, now: datetime, limit: int = WARMUP, skipped=frozenset()) -> list[str]:
     """Stored questions on practised objectives that are fading most, not answered today."""
     grouped = practice._questions_by_objective(knowledge)
     objectives = practice._active_objectives(knowledge)
     due = []
     for key, card in cards.items():
-        if key not in objectives or not (card and card.memory) or (card.last_seen and card.last_seen.date() == now.date()):
+        if key not in objectives or key in skipped or not (card and card.memory) or (card.last_seen and card.last_seen.date() == now.date()):
             continue
         probe = practice._pick_probe(grouped.get(key, []), card)
         if probe:
@@ -90,7 +92,8 @@ def _exam_facts(view) -> str:
     return ("; ".join(parts) + " (from the app's exam settings)") if parts else "none set: ask once for date, length and aids"
 
 
-def build(subject, view, store, mode: str = "auto", minutes: int | None = None, max_chars: int = 25_000, now: datetime | None = None) -> str:
+def build(subject, view, store, mode: str = "auto", minutes: int | None = None, max_chars: int = 25_000, now: datetime | None = None,
+          style: str = "") -> str:
     now = now or datetime.now()
     knowledge, events = store.knowledge(), store.events()
     cards = practice.replay(knowledge, events)
@@ -106,7 +109,7 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
     if pending:
         parts.append(f"<pending_question>\nLeft open last time ({pending.get('at')}, {pending.get('o')}): {practice._short(pending.get('stem'), 600)}\n"
                      "Start with it: ask it again (the student may need a short reminder of the topic first).\n</pending_question>")
-    warm = warmup(knowledge, cards, now)
+    warm = warmup(knowledge, cards, now, skipped=plans.skipped_objectives(subject, knowledge))
     if warm:
         parts.append("<warmup>\nAsk these first, without any input before them; keys are for you only.\n" + "\n".join(warm) + "\n</warmup>")
     rules = SAVE_RULES.format(subject=view.name)
@@ -115,5 +118,5 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
     if len(header) > room:
         header = header[: room - 40].rsplit("\n", 1)[0] + "\n(cut short to stay small)"
     header += "\n\n" + rules
-    session = study_modes.start(subject, view, store, mode, minutes, now=now, max_chars=max_chars - len(header) - 4)
+    session = study_modes.start(subject, view, store, mode, minutes, now=now, max_chars=max_chars - len(header) - 4, style=style)
     return f"{header}\n\n{session}"

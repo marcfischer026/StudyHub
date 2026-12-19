@@ -69,6 +69,8 @@ INSTRUCTIONS = """UniVerse is the student's study app. They want to study, not t
   they name one) and start with the first step right away. Do not list options first.
 - The learning profile in that brief overrides your habits.
 - Ask with log_question, save every answer with log_answer right away.
+- Each objective in the brief names its teaching mode; teach it that way. What the student shows about the teaching
+  ("nicht verstanden", "keine ahnung vom fach", "nicht relevant", tired): log_signal, then react as it says.
 - Generate a question bank (weak_spot_round kind questions) only when they explicitly ask for new questions.
 - Otherwise, or for processing new material, call next_step first and do what it says. Name the model it recommends
   in one line only when you are not that model; then go on, do not wait.
@@ -275,7 +277,7 @@ def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
         raise ToolError(str(exc)) from exc
 
 
-def start_session(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
+def start_session(subject: str, mode: str = "auto", minutes: int | None = None, style: str = "") -> str:
     """The one entry for live tutoring: profile, exam, plan, open question, warm-up, checklist."""
     from .services import session_brief
     from .services.study_store import StudyStore
@@ -285,7 +287,7 @@ def start_session(subject: str, mode: str = "auto", minutes: int | None = None) 
     if not store.knowledge().objectives:
         raise ToolError("This subject has no objectives yet: do a start_round first.")
     try:
-        return session_brief.build(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS)
+        return session_brief.build(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS, style=style)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -331,20 +333,20 @@ def plan_get(subject: str, detail: bool = False) -> str:
 
 
 def plan_update(subject: str, order: list | None = None, status: dict | None = None, log: str = "",
-                add_dauerbrenner: list | None = None, remove_dauerbrenner: list | None = None) -> str:
+                add_dauerbrenner: list | None = None, remove_dauerbrenner: list | None = None, unskip: list | None = None) -> str:
     from .services import plan
     from .services.study_store import StudyStore
 
     target = _subject(subject)
     try:
-        return plan.update(target, StudyStore(target).knowledge(), order, status, log, add_dauerbrenner, remove_dauerbrenner)
+        return plan.update(target, StudyStore(target).knowledge(), order, status, log, add_dauerbrenner, remove_dauerbrenner, unskip)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
 
 def log_answer(
     subject: str, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0,
-    assisted: str = "", error_types: list | None = None,
+    assisted: str = "", error_types: list | None = None, term_mixup: dict | None = None, confused_with: str = "",
 ) -> str:
     """One answer of a study session, saved at once, with what is still open."""
     from .services import study_modes
@@ -352,7 +354,48 @@ def log_answer(
 
     target = _subject(subject)
     try:
-        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints, assisted=assisted, error_types=error_types)
+        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints, assisted=assisted,
+                               error_types=error_types, term_mixup=term_mixup, confused_with=confused_with)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def log_signal(subject: str, signal: str, objective: str = "", topic: str = "", note: str = "", patch: dict | None = None) -> str:
+    from .services import didactics
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    try:
+        return didactics.record_signal(store, target, store.knowledge(), signal, objective, topic, note, patch)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def key_terms_update(subject: str, objective: str, add: list | None = None, remove: list | None = None, kind: str = "") -> str:
+    from .services import didactics
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    knowledge = StudyStore(target).knowledge()
+    try:
+        parts = []
+        if add or remove or not kind:
+            parts.append(didactics.update_terms(target, knowledge, objective, add, remove))
+        if kind:
+            parts.append(didactics.set_kind(target, knowledge, objective, kind))
+        return " ".join(parts)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def confusable_update(subject: str, members: list | None = None, distinguishing_feature: str = "", src: str = "", remove: str = "") -> str:
+    from .services import didactics
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    try:
+        return didactics.update_confusable(target, StudyStore(target).knowledge(), members, distinguishing_feature, src, remove)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -904,8 +947,12 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         "and mark your own additions as yours. Ask with log_question, save each answer with log_answer.",
         {
             "subject": _SUBJECT,
-            "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final"], "description": "Default auto."},
+            "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final", "dauerbrenner"], "description": "Default auto."},
             "minutes": {"type": "integer", "description": "How long the student has."},
+            "style": {
+                "type": "string", "enum": ["NEW", "RECALL", "APPLY", "CALC", "CONFUSABLE", "TERMS", "LAST_MINUTE"],
+                "description": "Only when the student asks for a way of teaching for all objectives; otherwise each objective gets its own.",
+            },
         },
         ["subject"],
     ),
@@ -961,6 +1008,54 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "log": {"type": "string", "description": "What was done in this block, one line."},
             "add_dauerbrenner": {"type": "array", "items": {"type": "string"}},
             "remove_dauerbrenner": {"type": "array", "items": {"type": "string"}},
+            "unskip": {"type": "array", "items": {"type": "string"}, "description": "Objectives skipped with log_signal not_relevant, back in."},
+        },
+        ["subject"],
+    ),
+    "log_signal": (
+        log_signal,
+        "Saves what the student just showed about how the teaching lands, and says how to react. not_understood (\"nicht "
+        "verstanden\", \"keine ahnung was du willst\"): less dense input for that topic. no_prior_knowledge (\"keine ahnung "
+        "von dem fach\"): mode NEW for the subject or topic. too_much (\"zu wirr\"). is_relevant (\"ist das relevant?\"). "
+        "not_relevant (\"nicht relevant für die klausur\"): skips the objective or topic, still shown in the plan. objection "
+        "(a reasoned objection to your question). used_notes. next (\"weiter\"). presentation (\"mach das grafisch\", "
+        "\"formeln schöner\"; pass patch for the profile). fatigue (shorter answers, evening). The same signal on two days "
+        "becomes a profile proposal.",
+        {
+            "subject": _SUBJECT,
+            "signal": {"type": "string", "enum": ["not_understood", "no_prior_knowledge", "too_much", "is_relevant", "not_relevant",
+                                                  "objection", "used_notes", "next", "presentation", "fatigue"]},
+            "objective": {"type": "string", "description": "The objective it is about, if any."},
+            "topic": {"type": "string", "description": "The topic, if no objective (no_prior_knowledge without both: the whole subject)."},
+            "note": {"type": "string", "description": "The student's words, short."},
+            "patch": {"type": "object", "description": "presentation only: the profile change it suggests, e.g. {\"math.formulas\": \"latex\"}."},
+        },
+        ["subject", "signal"],
+    ),
+    "key_terms_update": (
+        key_terms_update,
+        "Sets an objective's key terms: the slide terms an answer must use when the question asks for them (synonyms "
+        "and English count). Also its kind (calc, procedure and formula are taught with a worked example). Mix-ups "
+        "logged with log_answer term_mixup are added on their own.",
+        {
+            "subject": _SUBJECT,
+            "objective": {"type": "string"},
+            "add": {"type": "array", "items": {"type": "object"}, "description": "[{term, synonyms_de[], synonyms_en[], src}]"},
+            "remove": {"type": "array", "items": {"type": "string"}, "description": "Terms to drop."},
+            "kind": {"type": "string", "enum": ["concept", "list", "model_2x2", "procedure", "formula", "calc", "definition", "auto"]},
+        },
+        ["subject", "objective"],
+    ),
+    "confusable_update": (
+        confusable_update,
+        "Saves objectives the student mixes up (Ansoff vs. BCG, NAT vs. ARP) with what tells them apart; they are "
+        "then asked side by side. Confusions logged with log_answer confused_with count on their own.",
+        {
+            "subject": _SUBJECT,
+            "members": {"type": "array", "items": {"type": "string"}, "description": "Two or more objective ids."},
+            "distinguishing_feature": {"type": "string"},
+            "src": {"type": "string", "description": "Where it says so, e.g. SL20.p76."},
+            "remove": {"type": "string", "description": "The id of a pair set by hand, to delete it."},
         },
         ["subject"],
     ),
@@ -1001,6 +1096,10 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
                 "type": "array", "items": {"type": "string", "enum": list(ERROR_TYPES)},
                 "description": "What went wrong, if anything. formal is a formality and costs no points (e.g. a missing ×100).",
             },
+            "term_mixup": {
+                "type": "object", "description": "A wrong term: {said: what the student wrote, slide_term: the slide's term}. Becomes a key term.",
+            },
+            "confused_with": {"type": "string", "description": "The objective the student mixed this one up with."},
         },
         ["subject", "objective", "question", "answer", "score"],
     ),
