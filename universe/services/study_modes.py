@@ -274,7 +274,7 @@ def start(subject, view, store, mode: str, minutes: int | None = None, now: date
     for i in ids:
         card = cards.get(i)
         if card and card.memory:
-            extra.setdefault(i, []).insert(0, f"My record: recall {practice.recall_of(card, now):.0%}, {card.attempts} answers, {card.correct} right, {card.lapses} wrong.")
+            extra.setdefault(i, []).insert(0, f"My record: recall {practice.recall_of(card, now):.0%}, {card.attempts} answers, {card.correct} right, {card.lapses:g} wrong.")
     outgoing = claude_export._outgoing(view, knowledge)
     sources = claude_export.objective_sources(view, outgoing, [t for t in targets], SOURCE_CHARS, "# The checklist with its sources\n\n", extra)
     head = HEAD.format(subject=view.name, exam=claude_export._exam_sentence(view, now), name=spec.name, purpose=spec.purpose, minutes=minutes)
