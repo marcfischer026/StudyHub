@@ -8,10 +8,10 @@ from __future__ import annotations
 from datetime import datetime
 
 from . import plan as plans
-from . import exam_facts, material, practice, profile, study_modes
+from . import continuity, exam_facts, lecturer_profile, material, practice, profile, study_modes
 
 WARMUP = 2
-HEADER_SHARE = 0.4  # of the whole brief, at most; the checklist with its sources gets the rest
+HEADER_SHARE = 0.45  # of the whole brief, at most; the checklist with its sources gets the rest
 
 SAVE_RULES = """<saving>
 - Right after you ask a question: log_question (subject "{subject}", objective id, the question). If the chat ends
@@ -25,7 +25,12 @@ SAVE_RULES = """<saving>
 - A faulty question: flag_question. An exam fact the student tells you (calculator, structure): set_exam_facts.
 - The student asks you to change how you teach ("Formeln schöner", "weniger dicht"): profile_update with
   proposed_by student. You notice it yourself: proposed_by claude, then ask once.
-- At the end of a block: plan_update with a one-line log of what was done.
+- At the end of a block, and before the chat may end: session_summary (what you explained, which pictures worked,
+  the density that fit, what is open, your model name, the student's verdict if they gave one), and plan_update
+  with a one-line log.
+- The student says a message of yours was good ("gut so, merken"): style_example with that message.
+- A rule of the lecturer you find in the material (definitions, notation, rounding, aids): lecturer_profile_update
+  with the id that says so, proposed_by claude; the student confirms it.
 </saving>"""
 
 
@@ -109,9 +114,11 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
     parts = [
         "<profile>\nThe student's learning profile. It overrides your habits: follow it for every message.\n"
         + profile.render(subject) + "\n</profile>",
+        f"<lecturer>\n{lecturer_profile.render(subject, view)}\n</lecturer>",
         f"<exam>\n{_exam_facts(subject, view)}\n</exam>",
-        f"<plan>\n{plans.render(plan, max_chars=budget // 2)}\n</plan>",
     ]
+    if carried := continuity.render(subject, events, max_chars=budget // 4):
+        parts.append(f"<continuity>\n{carried}\n</continuity>")
     pending = pending_question(events)
     if pending:
         parts.append(f"<pending_question>\nLeft open last time ({pending.get('at')}, {pending.get('o')}): {practice._short(pending.get('stem'), 600)}\n"
@@ -119,7 +126,8 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
     warm = warmup(knowledge, cards, now, skipped=plans.skipped_objectives(subject, knowledge))
     if warm:
         parts.append("<warmup>\nAsk these first, without any input before them; keys are for you only.\n" + "\n".join(warm) + "\n</warmup>")
-    rules = SAVE_RULES.format(subject=view.name)
+    parts.append(f"<plan>\n{plans.render(plan, max_chars=budget // 3)}\n</plan>")  # last: plan_get has all of it
+    rules = continuity.SELF_CHECK + "\n\n" + SAVE_RULES.format(subject=view.name)
     header = "\n\n".join(parts)
     room = budget - len(rules) - 2
     if len(header) > room:

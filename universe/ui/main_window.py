@@ -487,6 +487,8 @@ class MainWindow(QMainWindow):
         self.stamp_action.setShortcut(QKeySequence("Ctrl+T"))
         notes_menu.addAction(self.stamp_action)
         add(notes_menu, "Save Notes", self.notes.save, QKeySequence.StandardKey.Save)
+        notes_menu.addSeparator()
+        add(notes_menu, "Scan Handwritten Notes (iPhone)…", self._scan_notes)
 
         audio_menu = bar.addMenu("&Audio")
         audio_menu.addAction(self.record_action)
@@ -1572,6 +1574,47 @@ class MainWindow(QMainWindow):
         ExamDialog(subject, self._events, self).exec()
         self.ai.refresh()
         self._refresh_welcome()
+
+    def _scan_notes(self) -> None:
+        """H1, way 1: Continuity Camera through the Finder; scans land in the subject's inbox and are
+        filed as "Handwritten notes" with the open lecture (or the one that ran last)."""
+        from ..services import note_scans
+
+        if self.subject is None:
+            QMessageBox.information(self, "Scan Handwritten Notes", "Open a subject first.")
+            return
+        folder = note_scans.inbox(self.subject)
+        subprocess.run(["open", str(folder)])
+        target = self.lecture or note_scans.target_lecture(self.subject)
+        where = f"“{target.name}”" if target else "the newest lecture"
+        QMessageBox.information(
+            self, "Scan Handwritten Notes",
+            "The Finder shows the scan inbox. Right-click inside it → “Import from iPhone or iPad” → “Scan Documents”, "
+            f"scan your pages on the iPhone and tap Save. UniVerse files them with {where} as Handwritten notes; "
+            "Claude transcribes them with the next pages_to_convert. Photos dropped in the folder work too.",
+        )
+        subject, lecture = self.subject, self.lecture
+        timer = getattr(self, "_scan_timer", None)
+        if timer is None:
+            timer = self._scan_timer = QTimer(self, interval=2000)
+            timer.timeout.connect(lambda: self._collect_scans())
+        self._scan_target, self._scan_until = (subject, lecture), time.monotonic() + 15 * 60
+        timer.start()
+
+    def _collect_scans(self) -> None:
+        from ..services import note_scans
+
+        subject, lecture = self._scan_target
+        if time.monotonic() > self._scan_until:
+            self._scan_timer.stop()
+        try:
+            filed = note_scans.collect(subject, lecture)
+        except Exception as exc:  # a broken photo must not take the app down
+            self.statusBar().showMessage(f"Scan could not be filed: {exc}", 8000)
+            return
+        if filed:
+            self.statusBar().showMessage("Filed: " + "; ".join(filed), 8000)
+            self.sidebar.refresh(select=lecture or self.lecture)
 
     def _reveal(self) -> None:
         target = self.lecture.path if self.lecture else self.subject.path if self.subject else self.workspace.root

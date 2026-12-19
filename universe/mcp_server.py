@@ -507,6 +507,34 @@ def set_exam_facts(subject: str, facts: dict, source: str = "", status: str = "c
     return _tool(lambda: exam_facts.update(_subject(subject), facts, source, status))
 
 
+
+# --- the lecturer's rules and the same tutor in every chat (F1, K1) ---------------------------
+
+
+def lecturer_profile_update(subject: str, lecturer: str = "", values: dict | None = None, evidence: str = "", proposed_by: str = "student",
+                            confirm: list | None = None, reject: list | None = None) -> str:
+    from .services import lecturer_profile
+
+    target = _subject(subject)
+    view = _load(target)
+    reply = _tool(lambda: lecturer_profile.update(target, view, lecturer, values or {}, evidence, proposed_by, confirm, reject))
+    return reply + "\n\n" + lecturer_profile.render(target, view)
+
+
+def session_summary(subject: str, explained: str, worked: str = "", density: str = "", open_points: str = "", model: str = "",
+                    rating: str = "", aborted: bool = False) -> str:
+    from .services import continuity
+
+    _, store = _store(subject)
+    return _tool(lambda: continuity.summarize(store, explained, worked, density, open_points, model, rating, aborted))
+
+
+def style_example(subject: str, kind: str, text: str, note: str = "") -> str:
+    from .services import continuity
+
+    return _tool(lambda: continuity.add_style_example(_subject(subject), kind, text, note))
+
+
 # --- filtering side talk -------------------------------------------------------
 
 SORT_BATCH = 150  # transcript lines per segments_to_sort call
@@ -519,7 +547,9 @@ Course context: {context}
 Reply with submit_sorted (subject "{subject}", lecture "{lecture}"), JSON Lines, one record per line or per run of lines:
 {{"id":"S1.12","category":"lecture","exam":false,"reason":"short, optional"}}
 {{"from":"S1.13","to":"S1.20","category":"off_topic"}}
-Records for runs are fine; every line below must be covered."""
+Records for runs are fine; every line below must be covered.
+If the lecturer states a rule for the exam (definitions, notation, rounding, aids, what comes up or not), also call
+lecturer_profile_update with that line's id as evidence and proposed_by claude."""
 
 
 def _unsorted_lines(lecture, limit: int) -> list[str]:
@@ -640,7 +670,8 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     missing = [(d, n) for d, n in missing if backlog.pdf_key(view.subject, d.key) not in ignored]
     weak = [(d, n) for d, n in weak if backlog.pdf_key(view.subject, d.key) not in ignored]
     if local_conversion.installed() and settings.pdf_handler == "local":
-        todo, local = [(d, n, "weak") for d, n in weak], len(missing)
+        hand = [(d, n) for d, n in missing if backlog.HANDWRITTEN in d.tags]  # scans of handwriting are always Claude's
+        todo, local = [(d, n, "missing") for d, n in hand] + [(d, n, "weak") for d, n in weak], len(missing) - len(hand)
     else:
         todo, local = [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
     records = pdf_conversion.claude_pages(view.subject)
@@ -731,6 +762,10 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
         where = _where_numbers(page, view_page.check.missing_numbers)
         if where:
             head += f"\nWhere the missing numbers are: {where}. If one is not on the page, call skip_page."
+    if note_scans_tag(document):
+        head += ("  (my handwritten notes, scanned: transcribe the handwriting word for word, formulas in LaTeX, sketches as "
+                 "[Figure: …]; mark what you cannot read as [unleserlich]; a note like \"kommt dran!\" is an exam signal)")
+        as_image = True
     entry = [_text(head)]
     if as_image:
         pixmap = page.get_pixmap(dpi=TIGHT_DPI if tight else IMAGE_DPI)
@@ -745,6 +780,12 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
     if why == "weak" and view_page and view_page.markdown:
         entry.append(_text(f"The earlier Markdown, to correct:\n```markdown\n{view_page.markdown.strip()}\n```"))
     return entry
+
+
+def note_scans_tag(document) -> bool:
+    from .services import note_scans
+
+    return note_scans.TAG in (document.tags or ())
 
 
 def _region(rect, page_rect) -> str:
@@ -778,10 +819,14 @@ def pages_to_convert(subject: str, max_pages: int = PAGES_PER_CALL, tight: bool 
 
     from .services import pdf_conversion
 
+    from .services import note_scans
+
     target = _subject(subject)
+    filed = note_scans.collect(target)  # scans from the iPhone that landed in the inbox
     view = _load(target)
     todo, local = _for_claude(view)
-    local_note = f"{local} pages are being converted on this Mac by UniVerse itself (it catches up in the background while it runs); leave those alone." if local else ""
+    local_note = ("Filed from the scan inbox: " + "; ".join(filed) + ". ") if filed else ""
+    local_note += f"{local} pages are being converted on this Mac by UniVerse itself (it catches up in the background while it runs); leave those alone." if local else ""
     if not todo:
         return [_text(" ".join(filter(None, ["Nothing for you to convert.", local_note])))]
     count = max(1, min(int(max_pages), MAX_PAGES_PER_CALL))
@@ -855,8 +900,13 @@ MODELS = {
 TIP_HOW = "Switch with the model menu under the message box; a new chat is not needed."
 
 
-def _advice(step: str) -> str:
+def _advice(step: str, events: list | None = None) -> str:
     model, why = MODELS[step]
+    if step == "tutor" and events:
+        from .services import continuity
+
+        if better := continuity.better_model(events):
+            model, why = better
     return f"Recommended model: {model}, because {why}. {TIP_HOW}"
 
 
@@ -931,7 +981,7 @@ def _next_step(subject: str, tight: bool) -> str:
             f"Everything is processed. Study: call start_session with mode {mode} ({study_modes.MODES[mode].name}), because {why}. "
             "Other modes: learn, gaps, review, mock, final; or weak_spot_round for new questions in the app." + local_note
         )
-        return f"Next for {target.name}: {what}\n{_advice('tutor')}"
+        return f"Next for {target.name}: {what}\n{_advice('tutor', StudyStore(target).events())}"
     return f"Next for {target.name}: nothing to do yet; add slides or recordings in UniVerse first.{local_note}\n{_advice('nothing')}"
 
 
@@ -1154,6 +1204,52 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "has_axes": {"type": "boolean", "description": "A graph or matrix with axes: draw it for real."},
         },
         ["subject", "objective"],
+    ),
+    "lecturer_profile_update": (
+        lecturer_profile_update,
+        "The lecturer's rules, per lecturer: definitions (verbatim, meaning, not_tested), terms_strictness, notation, "
+        "solution_style, rounding, units, question_types, aids, emphasis. From the material: proposed_by claude with the "
+        "id that says so (R22@7520, EX15.p1), then the student confirms; what the student says: proposed_by student. "
+        "In grading these beat the student's taste. Returns the profiles.",
+        {
+            "subject": _SUBJECT,
+            "lecturer": {"type": "string", "description": "The lecturer's name or PR id; empty when the subject has none set."},
+            "values": {"type": "object", "description": "Field → value; null removes it."},
+            "evidence": {"type": "string", "description": "The id that says so."},
+            "proposed_by": {"type": "string", "enum": ["student", "claude"]},
+            "confirm": {"type": "array", "items": {"type": "string"}, "description": "Fields the student confirmed."},
+            "reject": {"type": "array", "items": {"type": "string"}, "description": "Fields the student rejected."},
+        },
+        ["subject"],
+    ),
+    "session_summary": (
+        session_summary,
+        "At the end of a block, and whenever the chat may end: what you explained, which pictures and analogies worked, "
+        "the density that fit, what is open, your model name and the student's verdict (good, ok, bad). The next chat "
+        "starts from the last two, so it teaches the same way.",
+        {
+            "subject": _SUBJECT,
+            "explained": {"type": "string"},
+            "worked": {"type": "string", "description": "Pictures, analogies, formats that landed."},
+            "density": {"type": "string", "description": "How dense the input could be."},
+            "open_points": {"type": "string"},
+            "model": {"type": "string", "description": "The model you are, e.g. Claude Opus 5.5."},
+            "rating": {"type": "string", "enum": ["good", "ok", "bad"]},
+            "aborted": {"type": "boolean", "description": "The block broke off."},
+        },
+        ["subject", "explained"],
+    ),
+    "style_example": (
+        style_example,
+        "The student marked a message of yours as good (\"gut so, merken\"): keep it as the template for its kind "
+        "(input_question, grading, worked_solution, overview). New chats follow it.",
+        {
+            "subject": _SUBJECT,
+            "kind": {"type": "string", "enum": ["input_question", "grading", "worked_solution", "overview"]},
+            "text": {"type": "string", "description": "Your message, as sent."},
+            "note": {"type": "string", "description": "What the student liked about it."},
+        },
+        ["subject", "kind", "text"],
     ),
     "get_objective": (
         get_objective,
@@ -1392,7 +1488,7 @@ READ_ONLY = frozenset({
     "list_subjects", "next_step", "todos", "read_material", "profile_get", "plan_get", "get_objective", "search_material",
     "get_page", "list_notes",
 })
-IDEMPOTENT = frozenset({"profile_update", "plan_update", "key_terms_update", "confusable_update", "save_note", "cheatsheet_update", "set_exam_facts"})
+IDEMPOTENT = frozenset({"lecturer_profile_update", "profile_update", "plan_update", "key_terms_update", "confusable_update", "save_note", "cheatsheet_update", "set_exam_facts"})
 
 
 def _annotations(name: str) -> dict:

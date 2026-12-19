@@ -114,6 +114,9 @@ def _weak(subject: Subject, key: str, path: Path) -> list[int]:
     return pages
 
 
+HANDWRITTEN = "Handwritten notes"  # note_scans.TAG
+
+
 def unconverted_pdfs(workspace: Workspace, recheck: bool = True) -> list[PdfWork]:
     """Every document, not kept out of exports, with pages still waiting for the local
     converters: pages without Markdown and, with ``recheck``, pages failing their check that
@@ -130,6 +133,8 @@ def unconverted_pdfs(workspace: Workspace, recheck: bool = True) -> list[PdfWork
             continue
         retried = pdf_conversion.retried_pages(subject) if recheck else {}
         for document in view.documents_for_export:
+            if HANDWRITTEN in document.tags:  # handwriting is Claude's: the converters here read it badly
+                continue
             missing = document.page_count - document.converted_pages
             again: tuple[int, ...] = ()
             if recheck:
