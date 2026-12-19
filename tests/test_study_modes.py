@@ -150,9 +150,9 @@ class OverMcp(unittest.TestCase):
 
     def test_studying_is_the_entry_and_next_step_stays_quiet(self):
         self.assertNotIn("Tell the student the recommendation", mcp_server.TOOLS["next_step"][1])
-        self.assertIn("lernen", mcp_server.TOOLS["study"][1])
+        self.assertIn("lernen", mcp_server.TOOLS["start_session"][1])
         self.assertIn("explicitly asks", mcp_server.TOOLS["weak_spot_round"][1])
-        self.assertIn("call study", mcp_server.INSTRUCTIONS)
+        self.assertIn("call start_session", mcp_server.INSTRUCTIONS)
         self.assertNotIn("wait for their answer", mcp_server.INSTRUCTIONS)
 
     def test_study_and_tutor_prompts_stay_under_the_tool_result_limit(self):
@@ -200,7 +200,7 @@ class OverMcp(unittest.TestCase):
     def test_next_step_recommends_a_mode_when_everything_is_processed(self):
         text, error = self.call("next_step", subject=self.name)
         self.assertFalse(error, text)
-        self.assertIn("call study with mode", text)
+        self.assertIn("call start_session with mode", text)
 
 
 if __name__ == "__main__":

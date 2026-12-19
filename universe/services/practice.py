@@ -37,6 +37,7 @@ WEAK_RECALL = 0.7
 HINT_CREDIT = 0.5  # a right answer after a hint shows the objective half known
 HINT_LAPSE = 0.5  # and counts as half a lapse
 NEAR_EXAM_DAYS = 14  # from here on, never-practised objectives join the weakest list
+META_TOPICS = frozenset({"t_lernplan"})  # an old workaround: a plan stored as a topic, no exam content
 BLOOM = {"remember": 0, "understand": 1, "apply": 2, "analyze": 3}
 RECALL_MIN_ANSWERS = 30
 RECALL_MIN_DAYS = 3
@@ -770,7 +771,7 @@ def topic_progress(knowledge, cards: dict[str, Card], events, now: datetime, exa
             right[answer.topic] += answer.correct
     out = []
     for key, topic in _part(knowledge, "topics").items():
-        if topic.get("retired"):
+        if topic.get("retired") or key in META_TOPICS:
             continue
         own = {k: o for k, o in objectives.items() if o.get("topic") == key}
         practised = [k for k in own if cards.get(k) and cards[k].memory]

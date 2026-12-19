@@ -65,8 +65,10 @@ with submit_converted (subject "{subject}"). Then call pages_to_convert again fo
 
 
 INSTRUCTIONS = """UniVerse is the student's study app. They want to study, not to manage tools. Keep it simple for them:
-- A subject plus "lernen", "auto", "weiter", "abfragen" or "study" means: call study for it (mode auto unless they name one)
-  and start with the first step right away. Do not list options first.
+- A subject plus "lernen", "auto", "weiter", "abfragen" or "study" means: call start_session for it (mode auto unless
+  they name one) and start with the first step right away. Do not list options first.
+- The learning profile in that brief overrides your habits.
+- Ask with log_question, save every answer with log_answer right away.
 - Generate a question bank (weak_spot_round kind questions) only when they explicitly ask for new questions.
 - Otherwise, or for processing new material, call next_step first and do what it says. Name the model it recommends
   in one line only when you are not that model; then go on, do not wait.
@@ -269,6 +271,73 @@ def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
         raise ToolError("This subject has no objectives yet: do a start_round first.")
     try:
         return study_modes.start(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def start_session(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
+    """The one entry for live tutoring: profile, exam, plan, open question, warm-up, checklist."""
+    from .services import session_brief
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    if not store.knowledge().objectives:
+        raise ToolError("This subject has no objectives yet: do a start_round first.")
+    try:
+        return session_brief.build(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def log_question(subject: str, objective: str, question: str) -> str:
+    from .services import session_brief
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    try:
+        return session_brief.log_question(store, store.knowledge(), objective, question)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def profile_get(subject: str = "") -> str:
+    from .services import profile
+
+    return profile.render(_subject(subject) if subject else None)
+
+
+def profile_update(scope: str = "global", patch: dict | None = None, reason: str = "", proposed_by: str = "student",
+                   subject: str = "", confirm: str = "", reject: str = "") -> str:
+    from .services import profile
+
+    target = _subject(subject) if subject else None
+    try:
+        if confirm or reject:
+            return profile.decide(confirm or reject, accept=bool(confirm), subject=target)
+        return profile.update(scope, patch or {}, reason, proposed_by, target)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def plan_get(subject: str, detail: bool = False) -> str:
+    from .services import plan
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    return plan.render(plan.build(target, _load(target), store.knowledge(), store.events()), detail=detail, max_chars=STUDY_CHARS)
+
+
+def plan_update(subject: str, order: list | None = None, status: dict | None = None, log: str = "",
+                add_dauerbrenner: list | None = None, remove_dauerbrenner: list | None = None) -> str:
+    from .services import plan
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    try:
+        return plan.update(target, StudyStore(target).knowledge(), order, status, log, add_dauerbrenner, remove_dauerbrenner)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -709,7 +778,7 @@ def _next_step(subject: str, tight: bool) -> str:
         cards = practice.replay(knowledge, store.events())
         mode, why = study_modes.recommend(knowledge, cards, datetime.now(), claude_export._exam_date(view))
         what = (
-            f"Everything is processed. Study: call study with mode {mode} ({study_modes.MODES[mode].name}), because {why}. "
+            f"Everything is processed. Study: call start_session with mode {mode} ({study_modes.MODES[mode].name}), because {why}. "
             "Other modes: learn, gaps, review, mock, final; or weak_spot_round for new questions in the app." + local_note
         )
         return f"Next for {target.name}: {what}\n{_advice('tutor')}"
@@ -780,7 +849,7 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     "next_step": (
         next_step,
         "What to do next for a subject (convert pages, a study round, or which study mode) and which Claude model fits it. "
-        "Call it before processing new material. When the student just wants to study a subject, call study instead. "
+        "Call it before processing new material. When the student just wants to study a subject, call start_session instead. "
         "Mention the model in one line only if you are not the recommended one.",
         {
             "subject": _SUBJECT,
@@ -822,8 +891,77 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         weak_spot_round,
         "Only when the student explicitly asks for new practice questions for the app: a prompt for new questions on their "
         "weakest topics (kind questions), from their practice history; the answer goes back with submit_reply. "
-        "Not for studying: to study or be quizzed, call study. kind session is the older tutor prompt, kept for compatibility.",
+        "Not for studying: to study or be quizzed, call start_session. kind session is the older tutor prompt, kept for compatibility.",
         {"subject": _SUBJECT, "kind": {"type": "string", "enum": ["questions", "session"]}},
+        ["subject"],
+    ),
+    "start_session": (
+        start_session,
+        "The entry point for studying: call it whenever the student names a subject with \"lernen\", \"auto\", \"weiter\" "
+        "or \"abfragen\", and start right away, without listing options or generating question sets. Returns, in one "
+        "small brief, the student's learning profile (it overrides your habits), exam facts, the plan with Dauerbrenner, "
+        "the question left open in the last chat, a warm-up and the checklist with its sources. Use only UniVerse material "
+        "and mark your own additions as yours. Ask with log_question, save each answer with log_answer.",
+        {
+            "subject": _SUBJECT,
+            "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final"], "description": "Default auto."},
+            "minutes": {"type": "integer", "description": "How long the student has."},
+        },
+        ["subject"],
+    ),
+    "log_question": (
+        log_question,
+        "Notes a question right after you ask it, so a new chat can continue with it if the answer never came. "
+        "Then save the answer with log_answer.",
+        {
+            "subject": _SUBJECT,
+            "objective": {"type": "string", "description": "The objective id, e.g. L01-o024."},
+            "question": {"type": "string", "description": "The question as you asked it."},
+        },
+        ["subject", "objective", "question"],
+    ),
+    "profile_get": (
+        profile_get,
+        "The student's learning profile (how to teach, ask and grade), merged from defaults, global and subject, with open proposals.",
+        {"subject": {"type": "string", "description": "Optional: include that subject's own settings."}},
+        [],
+    ),
+    "profile_update": (
+        profile_update,
+        "Changes the learning profile. proposed_by student (they asked for it): applies now. proposed_by claude (you "
+        "inferred it, e.g. they said \"nicht verstanden\" twice after dense input): saved as a proposal, ask once, then "
+        "confirm or reject it by id. patch takes dotted keys, e.g. {\"math.formulas\": \"latex\"}; null removes a value.",
+        {
+            "scope": {"type": "string", "enum": ["global", "subject"], "description": "global (default) or just this subject."},
+            "patch": {"type": "object", "description": "The values to change."},
+            "reason": {"type": "string", "description": "Why, in a few words (what the student said or did)."},
+            "proposed_by": {"type": "string", "enum": ["student", "claude"]},
+            "subject": {"type": "string", "description": "For scope subject, and to find a subject's proposal."},
+            "confirm": {"type": "string", "description": "A proposal id the student said yes to."},
+            "reject": {"type": "string", "description": "A proposal id the student said no to."},
+        },
+        [],
+    ),
+    "plan_get": (
+        plan_get,
+        "The subject's study plan: topics in an order that builds up, per lecturer, with status from the answers "
+        "(✅ recall ≥ 80% and 2 right answers without help, 🟡 started, ⬜ open, ⏭ skipped), Dauerbrenner and the log.",
+        {"subject": _SUBJECT, "detail": {"type": "boolean", "description": "Also each objective's status."}},
+        ["subject"],
+    ),
+    "plan_update": (
+        plan_update,
+        "Sets what the data cannot know: the topic order, a topic's status by hand (skip when the student says it is not "
+        "relevant; auto to go back), a one-line log at the end of a block, Dauerbrenner added or removed by hand. "
+        "Saving once also retires the old t_lernplan guide.",
+        {
+            "subject": _SUBJECT,
+            "order": {"type": "array", "items": {"type": "string"}, "description": "Topic ids, first to last."},
+            "status": {"type": "object", "description": "Topic id → done, started, open, skip or auto."},
+            "log": {"type": "string", "description": "What was done in this block, one line."},
+            "add_dauerbrenner": {"type": "array", "items": {"type": "string"}},
+            "remove_dauerbrenner": {"type": "array", "items": {"type": "string"}},
+        },
         ["subject"],
     ),
     "study": (
@@ -834,9 +972,7 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         "mock (Probeklausur): an exam under exam conditions, graded at the end. final (Endspurt): cheat sheet and quick check "
         "for the last day or two. auto: the mode that helps most now. Follow the prompt it returns and log every answer "
         "with log_answer. Calling it again the same day continues an unfinished session of that mode. "
-        "This is the entry point whenever the student names a subject with \"lernen\", \"auto\", \"weiter\" or "
-        "\"abfragen\": call it and start right away, without listing options or generating question sets. "
-        "Use only UniVerse material and mark your own additions as yours.",
+        "For a new chat, start_session is the better entry: it adds the profile, plan and the open question.",
         {
             "subject": _SUBJECT,
             "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final"], "description": "Default auto."},

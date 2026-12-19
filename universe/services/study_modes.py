@@ -215,7 +215,7 @@ def status_line(session: dict) -> str:
         right = sum(1 for item in items if (item.get("score") or 0) >= practice.PASS)
         return (
             f"Checklist finished: all {len(items)} objectives of this {mode.name} session were asked and answered "
-            f"({right} right at the last try). Tell the student, sum up the gaps in two or three lines, and suggest the next mode (call study with mode auto)."
+            f"({right} right at the last try). Tell the student, sum up the gaps in two or three lines, and suggest the next mode (call start_session with mode auto)."
         )
     nxt = left[0]
     return f"{len(items) - len(left)} of {len(items)} objectives done. Next: {nxt['id']}: {nxt['statement']}. Still open: {', '.join(i['id'] for i in left)}."
@@ -234,7 +234,7 @@ def _wrong_lines(knowledge, events: list[dict], ids: set[str]) -> dict[str, list
 # --- what the MCP tools do -----------------------------------------------------------
 
 SOURCE_CHARS = 60_000  # about 15,000 tokens of slides and transcript for the checklist
-MORE_SOURCES = "(Their sources come when you call study again with the same mode, once the objectives above are done.)\n"
+MORE_SOURCES = "(Their sources come when you call start_session (or study) again with the same mode, once the objectives above are done.)\n"
 
 
 def start(subject, view, store, mode: str, minutes: int | None = None, now: datetime | None = None, max_chars: int | None = None) -> str:
@@ -325,7 +325,7 @@ def log(
         answer=answer, correct=right, score=score, confidence=confidence, hints=int(hints or 0), ms=0, by="claude", rating=rating, **extra,
     )
     if not session:
-        return "Saved. (No study session is running: call study to start one.)"
+        return "Saved. (No study session is running: call start_session to start one.)"
     item = next((i for i in session["items"] if i["id"] == key), None)
     if item is None:
         return f"Saved, but {key} is not on this session's checklist. Back to the checklist: {status_line(session)}"
