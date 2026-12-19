@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from . import practice
+from . import practice, presence
 from .practice import WEAK_RECALL, Card
 
 SESSION_FILE = "mcp study session.json"
@@ -371,15 +371,20 @@ def log(
             extra["confused_with"] = other
             if "verwechslung" not in extra.get("error_types", []):
                 extra["error_types"] = [*extra.get("error_types", errors), "verwechslung"]
+    timing = presence.answer_fields(store.events(), key, now)  # A1: only the minutes the student was really there
+    extra.update(timing)
+    away = int(timing.get("away_s") or 0) // 60
+    recap = (f" The student was away {away} min before this answer: start the next question with a short recap."
+             if away >= presence.RECAP_MINUTES else "")
     store.append_event(
         "attempt", q="", o=key, topic=objectives[key].get("topic", ""), mode=f"claude-{mode}", stem=question.strip()[:1000], qtype="short",
         answer=answer, correct=right, score=score, confidence=confidence, hints=int(hints or 0), ms=0, by="claude", rating=rating, **extra,
     )
     if not session:
-        return "Saved. (No study session is running: call start_session to start one.)"
+        return "Saved. (No study session is running: call start_session to start one.)" + recap
     item = next((i for i in session["items"] if i["id"] == key), None)
     if item is None:
-        return f"Saved, but {key} is not on this session's checklist. Back to the checklist: {status_line(session)}"
+        return f"Saved, but {key} is not on this session's checklist.{recap} Back to the checklist: {status_line(session)}"
     item["tries"] = int(item.get("tries") or 0) + 1
     item["score"] = score
     # Asked and answered: done. In learn and gaps a wrong answer gets one more go from another angle first.
@@ -387,4 +392,4 @@ def log(
     save_session(subject, session)
     retry = "" if item["done"] else f" Not right yet: explain what was missing and ask {key} once more from another angle."
     help_note = f", {assisted}" if assisted != "none" else ""
-    return f"Saved ({'right' if right else 'wrong'}, {score:.0%}{help_note}).{retry} {status_line(session)}"
+    return f"Saved ({'right' if right else 'wrong'}, {score:.0%}{help_note}).{retry}{recap} {status_line(session)}"

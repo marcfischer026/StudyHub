@@ -535,6 +535,19 @@ def style_example(subject: str, kind: str, text: str, note: str = "") -> str:
     return _tool(lambda: continuity.add_style_example(_subject(subject), kind, text, note))
 
 
+def onboarding(answers: dict, subject: str = "") -> str:
+    """R2: the new student's 3–4 answers, saved once; no prior knowledge puts the subject into mode NEW."""
+    from .services import didactics, profile
+    from .services.study_store import StudyStore
+
+    target = _subject(subject) if subject else None
+    reply = _tool(lambda: profile.apply_onboarding(answers or {}, target))
+    if target is not None and profile.PRIOR.get(str((answers or {}).get("prior") or "").strip().casefold()) == "none":
+        store = StudyStore(target)
+        reply += " " + _tool(lambda: didactics.record_signal(store, target, store.knowledge(), "no_prior_knowledge", note="onboarding"))
+    return reply
+
+
 # --- filtering side talk -------------------------------------------------------
 
 SORT_BATCH = 150  # transcript lines per segments_to_sort call
@@ -1130,6 +1143,17 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         {"subject": {"type": "string", "description": "Optional: include that subject's own settings."}},
         [],
     ),
+    "onboarding": (
+        onboarding,
+        "Saves a new student's answers to the onboarding questions in the brief, once: density (minimal, knapp, normal, "
+        "ausführlich), presentation (tabellen, fließtext, bilder), language (de, en), prior knowledge in this subject "
+        "(keins, etwas, gut; keins starts every objective in mode NEW). Afterwards the profile learns from signals.",
+        {
+            "answers": {"type": "object", "description": "{density, presentation, language, prior}: only what the student answered."},
+            "subject": {"type": "string", "description": "The subject, needed for prior."},
+        },
+        ["answers"],
+    ),
     "profile_update": (
         profile_update,
         "Changes the learning profile. proposed_by student (they asked for it): applies now. proposed_by claude (you "
@@ -1488,7 +1512,7 @@ READ_ONLY = frozenset({
     "list_subjects", "next_step", "todos", "read_material", "profile_get", "plan_get", "get_objective", "search_material",
     "get_page", "list_notes",
 })
-IDEMPOTENT = frozenset({"lecturer_profile_update", "profile_update", "plan_update", "key_terms_update", "confusable_update", "save_note", "cheatsheet_update", "set_exam_facts"})
+IDEMPOTENT = frozenset({"onboarding", "lecturer_profile_update", "profile_update", "plan_update", "key_terms_update", "confusable_update", "save_note", "cheatsheet_update", "set_exam_facts"})
 
 
 def _annotations(name: str) -> dict:

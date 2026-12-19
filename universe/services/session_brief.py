@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from . import plan as plans
-from . import continuity, exam_facts, lecturer_profile, material, practice, profile, study_modes
+from . import continuity, exam_facts, lecturer_profile, material, practice, presence, profile, study_modes
 
 WARMUP = 2
 HEADER_SHARE = 0.45  # of the whole brief, at most; the checklist with its sources gets the rest
@@ -44,8 +44,9 @@ def log_question(store, knowledge, objective: str, question: str) -> str:
             raise ValueError(f'No objective "{objective}". Use an id from the checklist.')
     if not question.strip():
         raise ValueError("question is the text you asked")
+    gap = presence.gap_note(store.events())  # before this question: was the student away since the last one?
     store.append_event("asked", o=key, stem=question.strip()[:1000], by="claude")
-    return f"Noted: {key} asked. Save the answer with log_answer."
+    return f"Noted: {key} asked. Save the answer with log_answer." + (f" {gap}" if gap else "")
 
 
 def pending_question(events) -> dict | None:
@@ -115,10 +116,14 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
         "<profile>\nThe student's learning profile. It overrides your habits: follow it for every message.\n"
         + profile.render(subject) + "\n</profile>",
         f"<lecturer>\n{lecturer_profile.render(subject, view)}\n</lecturer>",
-        f"<exam>\n{_exam_facts(subject, view)}\n</exam>",
     ]
+    if ask := profile.onboarding_block(subject, has_answers=any(e.get("type") == "attempt" for e in events)):
+        parts.append(f"<onboarding>\n{ask}\n</onboarding>")
+    parts.append(f"<exam>\n{_exam_facts(subject, view)}\n</exam>")
     if carried := continuity.render(subject, events, max_chars=budget // 4):
         parts.append(f"<continuity>\n{carried}\n</continuity>")
+    if gap := presence.gap_note(events, now):
+        parts.append(f"<presence>\n{gap}\n</presence>")
     pending = pending_question(events)
     if pending:
         parts.append(f"<pending_question>\nLeft open last time ({pending.get('at')}, {pending.get('o')}): {practice._short(pending.get('stem'), 600)}\n"
@@ -133,5 +138,8 @@ def build(subject, view, store, mode: str = "auto", minutes: int | None = None, 
     if len(header) > room:
         header = header[: room - 40].rsplit("\n", 1)[0] + "\n(cut short to stay small)"
     header += "\n\n" + rules
-    session = study_modes.start(subject, view, store, mode, minutes, now=now, max_chars=max_chars - len(header) - 4, style=style)
+    room = max_chars - len(header) - 4
+    session = study_modes.start(subject, view, store, mode, minutes, now=now, max_chars=room, style=style)
+    if len(session) > room:  # the checklist's fixed parts ran over: give its sources less, once
+        session = study_modes.start(subject, view, store, mode, minutes, now=now, max_chars=room - (len(session) - room) - 50, style=style)
     return f"{header}\n\n{session}"

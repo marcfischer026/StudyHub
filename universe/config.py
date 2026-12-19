@@ -96,6 +96,7 @@ class Settings:
     app_watch: bool = True  # notice time in other apps (messengers, games…) during a focus block; only the app's name is read (services/app_focus.py)
     learning_apps: list = field(default_factory=list)  # apps the student marked as learning apps, beyond the built-in ones
     distracting_apps: list = field(default_factory=list)  # apps the student marked as distracting
+    presence_log: bool = False  # opt-in (A1): one status per minute (at the screen, on paper, away, distracted) also while learning with Claude; no image is kept
     attention_perclos: float = 0.06  # the student's usual share of closed eyes, learned from calm focus blocks
     efficiency_mode: str = ""  # Efficiency menu: "max", "balanced" or "saver"; "" = not chosen yet (efficiency.current_profile)
     efficiency_profiles: dict = field(default_factory=dict)  # each mode's switches the student set differently from the built-in mix

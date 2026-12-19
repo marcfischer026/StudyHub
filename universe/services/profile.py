@@ -158,3 +158,72 @@ def render(subject=None, session: dict | None = None) -> str:
     for p in proposals(subject):
         lines.append(f"Open proposal {p['id']} ({p['scope']}): {json.dumps(p.get('patch'), ensure_ascii=False)} because {p.get('reason') or '-'}. Ask the student once.")
     return "\n".join(lines)
+
+
+# R2: a new user answers 3–4 short questions once; after that the profile learns from signals.
+DENSITY = {"minimal": "minimal", "knapp": "low", "low": "low", "normal": "normal", "ausführlich": "high", "high": "high"}
+PRESENTATION = {"tabellen": "tables", "tables": "tables", "fließtext": "prose", "prose": "prose", "bilder": "visual", "visual": "visual"}
+PRIOR = {"keins": "none", "none": "none", "etwas": "some", "some": "some", "gut": "good", "good": "good"}
+ONBOARDING = (
+    ("density", "Wie dicht dürfen Erklärungen sein? (minimal · knapp · normal · ausführlich)"),
+    ("presentation", "Was hilft dir mehr: Tabellen, Fließtext oder Bilder und Skizzen?"),
+    ("language", "Lieber auf Deutsch oder auf Englisch?"),
+)
+PRIOR_QUESTION = "Wie viel Vorwissen hast du in diesem Fach? (keins · etwas · gut)"
+
+
+def onboarded() -> bool:
+    """Any value, any history, or the onboarding marker in the global profile."""
+    data = _read(global_path())
+    return bool(data["values"] or data["history"])
+
+
+def prior_known(subject) -> bool:
+    return "prior_knowledge" in _read(subject_path(subject))["values"]
+
+
+def onboarding_block(subject=None, has_answers: bool = False) -> str:
+    """The questions still to ask, for the brief; '' when none."""
+    asks = [] if onboarded() else [q for _, q in ONBOARDING]
+    if subject is not None and not has_answers and not prior_known(subject):
+        asks.append(PRIOR_QUESTION)
+    if not asks:
+        return ""
+    return ("New here: ask these once, all in your first message as a short list, then save the answers with onboarding "
+            "(density, presentation, language, prior). Until then use the neutral defaults.\n" + "\n".join(f"- {q}" for q in asks))
+
+
+def _pick(table: dict, value, name: str) -> str:
+    key = str(value or "").strip().casefold()
+    if key not in table:
+        raise ValueError(f"{name} is one of {', '.join(sorted(set(table)))}")
+    return table[key]
+
+
+def apply_onboarding(answers: dict, subject=None) -> str:
+    """Saves the onboarding answers as the student's own values; returns what changed."""
+    if not isinstance(answers, dict) or not answers:
+        raise ValueError("answers is an object: density, presentation, language, prior")
+    patch: dict = {}
+    if answers.get("density"):
+        patch["input.density"] = _pick(DENSITY, answers["density"], "density")
+    if answers.get("presentation"):
+        shown = _pick(PRESENTATION, answers["presentation"], "presentation")
+        patch["input.presentation"] = shown
+        patch["input.tables_over_prose"] = shown == "tables"
+    if answers.get("language"):
+        language = str(answers["language"]).strip().casefold()[:2]
+        patch["language"] = {"de": "de", "en": "en", "ge": "de", "deutsch": "de"}.get(language, language)
+    done = []
+    if patch:
+        patch["onboarded"] = _now()[:10]
+        update("global", patch, reason="onboarding", proposed_by="student")
+        done.append(json.dumps({k: v for k, v in patch.items() if k != "onboarded"}, ensure_ascii=False))
+    if answers.get("prior"):
+        if subject is None:
+            raise ValueError("prior needs a subject")
+        update("subject", {"prior_knowledge": _pick(PRIOR, answers["prior"], "prior")}, reason="onboarding", subject=subject)
+        done.append(f"prior knowledge {PRIOR[str(answers['prior']).strip().casefold()]}")
+    if not done:
+        raise ValueError("no known answer: density, presentation, language, prior")
+    return "Saved: " + "; ".join(done) + ". From now on the profile learns from signals."

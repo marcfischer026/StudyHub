@@ -145,3 +145,21 @@ def render(subject, view, max_chars: int = 3_000) -> str:
 def definitions_rule(subject, view, lecture_uid: str) -> str:
     fact = _read(subject).get(of_lecture(view, lecture_uid), {}).get("fields", {}).get("definitions")
     return f"definitions {fact['value']}" if fact and fact["status"] == "confirmed" else ""
+
+
+LOCAL_FIELDS = ("definitions", "terms_strictness", "notation", "rounding", "units", "solution_style")
+
+
+def confirmed_rules(subject) -> list[str]:
+    """The confirmed rules of every lecturer of the subject, one line each, for the local AI (R3).
+    Needs no subject view: the local tutor answers in a second and must not load the whole subject."""
+    lines = []
+    for entry in _read(subject).values():
+        fields = entry.get("fields") or {}
+        for name in LOCAL_FIELDS:
+            fact = fields.get(name)
+            if not fact or fact.get("status") != "confirmed":
+                continue
+            effect = EFFECTS.get((name, str(fact.get("value"))), "")
+            lines.append(f"{entry.get('name', 'Lecturer')}: {name} = {_shown(fact.get('value'))}" + (f" ({effect})" if effect else ""))
+    return lines
