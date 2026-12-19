@@ -155,6 +155,19 @@ class OverMcp(unittest.TestCase):
         self.assertIn("call study", mcp_server.INSTRUCTIONS)
         self.assertNotIn("wait for their answer", mcp_server.INSTRUCTIONS)
 
+    def test_study_and_tutor_prompts_stay_under_the_tool_result_limit(self):
+        long = "Folieninhalt " * 4000
+        stored = self.store.knowledge()
+        for o in stored.objectives.values():
+            o["statement"] = (o.get("statement") or "") + " " + long[:3000]
+        self.store._save(stored)
+        for tool, args in (("study", {"mode": "learn"}), ("weak_spot_round", {"kind": "session"}), ("weak_spot_round", {"kind": "questions"})):
+            text, error = self.call(tool, subject=self.name, **args)
+            self.assertFalse(error, text)
+            self.assertLessEqual(len(text), mcp_server.STUDY_CHARS, tool)
+        session, _ = self.call("weak_spot_round", subject=self.name, kind="session")
+        self.assertNotIn("Question ids already seen", session)
+
     def test_calling_again_continues_todays_session(self):
         self.call("study", subject=self.name, mode="learn")
         self.call("log_answer", subject=self.name, objective="L01-o003", question="4 Ps?", answer="Product, Price, Place, Promotion", score=1.0)

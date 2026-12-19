@@ -1071,16 +1071,23 @@ def objective_sources(view: SubjectView, knowledge, targets: list[dict], room: i
     return title + "".join(chunks) + tail
 
 
-def _tutor_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None, task: str, kinds: tuple[str, ...]) -> str:
+def _tutor_prompt(
+    view: SubjectView, knowledge, events: list[dict], now: datetime | None, task: str, kinds: tuple[str, ...],
+    max_chars: int | None = None, seen_ids: bool = True,
+) -> str:
+    """``max_chars`` caps the whole prompt (over MCP a big tool result lands in a file Claude must
+    grep); the progress brief and the chats then get a fixed share, the sources the rest."""
     knowledge = _outgoing(view, knowledge)
     now = now or datetime.now()
     cards = practice.replay(knowledge, events, _exam_date(view))
-    brief = practice.progress_brief(knowledge, events, cards, now, view.exam)
+    brief_chars, chats_chars = (practice.MAX_BRIEF_CHARS, TUTOR_CHATS_CHARS) if max_chars is None else (int(max_chars * 0.36), int(max_chars * 0.08))
+    brief = practice.progress_brief(knowledge, events, cards, now, view.exam, max_chars=brief_chars, seen_ids=seen_ids)
     head = _replace_all(TUTOR_HEAD, {"subject": view.name, "exam_sentence": _exam_sentence(view, now)})
     ending = head + "\n" + _replace_all(task, {"stamp": f"{now:%m%d%H%M}", "catalogue": _catalogue(kinds)})
-    chats = tutor.render_chats(view.subject, TUTOR_CHATS_CHARS)
+    chats = tutor.render_chats(view.subject, chats_chars)
     wrapper = len(_as_documents([("My progress", ""), ("Sources", ""), ("Chats", "")]))
-    room = TUTOR_TOKENS * 4 - len(ending) - len(brief) - len(chats) - wrapper - 200
+    total = TUTOR_TOKENS * 4 if max_chars is None else max_chars
+    room = total - len(ending) - len(brief) - len(chats) - wrapper - 200
     sources = _weak_sources(view, knowledge, cards, now, room)
     documents = [("My progress", brief), ("Sources of my weakest objectives", sources)]
     if chats:
@@ -1088,11 +1095,12 @@ def _tutor_prompt(view: SubjectView, knowledge, events: list[dict], now: datetim
     return f"{_as_documents(documents)}\n\n{ending}"
 
 
-def tutor_questions_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None) -> str:
+def tutor_questions_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None, max_chars: int | None = None) -> str:
     """Self-contained for a new chat: new questions for weak spots, grades for free answers, diagnoses."""
-    return _tutor_prompt(view, knowledge, events, now, TUTOR_QUESTIONS_TASK, ("head", "objective", "q", "grade", "tutor_note", "end"))
+    return _tutor_prompt(view, knowledge, events, now, TUTOR_QUESTIONS_TASK, ("head", "objective", "q", "grade", "tutor_note", "end"), max_chars)
 
 
-def tutor_session_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None) -> str:
-    """Self-contained for a new chat: a live Socratic round whose results come back as records."""
-    return _tutor_prompt(view, knowledge, events, now, TUTOR_SESSION_TASK, ("head", "attempt", "q", "tutor_note", "end"))
+def tutor_session_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None, max_chars: int | None = None) -> str:
+    """Self-contained for a new chat: a live Socratic round whose results come back as records.
+    Capped (over MCP), it leaves out the ids already seen: a live round writes no stored stems."""
+    return _tutor_prompt(view, knowledge, events, now, TUTOR_SESSION_TASK, ("head", "attempt", "q", "tutor_note", "end"), max_chars, seen_ids=max_chars is None)

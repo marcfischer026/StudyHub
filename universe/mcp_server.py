@@ -28,6 +28,7 @@ from typing import Callable
 
 PROTOCOL = "2025-06-18"
 CHUNK = 100_000  # characters per read_material call; a tool result much bigger gets cut by clients
+STUDY_CHARS = 25_000  # a study or tutor prompt: bigger, the client writes it to a file Claude has to grep
 PAGES_PER_CALL = 5  # pages per pages_to_convert call
 MAX_PAGES_PER_CALL = 10
 IMAGE_DPI = 100  # a 16:9 slide at about 1000x560: roughly 750 tokens, and still sharp enough for formulas
@@ -253,7 +254,8 @@ def weak_spot_round(subject: str, kind: str = "questions") -> str:
     build = {"questions": claude_export.tutor_questions_prompt, "session": claude_export.tutor_session_prompt}.get(kind)
     if build is None:
         raise ToolError('kind is "questions" or "session".')
-    return build(_load(target), knowledge, store.events()) + TUTOR_NOTE.format(subject=target.name)
+    note = TUTOR_NOTE.format(subject=target.name)
+    return build(_load(target), knowledge, store.events(), max_chars=STUDY_CHARS - len(note)) + note
 
 
 def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
@@ -266,7 +268,7 @@ def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
     if not store.knowledge().objectives:
         raise ToolError("This subject has no objectives yet: do a start_round first.")
     try:
-        return study_modes.start(target, _load(target), store, mode, minutes)
+        return study_modes.start(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 

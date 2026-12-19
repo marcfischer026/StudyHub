@@ -234,9 +234,10 @@ def _wrong_lines(knowledge, events: list[dict], ids: set[str]) -> dict[str, list
 # --- what the MCP tools do -----------------------------------------------------------
 
 SOURCE_CHARS = 60_000  # about 15,000 tokens of slides and transcript for the checklist
+MORE_SOURCES = "(Their sources come when you call study again with the same mode, once the objectives above are done.)\n"
 
 
-def start(subject, view, store, mode: str, minutes: int | None = None, now: datetime | None = None) -> str:
+def start(subject, view, store, mode: str, minutes: int | None = None, now: datetime | None = None, max_chars: int | None = None) -> str:
     """The prompt for a session in ``mode`` ("auto" picks one). An unfinished session of the same
     mode from today goes on where it stopped instead of starting over."""
     from . import claude_export
@@ -276,17 +277,22 @@ def start(subject, view, store, mode: str, minutes: int | None = None, now: date
         if card and card.memory:
             extra.setdefault(i, []).insert(0, f"My record: recall {practice.recall_of(card, now):.0%}, {card.attempts} answers, {card.correct} right, {card.lapses:g} wrong.")
     outgoing = claude_export._outgoing(view, knowledge)
-    sources = claude_export.objective_sources(view, outgoing, [t for t in targets], SOURCE_CHARS, "# The checklist with its sources\n\n", extra)
     head = HEAD.format(subject=view.name, exam=claude_export._exam_sentence(view, now), name=spec.name, purpose=spec.purpose, minutes=minutes)
     checklist_lines = "\n".join(f"{n}. {item['id']}: {item['statement']}" for n, item in enumerate(session["items"], start=1) if not item.get("done"))
     note = f"\nPicked automatically because {reason}." if reason else ""
     if resumed:
         note += f"\nThis continues today's session: {status_line(session)}"
-    return (
-        f"{head}{note}\n\n<documents>\n{sources}</documents>\n\n<checklist>\n{checklist_lines}\n</checklist>\n\n"
+    before = f"{head}{note}\n\n<documents>\n"
+    after = (
+        f"</documents>\n\n<checklist>\n{checklist_lines}\n</checklist>\n\n"
         f"<task>\n{spec.task}\n</task>\n\n{COMMON_RULES.format(subject=view.name)}\n\n"
         f"Start now with a one-line overview for the student (mode, how many objectives, about how long), then the first objective."
     )
+    room = SOURCE_CHARS if max_chars is None else max(2_000, min(SOURCE_CHARS, max_chars - len(before) - len(after) - len(MORE_SOURCES)))
+    sources = claude_export.objective_sources(view, outgoing, [t for t in targets], room, "# The checklist with its sources\n\n", extra)
+    if "left out to keep this short" in sources:
+        sources += MORE_SOURCES
+    return before + sources + after
 
 
 def log(

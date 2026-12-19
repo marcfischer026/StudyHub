@@ -850,7 +850,8 @@ def _section(title: str, lines: list[str], budget: int, intro: str = "") -> tupl
     return text + "\n", budget - len(text) - 1
 
 
-def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exam: dict) -> str:
+def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exam: dict, max_chars: int = MAX_BRIEF_CHARS, seen_ids: bool = True) -> str:
+    """``seen_ids`` False leaves out the ids already asked: a live session writes no stems."""
     """Markdown for Claude, under about 8,000 tokens: what the student gets wrong, in their own
     words. Long tails are cut per section, and each section says how much."""
     exam = exam or {}
@@ -873,7 +874,7 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
         mock = state.last_mock
         head.append(f"Last unseen mock ({mock.at:%Y-%m-%d}): {mock.score:.0%} on {mock.n} questions, 95% interval {mock.low:.0%} to {mock.high:.0%}.")
     text = "\n".join(head) + "\n\n"
-    room, spare = MAX_BRIEF_CHARS - len(text), 0
+    room, spare = max_chars - len(text), 0
 
     topics = []
     for p in topic_progress(knowledge, cards, events, now, exam_date):
@@ -904,7 +905,7 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
             flags[key] = question["flagged"] if isinstance(question["flagged"], str) else flags.get(key, "")
     flag_lines = [f"- {key}: {_short(reason, 200) or 'no reason given'} | {_short(questions.get(key, {}).get('stem'), 160)}" for key, reason in sorted(flags.items())]
 
-    seen_ids = sorted({key for card in cards.values() for key in card.seen})
+    seen_list = sorted({key for card in cards.values() for key in card.seen})
 
     for title, lines, share, intro in (
         ("Topics", topics, 0.14, ""),
@@ -918,15 +919,15 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
     ):
         part, spare = _section(title, lines, int(room * share) + spare, intro)
         text += part
-    if seen_ids:
-        room = MAX_BRIEF_CHARS - len(text) - 120
+    if seen_ids and seen_list:
+        room = max_chars - len(text) - 120
         line, kept = "", 0
-        for key in seen_ids:
+        for key in seen_list:
             if len(line) + len(key) + 2 > room:
                 break
             line += (", " if line else "") + key
             kept += 1
         text += f"## Question ids already seen\nNever reuse these stems.\n{line}\n"
-        if kept < len(seen_ids):
-            text += f"({len(seen_ids) - kept} more ids left out to keep this short.)\n"
+        if kept < len(seen_list):
+            text += f"({len(seen_list) - kept} more ids left out to keep this short.)\n"
     return text
