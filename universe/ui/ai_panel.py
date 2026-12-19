@@ -10,8 +10,9 @@ It binds to the subject, not to a lecture: everything here works with no lecture
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QFileSystemWatcher, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -41,6 +42,10 @@ from .tutor_panel import TutorPanel
 ROLE = Qt.ItemDataRole.UserRole
 DOCUMENT_SOURCES = ("slides", "exams", "exercises")  # a hit's source is the folder of its PDF
 
+
+
+WATCHED_FILES = ("events.jsonl", "knowledge.json")
+EXTERNAL_SETTLE_MS = 600  # a reply writes several times; refresh once it is quiet
 
 class AIPanel(QWidget):
     searchRequested = Signal(str, bool)  # query, this lecture only
@@ -161,9 +166,36 @@ class AIPanel(QWidget):
 
     # --- binding ------------------------------------------------------------
 
+    def _watch(self, subject: Subject | None) -> None:
+        """Claude saves over MCP from another process: follow the subject's study files, so new
+        answers and objectives show without closing and reopening the subject."""
+        if not hasattr(self, "_watcher"):
+            self._watcher = QFileSystemWatcher(self)
+            self._settle = QTimer(self, singleShot=True, interval=EXTERNAL_SETTLE_MS)
+            self._settle.timeout.connect(self._on_external_change)
+            self._watcher.fileChanged.connect(lambda _path: self._settle.start())
+            self._watcher.directoryChanged.connect(lambda _path: self._settle.start())
+        old = self._watcher.files() + self._watcher.directories()
+        if old:
+            self._watcher.removePaths(old)
+        if subject is None:
+            return
+        folder = Path(subject.study_dir)
+        paths = [str(folder)] if folder.is_dir() else []
+        paths += [str(folder / name) for name in WATCHED_FILES if (folder / name).exists()]
+        if paths:
+            self._watcher.addPaths(paths)
+
+    def _on_external_change(self) -> None:
+        if self.subject is None:
+            return
+        self._watch(self.subject)  # a file replaced on save drops out of the watcher: add it again
+        self.refresh()
+
     def set_scope(self, subject: Subject | None, lecture: Lecture | None) -> None:
         if (subject.path if subject else None) != (self.subject.path if self.subject else None):
             self.results.clear()
+            self._watch(subject)
         self.subject, self.lecture = subject, lecture
         self.tabs.setEnabled(subject is not None)
         self.tab_bar.setEnabled(subject is not None)

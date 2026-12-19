@@ -145,6 +145,20 @@ class ClaudeTabTests(Base):
         wait_for(panel.claude)
         self.assertTrue(panel.claude.result.attach)
 
+    def test_answers_saved_by_another_process_show_without_reopening(self):
+        panel = AIPanel(self.professors)
+        self.addCleanup(panel.deleteLater)
+        panel.set_scope(self.subject, None)
+        self.store.append_event("attempt", q="", o="x", answer="y", score=1.0)  # as if over MCP
+        with mock.patch.object(panel, "refresh") as refresh:
+            deadline = time.monotonic() + 5
+            while not refresh.called and time.monotonic() < deadline:
+                QApplication.processEvents()
+                time.sleep(0.02)
+        self.assertTrue(refresh.called, "the study folder is watched")
+        panel.set_scope(None, None)
+        self.assertEqual(panel._watcher.files() + panel._watcher.directories(), [])
+
     def test_no_subject_disables_the_tabs(self):
         panel = AIPanel(self.professors)
         self.addCleanup(panel.deleteLater)
