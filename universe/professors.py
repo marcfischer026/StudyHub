@@ -12,7 +12,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import config
+from . import config, recently_deleted
 from .storage import atomic_write_text
 
 
@@ -75,7 +75,11 @@ class ProfessorStore:
         atomic_write_text(self._path(profile.id), json.dumps(asdict(profile), indent=2, ensure_ascii=False))
 
     def delete(self, prof_id: str) -> None:
-        self._path(prof_id).unlink(missing_ok=True)
+        """It stays in Recently Deleted for a while."""
+        path = self._path(prof_id)
+        if path.exists():
+            profile = self.get(prof_id)
+            recently_deleted.delete_professor(path, profile.name if profile else prof_id, config.subjects_dir())
 
     @staticmethod
     def _from_dict(raw: dict) -> ProfessorProfile:

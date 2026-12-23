@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..recently_deleted import KEEP_DAYS
 from ..storage import Lecture, Subject, Workspace
 from . import icons
 from .platform import floating
@@ -415,7 +416,7 @@ class Sidebar(QWidget):
         answer = QMessageBox.question(
             self,
             "Delete",
-            f"Delete the {kind} “{obj.name}”?\nAll recordings, notes and slides in it are removed from disk.",
+            f"Delete the {kind} “{obj.name}”?\nIt stays in File → Recently Deleted for {KEEP_DAYS} days.",
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -425,4 +426,5 @@ class Sidebar(QWidget):
             self.lectureDeleted.emit(obj.subject, obj.name)
         else:
             self.workspace.delete_subject(obj)
+            self.lectureDeleted.emit(obj, "")  # the window must let go of an open lecture in it
         self.refresh()

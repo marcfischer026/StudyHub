@@ -25,6 +25,8 @@ Layout::
 ``"archived": true`` in subject.json or lecture.json puts it in the sidebar's Archive: out of the way and
 out of the to-dos, but nothing is moved or deleted, and an archived lecture still counts for its subject's exports.
 
+``Subjects/.deleted/`` keeps what was deleted, see recently_deleted.py.
+
 Every PDF folder may hold a ``tags.json``: {"file.pdf": ["Past exam", "Important"]}. A file
 without an entry has just the type tag of its folder, so older data needs no migration.
 Tag colours are in ``subject.json`` ("document_tags"). An ``imported.json`` next to it keeps each
@@ -658,7 +660,10 @@ class Subject:
         return moved
 
     def delete_lecture(self, lecture: Lecture) -> None:
-        shutil.rmtree(lecture.path)
+        """It stays in Recently Deleted for a while."""
+        from . import recently_deleted
+
+        recently_deleted.delete_lecture(lecture)
 
 
 class Workspace:
@@ -701,4 +706,7 @@ class Workspace:
         return moved
 
     def delete_subject(self, subject: Subject) -> None:
-        shutil.rmtree(subject.path)
+        """It stays in Recently Deleted for a while."""
+        from . import recently_deleted
+
+        recently_deleted.delete_subject(subject)

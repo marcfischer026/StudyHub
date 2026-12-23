@@ -13,7 +13,7 @@ import warnings
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QFile, QRectF, Qt, QTimer
+from PySide6.QtCore import QByteArray, QEvent, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import __version__
+from .. import __version__, recently_deleted
 from shiboken6 import isValid
 
 from ..config import Settings
@@ -53,6 +53,7 @@ from .platform import floating
 from .platform import toolbar as native_toolbar
 from .professor_dialog import AssignProfessorDialog, ProfessorManager
 from .progress_panel import ExamDialog
+from .recently_deleted_dialog import RecentlyDeletedDialog, move_to_trash
 from .settings_dialog import SettingsDialog
 from .work_overview import WorkOverview
 from .sidebar import Sidebar
@@ -63,6 +64,7 @@ from .workbench import MODES, Workbench
 from .workers import Worker
 
 DRAG_EVENTS = (QEvent.Type.DragEnter, QEvent.Type.DragMove, QEvent.Type.Drop)
+RESTORE_HINT = "File → Recently Deleted brings it back."
 CATCH_UP_AFTER_START_MS = 4000  # the window is up and the last lecture open before the folders are searched
 UPDATE_AFTER_START_MS = 8000  # stable only: look for a released update once the app is up
 CATCH_UP_EVERY_MS = 10 * 60 * 1000
@@ -497,6 +499,7 @@ class MainWindow(QMainWindow):
         add(file_menu, "Import Document (PDF)…", self._import_pdf, "Ctrl+Shift+I")
         add(file_menu, "Import Audio…", self.recordings._import)
         file_menu.addSeparator()
+        add(file_menu, "Recently Deleted…", self.show_recently_deleted)
         add(file_menu, "Reveal in Finder", self._reveal)
         add(file_menu, "Settings…", self._open_settings, QKeySequence.StandardKey.Preferences)
         add(file_menu, "Quit", self.close, QKeySequence.StandardKey.Quit)
@@ -656,7 +659,7 @@ class MainWindow(QMainWindow):
         self.transcript.classifyRequested.connect(self.classify)
         self.transcript.status.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.documents.pdfImported.connect(self._on_pdf_imported)
-        self.documents.documentDeleted.connect(self._on_document_deleted)
+        self.documents.documentsDeleted.connect(self._on_documents_deleted)
         self.documents.viewer.pageChanged.connect(self._on_page_turned)
 
         self.ai.searchRequested.connect(self.search)
@@ -867,44 +870,33 @@ class MainWindow(QMainWindow):
         return lecture
 
     def delete_recordings(self, paths: list[Path]) -> None:
-        """Move recordings and their transcripts to the macOS Trash, after asking."""
+        """Delete recordings with their transcripts. No question: they stay in Recently Deleted for a while."""
         lecture = self.lecture
         if lecture is None or not paths:
             return
         if self.audio.recording and self.audio.recorder.path in paths:
             QMessageBox.information(self, "Delete recording", "Stop the recording before deleting it.")
             return
-        names = "\n".join(f"• {p.stem}" for p in paths)
-        transcribed = sum((lecture.dir("transcripts") / f"{p.stem}.json").exists() for p in paths)
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("Delete recording")
-        box.setText(f"Move {'this recording' if len(paths) == 1 else f'{len(paths)} recordings'} to the Trash?")
-        box.setInformativeText(
-            names
-            + ("\n\nTheir transcripts and sorting labels go with them." if transcribed else "")
-            + "\nYou can restore them from the Trash in Finder."
-        )
-        delete_btn = box.addButton("Move to Trash", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton(QMessageBox.StandardButton.Cancel)
-        box.exec()
-        if box.clickedButton() is not delete_btn:
-            return
-
         for path in paths:
             job = self.jobs.find(("transcribe", str(path)))
             if job is not None:
                 self.jobs.cancel(job)
         if self.audio.current in paths:
             self.audio.release()
-        failed = [f.name for p in paths for f in lecture.audio_bundle(p) if not QFile.moveToTrash(str(f))]
+        failed = []
+        for path in paths:
+            try:
+                recently_deleted.delete_recording(lecture, path)
+            except OSError as exc:
+                failed.append(f"{path.name}: {exc.strerror or exc}")
         if failed:
-            QMessageBox.warning(self, "Delete recording", "Could not move to the Trash:\n" + "\n".join(failed))
+            QMessageBox.warning(self, "Delete recording", "Could not delete:\n" + "\n".join(failed))
         self.audio.filesChanged.emit()
+        self.recordings.list.clearSelection()  # a second ⌫ must not take the next recording along
         self.transcript.refresh()
         self.schedule_index(lecture)
         moved = sum(not p.exists() for p in paths)
-        self.statusBar().showMessage(f"Moved {moved} recording{'s' * (moved != 1)} to the Trash.", 6000)
+        self.statusBar().showMessage(f"Deleted {moved} recording{'s' * (moved != 1)}. {RESTORE_HINT}", 6000)
 
     def move_recordings(self, paths: list[Path], target: Lecture) -> None:
         """Move recordings (with transcripts and labels) to another lecture, e.g. one
@@ -1244,6 +1236,7 @@ class MainWindow(QMainWindow):
         self._catch_up_timer.start()
         QTimer.singleShot(CATCH_UP_AFTER_START_MS, self.catch_up)
         QTimer.singleShot(UPDATE_AFTER_START_MS, self.check_for_updates)
+        QTimer.singleShot(CATCH_UP_AFTER_START_MS, lambda: recently_deleted.discard_expired(self.workspace.root, move_to_trash))
 
     def catch_up(self, manual: bool = False) -> None:
         """Queue every recording without a transcript and every transcript the local AI has
@@ -1487,14 +1480,38 @@ class MainWindow(QMainWindow):
             self._run_index(lambda: SubjectIndex(subject, self._embedder()).index_documents())
         self.ai.refresh()
 
-    def _on_document_deleted(self, doc: Document) -> None:
-        subject = self.subject
-        if doc.lecture and self.lecture is not None:
-            self.schedule_index(self.lecture)  # search must not find it any more
-        elif subject is not None:
+    def _on_documents_deleted(self, docs: list[Document]) -> None:
+        subject = self.subject  # search must not find them any more
+        if self.lecture is not None and any(doc.lecture for doc in docs):
+            self.schedule_index(self.lecture)
+        if subject is not None and any(not doc.lecture for doc in docs):
             self._run_index(lambda: SubjectIndex(subject, self._embedder()).index_documents())
         self.ai.refresh()
-        self.statusBar().showMessage(f"Moved “{doc.path.name}” to the Trash.", 6000)
+        what = f"“{docs[0].path.name}”" if len(docs) == 1 else f"{len(docs)} documents"
+        self.statusBar().showMessage(f"Deleted {what}. {RESTORE_HINT}", 6000)
+
+    def show_recently_deleted(self) -> None:
+        recently_deleted.discard_expired(self.workspace.root, move_to_trash)
+        dialog = RecentlyDeletedDialog(self.workspace, self)
+        dialog.restored.connect(self._on_restored)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _on_restored(self, restored: list) -> None:
+        """Show what came back, and let search find it again."""
+        for entry, owner in restored:
+            if isinstance(owner, Lecture):
+                self.schedule_index(owner)
+            elif entry.kind == recently_deleted.DOCUMENT:
+                self._run_index(lambda subject=owner: SubjectIndex(subject, self._embedder()).index_documents())
+        self.sidebar.refresh(select=self.lecture or self.subject)
+        self.documents.refresh()
+        self.audio.filesChanged.emit()
+        self.transcript.refresh()
+        self.ai.refresh()
+        self._refresh_welcome()
+        what = f"“{restored[0][0].name}”" if len(restored) == 1 else f"{len(restored)} items"
+        self.statusBar().showMessage(f"Restored {what}.", 6000)
 
     def _reindex_subject(self) -> None:
         subject = self.subject

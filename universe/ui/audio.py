@@ -737,13 +737,14 @@ class RecordingsPanel(QWidget):
         self.list.customContextMenuRequested.connect(self._context_menu)
         for key in (QKeySequence.StandardKey.Delete, QKeySequence(Qt.Key.Key_Backspace)):
             shortcut = QShortcut(key, self.list, context=Qt.ShortcutContext.WidgetShortcut)
+            shortcut.setAutoRepeat(False)
             shortcut.activated.connect(self._delete)
 
         import_btn = QPushButton("Import…")
         import_btn.setToolTip("Import audio files — or drop them anywhere in the window")
         import_btn.clicked.connect(self._import)
-        self.delete_btn = QPushButton("Delete…")
-        self.delete_btn.setToolTip("Move the selected recordings and their transcripts to the Trash (⌫)")
+        self.delete_btn = QPushButton("Delete")
+        self.delete_btn.setToolTip("Delete the selected recordings and their transcripts (⌫). File → Recently Deleted brings them back.")
         self.delete_btn.clicked.connect(self._delete)
         self.transcribe_btn = QPushButton("Transcribe")
         self.transcribe_btn.setObjectName("primaryButton")
@@ -859,7 +860,7 @@ class RecordingsPanel(QWidget):
         self._add_move_menu(menu)
         menu.addSeparator()
         count = len(self.list.selectedItems())
-        menu.addAction("Move to Trash…" if count == 1 else f"Move {count} recordings to Trash…", self._delete)
+        menu.addAction("Delete" if count == 1 else f"Delete {count} recordings", self._delete)
         menu.exec(self.list.viewport().mapToGlobal(pos))
 
     def _add_move_menu(self, menu: QMenu) -> None:

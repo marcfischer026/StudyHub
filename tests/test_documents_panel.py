@@ -15,6 +15,7 @@ os.environ.setdefault("UNIVERSE_DATA_DIR", tempfile.mkdtemp())
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import universe  # noqa: E402,F401
+from universe import recently_deleted  # noqa: E402
 from universe.config import Settings  # noqa: E402
 from universe.ui.main_window import MainWindow  # noqa: E402  (before PySide6: lancedb fails to import after it on Python 3.15)
 
@@ -55,46 +56,59 @@ class Fixture(unittest.TestCase):
 
 
 class DeleteTests(Fixture):
-    """Documents, scanned notes among them, can be moved to the Trash."""
+    """Documents, scanned notes among them, can be deleted, and stay in Recently Deleted."""
 
     def setUp(self):
         super().setUp()
         self.panel = DocumentsPanel(lambda kind, hint: None)
         self.addCleanup(self.panel.deleteLater)
         self.panel.set_scope(self.subject, self.lecture)
-        self.trashed = []
 
-        def trash(path):
-            self.trashed.append(path)
-            Path(path).unlink()
-            return True
+    def deleted_names(self):
+        return sorted(e.name for e in recently_deleted.entries(self.subject.path.parent))
 
-        patcher = mock.patch("universe.ui.documents_panel.QFile.moveToTrash", side_effect=trash)
-        self.trash = patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_delete_moves_the_selected_document_to_the_trash_and_forgets_its_tags(self):
+    def test_delete_keeps_the_document_for_later_and_forgets_its_tags(self):
         self.by_name("VL1.pdf").set_tags(["Handwritten notes"])
         deleted = []
-        self.panel.documentDeleted.connect(deleted.append)
+        self.panel.documentsDeleted.connect(deleted.extend)
         self.panel.refresh(select=self.slides)
-        with mock.patch.object(self.panel, "_confirm_delete", return_value=True):
-            self.panel.delete_btn.click()
-        self.assertEqual(self.trashed, [str(self.slides)])
+        self.panel.delete_btn.click()
+        self.assertEqual(self.deleted_names(), ["VL1.pdf"])
         self.assertEqual([d.path for d in deleted], [self.slides])
         self.assertNotIn(self.slides, [d.path for d in self.panel.documents])
         self.assertNotEqual(self.panel.viewer.path, self.slides)
         make_pdf(self.slides)
         self.assertEqual(self.by_name("VL1.pdf").tags, ["Slides"], "a new file of that name starts fresh")
 
-    def test_nothing_happens_without_a_yes_or_when_the_trash_refuses(self):
+    def click(self, name, modifier=Qt.KeyboardModifier.NoModifier):
+        items = [self.panel.list.item(i) for i in range(self.panel.list.count())]
+        item = next(i for i in items if i.data(Qt.ItemDataRole.UserRole).path.name == name)
+        self.panel.list.scrollToItem(item)
+        QTest.mouseClick(self.panel.list.viewport(), Qt.MouseButton.LeftButton, modifier, self.panel.list.visualItemRect(item).center())
+
+    def test_command_click_selects_several_and_one_delete_takes_them_all(self):
+        self.panel.resize(500, 900)
+        self.panel.show()
+        deleted = []
+        self.panel.documentsDeleted.connect(deleted.append)
+        self.click("VL1.pdf")
+        self.click("Blatt 1.pdf", Qt.KeyboardModifier.ControlModifier)
+        self.panel.delete_btn.click()
+        self.assertEqual(self.deleted_names(), ["Blatt 1.pdf", "VL1.pdf"])
+        self.assertEqual([len(docs) for docs in deleted], [2], "reported once, together")
+        self.assertEqual([d.path for d in self.panel.documents], [self.exam])
+
+    def test_a_second_press_does_not_take_the_next_document(self):
         self.panel.refresh(select=self.slides)
-        with mock.patch.object(self.panel, "_confirm_delete", return_value=False):
-            self.panel.delete_document()
-        self.assertEqual(self.trashed, [])
-        self.trash.side_effect = lambda path: False
-        with mock.patch.object(self.panel, "_confirm_delete", return_value=True), mock.patch("universe.ui.documents_panel.QMessageBox.warning") as warning:
-            self.panel.delete_document()
+        self.panel.delete_documents()
+        self.panel.delete_documents()
+        self.assertEqual(self.deleted_names(), ["VL1.pdf"])
+        self.assertFalse(self.panel.delete_btn.isEnabled())
+
+    def test_a_document_that_cannot_be_deleted_stays_open(self):
+        self.panel.refresh(select=self.slides)
+        with mock.patch.object(Path, "rename", side_effect=OSError("no")), mock.patch("universe.ui.documents_panel.QMessageBox.warning") as warning:
+            self.panel.delete_documents()
         warning.assert_called_once()
         self.assertTrue(self.slides.exists())
         self.assertEqual(self.panel.viewer.path, self.slides, "still open")
