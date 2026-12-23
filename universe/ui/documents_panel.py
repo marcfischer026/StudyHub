@@ -11,8 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QPixmap
+from PySide6.QtCore import QFile, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -168,6 +168,7 @@ class NewTagDialog(QDialog):
 
 class DocumentsPanel(QWidget):
     pdfImported = Signal(object)  # Path
+    documentDeleted = Signal(object)  # Document, already in the Trash
 
     def __init__(self, ensure_folder: Callable[[str, str], Path | None], parent=None):
         """``ensure_folder(kind, name_hint)`` returns the folder imports of that kind go
@@ -191,6 +192,12 @@ class DocumentsPanel(QWidget):
         self.tags_btn.setToolTip("Add or remove tags on the selected document (or right-click it)")
         self.tags_btn.clicked.connect(lambda: self._show_tag_menu(self.current_document(), self.tags_btn.mapToGlobal(self.tags_btn.rect().bottomLeft())))
 
+        self.delete_btn = QToolButton(text="Delete…", objectName="sidebarAction")
+        self.delete_btn.setIcon(icons.icon("trash-2"))
+        self.delete_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.delete_btn.setToolTip("Move the selected document to the Trash (⌫ in the list, or right-click it)")
+        self.delete_btn.clicked.connect(lambda: self.delete_document())
+
         self.filter_bar = QWidget()
         self.filter_layout = _FlowLayout(self.filter_bar)
         policy = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
@@ -206,10 +213,14 @@ class DocumentsPanel(QWidget):
         self.list.customContextMenuRequested.connect(self._list_menu)
         self.list.currentItemChanged.connect(self._open_current)
         self.list.itemDoubleClicked.connect(self._ask_again)
+        for key in (QKeySequence.StandardKey.Delete, QKeySequence(Qt.Key.Key_Backspace)):
+            shortcut = QShortcut(key, self.list, context=Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(lambda: self.delete_document())
 
         top = QHBoxLayout()
         top.addWidget(self.filter_bar, 1)
         top.addWidget(self.tags_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        top.addWidget(self.delete_btn, alignment=Qt.AlignmentFlag.AlignTop)
         top.addWidget(import_btn, alignment=Qt.AlignmentFlag.AlignTop)
         split = self.split = QSplitter(Qt.Orientation.Vertical)
         self._listed = -1  # rows the list was last sized for
@@ -269,6 +280,7 @@ class DocumentsPanel(QWidget):
             self._listed = self.list.count()
             self.split.setSizes([min(self.list.maximumHeight(), LIST_ROOM), 10_000])
         self.tags_btn.setEnabled(bool(shown))
+        self.delete_btn.setEnabled(bool(shown))
         self._open_current()
 
     def _open_current(self) -> None:
@@ -438,7 +450,43 @@ class DocumentsPanel(QWidget):
         item = self.list.itemAt(pos)
         if item is not None:
             self.list.setCurrentItem(item)
-            self._show_tag_menu(item.data(Qt.ItemDataRole.UserRole), self.list.viewport().mapToGlobal(pos))
+            doc = item.data(Qt.ItemDataRole.UserRole)
+            menu = self._tag_menu(doc)
+            menu.addSeparator()
+            menu.addAction(icons.icon("trash-2"), "Move to Trash…", lambda: self.delete_document(doc))
+            menu.exec(self.list.viewport().mapToGlobal(pos))
+            menu.deleteLater()
+
+    # --- delete -------------------------------------------------------------
+
+    def _confirm_delete(self, doc: Document) -> bool:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Delete document")
+        box.setText(f"Move “{doc.path.name}” to the Trash?")
+        whole = "" if doc.lecture else f"It belongs to all of {self.subject.name}, not just this lecture.\n"
+        box.setInformativeText(whole + "You can restore it from the Trash in Finder.")
+        delete_btn = box.addButton("Move to Trash", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return box.clickedButton() is delete_btn
+
+    def delete_document(self, doc: Document | None = None) -> None:
+        """Move ``doc`` (default: the selected one) to the macOS Trash, after asking."""
+        item = self.list.currentItem()
+        doc = doc or (item.data(Qt.ItemDataRole.UserRole) if item else None)
+        if doc is None or not self._confirm_delete(doc):
+            return
+        if self.viewer.path == doc.path:
+            self.viewer.open_file(None)  # finishes an open edit and lets go of the file
+        if not QFile.moveToTrash(str(doc.path)):
+            QMessageBox.warning(self, "Delete document", f"Could not move {doc.path.name} to the Trash.")
+            self.refresh(select=doc.path)
+            return
+        doc.forget()
+        self.declined.discard(doc.path)
+        self.refresh()
+        self.documentDeleted.emit(doc)
 
     # --- import -------------------------------------------------------------
 

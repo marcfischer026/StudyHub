@@ -42,7 +42,7 @@ from ..professors import ProfessorStore
 from ..services import backlog, local_conversion, local_llm, moodle_ical, pdf_conversion, relevance, transcriber, updater
 from ..services.subject_model import load_subject, locate
 from ..services.vector_index import SubjectIndex, get_embedder
-from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Lecture, Subject, Workspace, clock_time
+from ..storage import AUDIO_SUFFIXES, DOC_TYPES, Document, Lecture, Subject, Workspace, clock_time
 from . import icons, style, workers
 from .ai_panel import AIPanel, hit_target
 from .audio import AudioController, PlayerBar, RecordControls, RecordingsPanel, playback_pool
@@ -272,6 +272,13 @@ class MainWindow(QMainWindow):
         self.stamp_action = QAction("Timestamp", self)
         self.stamp_action.setToolTip("Insert [▶ HH:MM:SS] at the current recording/playback time (⌘T)")
         self.stamp_action.triggered.connect(self.notes.insert_timestamp)
+        self.scan_action = QAction("Scan Notes with iPhone", self)
+        self.scan_action.setToolTip("Open the scanner on your iPhone; the pages are filed with this lecture (⇧⌘S)")
+        self.scan_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.scan_action.triggered.connect(self._scan_notes)
+        self._phone_scan = None  # the iphone_scan.Scan under way
+        self._phone_scan_timer = QTimer(self, interval=300, timeout=self._poll_phone_scan)
+
         self.export_action = QAction("Export for Claude", self)
         self.export_action.setToolTip("Write this subject as .md files for Claude, with the prompt on the clipboard (⌘E)")
         self.export_action.triggered.connect(self._export_for_claude)
@@ -499,7 +506,8 @@ class MainWindow(QMainWindow):
         notes_menu.addAction(self.stamp_action)
         add(notes_menu, "Save Notes", self.notes.save, QKeySequence.StandardKey.Save)
         notes_menu.addSeparator()
-        add(notes_menu, "Scan Handwritten Notes (iPhone)…", self._scan_notes)
+        notes_menu.addAction(self.scan_action)
+        add(notes_menu, "Choose iPhone for Scans…", self._choose_scan_iphone)
         add(notes_menu, "Upload Notes from Phone (QR Code)…", self._phone_upload)
 
         audio_menu = bar.addMenu("&Audio")
@@ -648,6 +656,7 @@ class MainWindow(QMainWindow):
         self.transcript.classifyRequested.connect(self.classify)
         self.transcript.status.connect(lambda text: self.statusBar().showMessage(text, 8000))
         self.documents.pdfImported.connect(self._on_pdf_imported)
+        self.documents.documentDeleted.connect(self._on_document_deleted)
         self.documents.viewer.pageChanged.connect(self._on_page_turned)
 
         self.ai.searchRequested.connect(self.search)
@@ -1478,6 +1487,15 @@ class MainWindow(QMainWindow):
             self._run_index(lambda: SubjectIndex(subject, self._embedder()).index_documents())
         self.ai.refresh()
 
+    def _on_document_deleted(self, doc: Document) -> None:
+        subject = self.subject
+        if doc.lecture and self.lecture is not None:
+            self.schedule_index(self.lecture)  # search must not find it any more
+        elif subject is not None:
+            self._run_index(lambda: SubjectIndex(subject, self._embedder()).index_documents())
+        self.ai.refresh()
+        self.statusBar().showMessage(f"Moved “{doc.path.name}” to the Trash.", 6000)
+
     def _reindex_subject(self) -> None:
         subject = self.subject
         if subject is not None:
@@ -1598,31 +1616,102 @@ class MainWindow(QMainWindow):
         self.ai.refresh()
         self._refresh_welcome()
 
-    def _scan_notes(self) -> None:
-        """H1, way 1: Continuity Camera through the Finder; scans land in the subject's inbox and are
-        filed as "Handwritten notes" with the open lecture (or the one that ran last)."""
-        from ..services import note_scans
+    def _scan_iphone_name(self, choose: bool = False) -> str:
+        """The iPhone to scan with: the remembered one, the only one, or the one picked now."""
+        from ..services import iphone_scan
 
-        if self.subject is None:
-            QMessageBox.information(self, "Scan Handwritten Notes", "Open a subject first.")
+        names = iphone_scan.devices()
+        saved = self.settings.scan_iphone
+        if not names or (saved in names and not choose):
+            return saved if names else ""
+        if len(names) == 1 and not saved:
+            return names[0]
+        current = names.index(saved) if saved in names else 0
+        away = f"{saved} is out of reach. " if saved and saved not in names else ""  # never switch phones unasked
+        question = away + "Which iPhone scans your notes?"
+        name, ok = QInputDialog.getItem(self, "Scan with iPhone", question, names, current, False)
+        if not ok:
+            return ""
+        self.settings.scan_iphone = name
+        self.settings.save()
+        return name
+
+    def _choose_scan_iphone(self) -> None:
+        from ..services import iphone_scan
+
+        if not iphone_scan.devices():
+            self.statusBar().showMessage("No iPhone found: same Apple account, Wi-Fi and Bluetooth on?", 8000)
+        elif name := self._scan_iphone_name(choose=True):
+            self.statusBar().showMessage(f"Notes are scanned with {name}.", 6000)
+
+    def _scan_notes(self) -> None:
+        """H1, way 1: opens the document scanner on the iPhone; its pages are filed as "Handwritten
+        notes" with the open lecture (or the one that ran last). A second click starts over."""
+        from ..services import iphone_scan, note_scans
+
+        if self._phone_scan is not None:
+            self._end_phone_scan(cancel=True)
+        if not iphone_scan.devices():
+            self._phone_upload()  # no iPhone this Mac can reach: any phone can still send photos
             return
-        folder = note_scans.inbox(self.subject)
-        subprocess.run(["open", str(folder)])
-        target = self.lecture or note_scans.target_lecture(self.subject)
-        where = f"“{target.name}”" if target else "the newest lecture"
-        QMessageBox.information(
-            self, "Scan Handwritten Notes",
-            "The Finder shows the scan inbox. Right-click inside it → “Import from iPhone or iPad” → “Scan Documents”, "
-            f"scan your pages on the iPhone and tap Save. UniVerse files them with {where} as Handwritten notes; "
-            "Claude transcribes them with the next pages_to_convert. Photos dropped in the folder work too.",
+        name = self._scan_iphone_name()
+        if not name:
+            return
+        lecture = self.lecture or (note_scans.target_lecture(self.subject) if self.subject else None) or self.ensure_lecture()
+        if lecture is None:
+            return
+        try:
+            self._phone_scan = iphone_scan.Scan(name)
+        except iphone_scan.ScanError as exc:
+            self.statusBar().showMessage(f"Could not start the scan ({exc}): use the QR code instead.", 8000)
+            self._phone_upload()
+            return
+        self._phone_scan_lecture, self._phone_scan_until = lecture, time.monotonic() + 15 * 60
+        self.statusBar().showMessage(
+            f"Scan on {name}, then tap Save: the pages go to “{lecture.name}”. Nothing opens? Unlock the iPhone and click again."
         )
-        subject, lecture = self.subject, self.lecture
-        timer = getattr(self, "_scan_timer", None)
-        if timer is None:
-            timer = self._scan_timer = QTimer(self, interval=2000)
-            timer.timeout.connect(lambda: self._collect_scans())
-        self._scan_target, self._scan_until = (subject, lecture), time.monotonic() + 15 * 60
-        timer.start()
+        self._phone_scan_timer.start()
+
+    def _end_phone_scan(self, cancel: bool = False) -> None:
+        self._phone_scan_timer.stop()
+        scan, self._phone_scan = self._phone_scan, None
+        if cancel and scan is not None:
+            scan.cancel()
+
+    def _poll_phone_scan(self) -> None:
+        from ..services import iphone_scan, note_scans
+
+        scan, lecture = self._phone_scan, self._phone_scan_lecture
+        state = scan.poll()
+        if state == iphone_scan.WAITING:
+            if time.monotonic() > self._phone_scan_until:
+                self._end_phone_scan(cancel=True)
+                self.statusBar().showMessage("The iPhone sent no scan: click Scan to try again.", 8000)
+            return
+        self._end_phone_scan()
+        if state == iphone_scan.CANCELLED:
+            self.statusBar().showMessage("Scan cancelled.", 4000)
+            return
+        if state == iphone_scan.FAILED:
+            self.statusBar().showMessage(
+                f"The scan failed: {scan.error} Unlock the iPhone and click Scan again, or use Notes → Upload Notes from Phone.", 12000
+            )
+            return
+        try:
+            filed = note_scans.receive(lecture.subject, lecture, scan.files())
+        except Exception as exc:  # a broken scan must not take the app down; the pages stay in the inbox
+            self.statusBar().showMessage(f"Scan could not be filed: {exc}", 12000)
+            return
+        if not filed:
+            self.statusBar().showMessage("The iPhone sent no pages.", 8000)
+            return
+        self.statusBar().showMessage("Filed: " + "; ".join(filed), 8000)
+        if self.lecture is not None and self.lecture.path == lecture.path:
+            newest = max((d.path for d in lecture.documents()), key=lambda p: p.stat().st_ctime)
+            self.documents.active_tags.clear()  # the new scan must show up
+            self.documents.refresh(select=newest)
+        self.schedule_index(lecture)
+        self.ai.refresh()
 
     def _phone_upload(self) -> None:
         """H1, way 2: any phone in the same Wi-Fi, through a web page behind a QR code."""
@@ -1827,6 +1916,7 @@ class MainWindow(QMainWindow):
         self.presence.close()
         self.hide()
         QApplication.processEvents()
+        self._end_phone_scan(cancel=True)  # the scanner on the iPhone closes too
         for timer in (self._moodle_timer, self._catch_up_timer):
             timer.stop()
         for pool in (workers.index_pool, study_pool, poll_pool, playback_pool):

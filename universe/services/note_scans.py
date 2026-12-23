@@ -1,6 +1,7 @@
 """Handwritten notes from the phone (H1, way 1: macOS Continuity Camera, no app of our own).
 
-Each subject has an inbox folder, ``Mitschriften-Eingang``. In the Finder, right-click inside it
+``receive`` files what ``iphone_scan`` brings at once. Without it: each subject has an inbox
+folder, ``Mitschriften-Eingang``. In the Finder, right-click inside it
 → "Import from iPhone or iPad" → "Scan Documents": the iPhone's document scanner straightens the
 pages and the Mac saves one PDF there. Photos (JPEG, PNG, HEIC) dropped in work as well.
 
@@ -71,8 +72,21 @@ def _settled(path: Path, now: float) -> bool:
         return False
 
 
-def collect(subject, lecture=None, now: datetime | None = None) -> list[str]:
-    """Moves settled scans and photos from the inbox to the lecture; returns what was filed where."""
+def receive(subject, lecture, files: list[tuple[str, bytes]], now: datetime | None = None) -> list[str]:
+    """Files pages that arrived complete, (suffix, content), without waiting for them to settle.
+    They go through the inbox: if filing fails, they are still there."""
+    folder, stamp = inbox(subject), (now or datetime.now()).strftime("%H%M%S")
+    paths = []
+    for n, (suffix, data) in enumerate(files, start=1):
+        path = folder / f"iPhone {stamp} {n:02d}{suffix}"
+        path.write_bytes(data)
+        paths.append(path)
+    return collect(subject, lecture, now, complete=paths)
+
+
+def collect(subject, lecture=None, now: datetime | None = None, complete: list[Path] | None = None) -> list[str]:
+    """Moves settled scans and photos from the inbox to the lecture; returns what was filed where.
+    ``complete``: only these files, known to be whole."""
     import time
 
     from ..storage import Document
@@ -82,8 +96,9 @@ def collect(subject, lecture=None, now: datetime | None = None) -> list[str]:
     if not folder.is_dir():
         return []
     clock = time.time()
-    pdfs = sorted(p for p in folder.iterdir() if p.suffix.lower() == ".pdf" and _settled(p, clock))
-    images = sorted(p for p in folder.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES and _settled(p, clock))
+    ready = [p for p in folder.iterdir() if _settled(p, clock)] if complete is None else complete
+    pdfs = sorted(p for p in ready if p.suffix.lower() == ".pdf")
+    images = sorted(p for p in ready if p.suffix.lower() in IMAGE_SUFFIXES)
     if not (pdfs or images):
         return []
     lecture = lecture or target_lecture(subject, now)

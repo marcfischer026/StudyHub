@@ -107,6 +107,7 @@ class Settings:
     whisper_threads: int = 8
     sample_rate: int = 16_000  # whisper.cpp expects 16 kHz mono
     input_device: str = ""  # microphone name; "" = system default
+    scan_iphone: str = ""  # name of the iPhone that scans handwritten notes; "" = the only one, or ask once
     auto_transcribe: bool = True
     battery_pause_below: int = 20  # pause background AI work on battery below this percent; 0 = never
     only_when_charging: bool = False  # run background AI work only while plugged in

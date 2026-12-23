@@ -54,6 +54,115 @@ class Fixture(unittest.TestCase):
         return next(d for d in self.lecture.documents() + self.subject.documents() if d.path.name == name)
 
 
+class DeleteTests(Fixture):
+    """Documents, scanned notes among them, can be moved to the Trash."""
+
+    def setUp(self):
+        super().setUp()
+        self.panel = DocumentsPanel(lambda kind, hint: None)
+        self.addCleanup(self.panel.deleteLater)
+        self.panel.set_scope(self.subject, self.lecture)
+        self.trashed = []
+
+        def trash(path):
+            self.trashed.append(path)
+            Path(path).unlink()
+            return True
+
+        patcher = mock.patch("universe.ui.documents_panel.QFile.moveToTrash", side_effect=trash)
+        self.trash = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_delete_moves_the_selected_document_to_the_trash_and_forgets_its_tags(self):
+        self.by_name("VL1.pdf").set_tags(["Handwritten notes"])
+        deleted = []
+        self.panel.documentDeleted.connect(deleted.append)
+        self.panel.refresh(select=self.slides)
+        with mock.patch.object(self.panel, "_confirm_delete", return_value=True):
+            self.panel.delete_btn.click()
+        self.assertEqual(self.trashed, [str(self.slides)])
+        self.assertEqual([d.path for d in deleted], [self.slides])
+        self.assertNotIn(self.slides, [d.path for d in self.panel.documents])
+        self.assertNotEqual(self.panel.viewer.path, self.slides)
+        make_pdf(self.slides)
+        self.assertEqual(self.by_name("VL1.pdf").tags, ["Slides"], "a new file of that name starts fresh")
+
+    def test_nothing_happens_without_a_yes_or_when_the_trash_refuses(self):
+        self.panel.refresh(select=self.slides)
+        with mock.patch.object(self.panel, "_confirm_delete", return_value=False):
+            self.panel.delete_document()
+        self.assertEqual(self.trashed, [])
+        self.trash.side_effect = lambda path: False
+        with mock.patch.object(self.panel, "_confirm_delete", return_value=True), mock.patch("universe.ui.documents_panel.QMessageBox.warning") as warning:
+            self.panel.delete_document()
+        warning.assert_called_once()
+        self.assertTrue(self.slides.exists())
+        self.assertEqual(self.panel.viewer.path, self.slides, "still open")
+
+
+class PhoneScanTests(Fixture):
+    """One click: the iPhone's scanner opens, and what it sends is filed and shown."""
+
+    def setUp(self):
+        super().setUp()
+        from universe.services import iphone_scan
+
+        self.service = iphone_scan
+        self.window = MainWindow(Settings(auto_transcribe=False))
+        self.addCleanup(self.window.deleteLater)
+        self.window.open_lecture(self.lecture)
+        self.window._run_index = lambda *a, **k: None
+        self.scan = mock.Mock(error="")
+        self.scan.poll.return_value = iphone_scan.WAITING
+        for name, value in (("devices", mock.Mock(return_value=["iPhone"])), ("Scan", mock.Mock(return_value=self.scan))):
+            patcher = mock.patch.object(iphone_scan, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_one_click_files_the_pages_and_shows_them(self):
+        self.window.scan_action.trigger()
+        self.service.Scan.assert_called_once_with("iPhone")
+        self.window._poll_phone_scan()
+        self.assertTrue(self.window._phone_scan_timer.isActive(), "still waiting")
+        self.scan.poll.return_value = self.service.DONE
+        self.scan.files.return_value = [(".pdf", make_pdf(Path(tempfile.mkdtemp()) / "scan.pdf").read_bytes())]
+        self.window._poll_phone_scan()
+        self.assertFalse(self.window._phone_scan_timer.isActive())
+        scans = [d for d in self.lecture.documents() if "Handwritten notes" in d.tags]
+        self.assertEqual(len(scans), 1)
+        self.assertEqual(self.window.documents.viewer.path, scans[0].path)
+
+    def test_a_second_click_starts_over_and_a_cancelled_scan_ends(self):
+        self.window.scan_action.trigger()
+        self.window.scan_action.trigger()
+        self.scan.cancel.assert_called_once()
+        self.scan.poll.return_value = self.service.CANCELLED
+        self.window._poll_phone_scan()
+        self.assertIsNone(self.window._phone_scan)
+
+    def test_without_an_iphone_the_qr_code_opens(self):
+        self.service.devices.return_value = []
+        with mock.patch.object(self.window, "_phone_upload") as upload:
+            self.window.scan_action.trigger()
+        upload.assert_called_once()
+
+    def test_several_iphones_ask_once(self):
+        self.service.devices.return_value = ["Private", "Work"]
+        with mock.patch("universe.ui.main_window.QInputDialog.getItem", return_value=("Private", True)) as ask, mock.patch.object(Settings, "save"):
+            self.window.scan_action.trigger()
+            self.window.scan_action.trigger()
+        ask.assert_called_once()
+        self.service.Scan.assert_called_with("Private")
+
+    def test_another_iphone_is_never_used_unasked(self):
+        self.window.settings.scan_iphone = "Private"
+        self.service.devices.return_value = ["Work"]
+        with mock.patch("universe.ui.main_window.QInputDialog.getItem", return_value=("", False)) as ask:
+            self.window.scan_action.trigger()
+        self.assertIn("Private is out of reach", ask.call_args.args[2])
+        self.service.Scan.assert_not_called()
+
+
 class StorageTests(Fixture):
     def test_existing_files_are_tagged_by_their_folder_and_nothing_is_written(self):
         self.assertEqual(self.by_name("VL1.pdf").tags, ["Slides"])

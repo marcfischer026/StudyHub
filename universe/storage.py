@@ -244,6 +244,14 @@ class Document:
         saved[self.path.name] = list(dict.fromkeys(tags))
         write_json(sidecar, saved)
 
+    def forget(self) -> None:
+        """Drop what is remembered about a deleted file, so a later one of the same name starts fresh."""
+        for name in (TAGS_FILE, IMPORTS_FILE):
+            sidecar = self.path.parent / name
+            saved = read_json(sidecar)
+            if saved.pop(self.path.name, None) is not None:
+                write_json(sidecar, saved)
+
     @property
     def types(self) -> list[str]:
         return [t for t in DOC_TYPES.values() if t in self.tags]
