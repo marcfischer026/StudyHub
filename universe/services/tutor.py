@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Callable
 
 from ..config import Settings
 from ..storage import Subject
-from . import learning_path, local_llm
+from . import learning_path, lecturer_profile, local_llm, profile
 from .learning_path import LearningPath
 
 if TYPE_CHECKING:  # lancedb is heavy, and the export only renders the log
@@ -310,9 +310,48 @@ def _in_course_language(mode: str, topic: str, history: list[Turn], hits: list[H
     return out
 
 
-def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None, language: str = "auto") -> str:
+DENSITY_WORDS = {
+    "minimal": "Explain in the fewest words: one idea, one example.",
+    "low": "Keep explanations short: two or three sentences, then a question.",
+    "high": "Explanations may be thorough when the student asks why.",
+}
+RULES_CHARS = 1_200  # the local context window is small
+
+
+def rules_for(subject: Subject | None) -> str:
+    """The same rules Claude follows (R3), cut to what a small model can keep: the student's profile
+    (language, density, one question at a time) and the lecturer's confirmed rules."""
+    if subject is None:
+        return ""
+    try:
+        values = profile.merged(subject)
+        lecturer = lecturer_profile.confirmed_rules(subject)
+    except (OSError, ValueError):
+        return ""
+    lines = []
+    if (values.get("flow") or {}).get("one_question_per_message", True):
+        lines.append("Ask one question per message, never two.")
+    if density := DENSITY_WORDS.get(str((values.get("input") or {}).get("density"))):
+        lines.append(density)
+    if (values.get("input") or {}).get("presentation") == "tables" or (values.get("input") or {}).get("tables_over_prose"):
+        lines.append("Prefer a small table over prose when comparing things.")
+    if (values.get("terms") or {}).get("require_slide_terms"):
+        lines.append("Use the exact terms of the slides and name them in feedback.")
+    if (values.get("math") or {}).get("formulas") == "latex":
+        lines.append("Write formulas in LaTeX ($...$), no Unicode superscripts.")
+    lines += lecturer
+    if not lines:
+        return ""
+    text = "Rules of this student and lecturer (they override your habits):\n" + "\n".join(f"- {line}" for line in lines)
+    return text[:RULES_CHARS]
+
+
+def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: LearningPath | None = None, language: str = "auto",
+                  rules: str = "") -> str:
     topic_sentence = f' Today\'s topic: "{topic}".' if topic else ""
     parts = [BASE.format(subject=subject, topic_sentence=topic_sentence, precision=PRECISION), STYLE[mode], HINTS, CHOICE_FORMAT + " " + CHOICE_USE[mode]]
+    if rules:
+        parts.append(rules)
     if language in _FORCE_LANGUAGE:
         parts.append(_FORCE_LANGUAGE[language])
     if mode == "zero" and path is not None and path.steps:
@@ -327,6 +366,7 @@ def system_prompt(mode: str, subject: str, topic: str, hits: list[Hit], path: Le
 
 def messages_for(
     mode: str, subject: str, topic: str, history: list[Turn], hits: list[Hit], path: LearningPath | None = None, language: str = "auto",
+    rules: str = "",
 ) -> list[dict]:
     """The system prompt with this turn's passages, then as many recent turns as fit."""
     kept: list[dict] = []
@@ -339,7 +379,7 @@ def messages_for(
     kept.reverse()
     while kept and kept[0]["role"] != "user":  # a conversation starts with the student
         kept.pop(0)
-    return [{"role": "system", "content": system_prompt(mode, subject, topic, hits, path, language)}, *kept]
+    return [{"role": "system", "content": system_prompt(mode, subject, topic, hits, path, language, rules)}, *kept]
 
 
 def search_query(subject: str, topic: str, history: list[Turn], path: LearningPath | None = None) -> str:
@@ -356,7 +396,7 @@ def search_query(subject: str, topic: str, history: list[Turn], path: LearningPa
 
 def reply(
     mode: str, subject: str, topic: str, history: list[Turn], settings: Settings,
-    search: Callable[[str], list[Hit]] | None = None, path: LearningPath | None = None, language: str = "auto",
+    search: Callable[[str], list[Hit]] | None = None, path: LearningPath | None = None, language: str = "auto", rules: str = "",
 ) -> Turn:
     """The tutor's next turn. Raises ``local_llm.LocalLLMUnavailable`` when no local model runs."""
     path = path if mode == "zero" else None
@@ -367,7 +407,7 @@ def reply(
         except Exception:  # no index yet: the tutor still talks, just without citations
             hits = []
     url, model = local_llm.find_server(settings)
-    messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits, language), hits, path, language)
+    messages = messages_for(mode, subject, topic, _in_course_language(mode, topic, history, hits, language), hits, path, language, rules)
     text = local_llm.complete(url, model, messages, timeout=300, ttl=settings.local_llm_unload_after, temperature=0.25, max_tokens=MAX_TOKENS)
     text, step_done = learning_path.strip_done(text) if path is not None else (text, False)
     text, asks = learning_path.strip_asks(text) if path is not None else (text, [])
@@ -548,3 +588,47 @@ def _label(hit: Hit) -> str:
 def _clip(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     return text if len(text) <= SOURCE_CHARS else text[: SOURCE_CHARS - 1] + "…"
+
+
+_WORD = re.compile(r"[A-Za-zÄÖÜäöüß0-9]{4,}")
+MATCH_SHARE = 0.4  # of an objective's words that the question must contain to count for it
+
+
+def _words(text: str) -> set[str]:
+    return {w.casefold() for w in _WORD.findall(text or "")}
+
+
+def match_objective(knowledge, stem: str) -> str:
+    """The objective a free tutor question is about, when it clearly is one; '' when unsure.
+    A wrong match would put an answer on the wrong objective, so it needs a clear lead."""
+    asked = _words(stem)
+    scored = []
+    for key, objective in (getattr(knowledge, "objectives", None) or {}).items():
+        if objective.get("retired"):
+            continue
+        words = _words(objective.get("statement") or objective.get("text") or "")
+        if len(words) >= 2:
+            scored.append((len(words & asked) / len(words), key))
+    scored.sort(reverse=True)
+    if not scored or scored[0][0] < MATCH_SHARE or (len(scored) > 1 and scored[1][0] >= scored[0][0] - 0.1):
+        return ""
+    return scored[0][1]
+
+
+def record_answer(store, history: list[Turn], verdict: str, mode: str, topic: str = "", objective: str = "") -> dict | None:
+    """R3: the student's answer in the local chat is a real attempt, like one given to Claude: the tutor's
+    question before it is the stem, the tutor's verdict the score. The local AI's own words stay hints only."""
+    if verdict not in ("right", "wrong") or len(history) < 2:
+        return None
+    answer, question = history[-1], next((t for t in reversed(history[:-1]) if t.role == "assistant"), None)
+    if answer.role != "user" or answer.auto or question is None:
+        return None
+    stem = parse_choice(question.text)[0].strip()[-1000:]
+    objective = objective or match_objective(store.knowledge(), stem)
+    if not objective:  # an answer that belongs to no objective cannot count for recall: kept as a hint for Claude
+        return store.append_event("local_answer", stem=stem, answer=answer.text[:2000], correct=verdict == "right", mode=f"local-{mode}", by="local")
+    return store.append_event(
+        "attempt", q="", o=objective, topic=topic, mode=f"local-{mode}", stem=stem, qtype="short", answer=answer.text[:2000],
+        correct=verdict == "right", score=1.0 if verdict == "right" else 0.0, confidence="", hints=0, ms=0, by="local",
+        rating=3 if verdict == "right" else 1,
+    )

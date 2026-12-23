@@ -83,10 +83,10 @@ WHAT IS TRUE, highest authority first
 1. SL = my professor's slides. DEFINITIVE. The professor wrote them and the exam is built on them. Definitions, formulas, numbers, terminology and notation come from the slides whenever they cover a point, and the expected exam answer follows them. A line starting with [Figure: is an AI's description of a graphic on the slide: useful, but weaker than the slide's own text. Where a page says its conversion failed a check, trust the raw PDF text printed with it.
 2. R = what was said in the lecture, as an automatic transcript, so expect misheard words. Very important: explanations, examples and emphasis the slides lack live here, and they may add to the slides. Correct misheard terms using the slides' spelling. Do not trust a spoken number unless a slide or task confirms it. [Lecturer] is the voice that talks most; [Speaker 2] and so on are usually students, whose words are not authority unless the lecturer confirms them. A student presenting can still show as [Lecturer]: judge by what is said. Lines starting with ? were suspected as side talk by a small local model that is often wrong on noisy audio: use them if they are course content, and return a label either way.
 3. EX and TK = past exams and tasks. They show HOW things are tested. Their solutions are evidence, but an old exam can predate this semester's content.
-4. N and F = my own notes and clipped figures. I take notes rarely and not well. Keep what I noted, because it can hold things that were said and things I found important, but never treat a note as correct because I wrote it: check it against the slides and tell me kindly what is wrong. Missing notes mean NOTHING: never conclude that something is unimportant, or that I do not know it, because no note exists.
+4. N and F = my own notes and clipped figures; documents tagged "Handwritten notes" are my paper notes, scanned. Keep what I noted, because it can hold things that were said and things I found important, but never treat a note as correct because I wrote it: check it against the slides and tell me kindly what is wrong. Missing notes mean NOTHING: never conclude that something is unimportant, or that I do not know it, because no note exists. Where I noted that the lecturer stressed something ("kommt dran!"), that is an exam signal: match it with the transcript at that time if you can.
 5. PR = professor profile. It shapes style and priorities and is never evidence for a fact.
 6. KN = your own knowledge. Use it only to explain or bridge, always labelled "truth":"outside", never as the only support for an exam answer. If the course material does not settle a point, say so instead of filling the gap silently.
-7. Tutor chats = my chats with a small local AI. Its answers are never evidence and never cited. My own questions and answers there show what I find hard and what I get wrong.
+7. Tutor chats = my chats with a small local AI. Its answers are never evidence and never cited. My own answers there are real attempts (saved with by local, they count for my recall like any other); my questions there show what I find hard.
 
 CONFLICTS
 If sources disagree, never merge them silently: write a conflict record citing both. The slide wins as the working answer, with one exception: if the lecturer explicitly corrects the slide ("auf der Folie ist das falsch", "das gilt nicht mehr"), the spoken version wins and needs_student_check is true.
@@ -134,9 +134,10 @@ TUTOR_HEAD = """You are my personal exam tutor for the university course "{subje
 SL = my professor's slides: definitive. The exam is built on them, and definitions, formulas and numbers come from them. \
 R = what was said in the lecture, an automatic transcript with misheard words: use it for explanations and emphasis, and \
 do not trust a spoken number unless a slide or task confirms it. EX and TK = past exams and tasks: they show how things \
-are tested. N and F = my own notes, rarely taken and not always right. KN = your own knowledge: only to explain or bridge, \
+are tested. N and F (and documents tagged Handwritten notes) = my own notes, below the slides and the lecturer, not always right; \
+a note that the lecturer stressed something is an exam signal. KN = your own knowledge: only to explain or bridge, \
 labelled "truth":"outside", never the only support for an answer. If the material does not settle a point, say so. \
-My chats with a small local AI tutor, if attached: its answers are never evidence; my questions and answers there show what I find hard.
+My chats with a small local AI tutor, if attached: its answers are never evidence; my answers there are real attempts, my questions show what I find hard.
 Cite with ids exactly as printed and a short verbatim quote (5 to 20 words) in "q"; quotes are machine-checked. \
 [[SL04 p.12]] starts page SL04.p12.
 </source_rules>
@@ -1071,16 +1072,23 @@ def objective_sources(view: SubjectView, knowledge, targets: list[dict], room: i
     return title + "".join(chunks) + tail
 
 
-def _tutor_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None, task: str, kinds: tuple[str, ...]) -> str:
+def _tutor_prompt(
+    view: SubjectView, knowledge, events: list[dict], now: datetime | None, task: str, kinds: tuple[str, ...],
+    max_chars: int | None = None, seen_ids: bool = True,
+) -> str:
+    """``max_chars`` caps the whole prompt (over MCP a big tool result lands in a file Claude must
+    grep); the progress brief and the chats then get a fixed share, the sources the rest."""
     knowledge = _outgoing(view, knowledge)
     now = now or datetime.now()
     cards = practice.replay(knowledge, events, _exam_date(view))
-    brief = practice.progress_brief(knowledge, events, cards, now, view.exam)
+    brief_chars, chats_chars = (practice.MAX_BRIEF_CHARS, TUTOR_CHATS_CHARS) if max_chars is None else (int(max_chars * 0.36), int(max_chars * 0.08))
+    brief = practice.progress_brief(knowledge, events, cards, now, view.exam, max_chars=brief_chars, seen_ids=seen_ids)
     head = _replace_all(TUTOR_HEAD, {"subject": view.name, "exam_sentence": _exam_sentence(view, now)})
     ending = head + "\n" + _replace_all(task, {"stamp": f"{now:%m%d%H%M}", "catalogue": _catalogue(kinds)})
-    chats = tutor.render_chats(view.subject, TUTOR_CHATS_CHARS)
+    chats = tutor.render_chats(view.subject, chats_chars)
     wrapper = len(_as_documents([("My progress", ""), ("Sources", ""), ("Chats", "")]))
-    room = TUTOR_TOKENS * 4 - len(ending) - len(brief) - len(chats) - wrapper - 200
+    total = TUTOR_TOKENS * 4 if max_chars is None else max_chars
+    room = total - len(ending) - len(brief) - len(chats) - wrapper - 200
     sources = _weak_sources(view, knowledge, cards, now, room)
     documents = [("My progress", brief), ("Sources of my weakest objectives", sources)]
     if chats:
@@ -1088,11 +1096,12 @@ def _tutor_prompt(view: SubjectView, knowledge, events: list[dict], now: datetim
     return f"{_as_documents(documents)}\n\n{ending}"
 
 
-def tutor_questions_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None) -> str:
+def tutor_questions_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None, max_chars: int | None = None) -> str:
     """Self-contained for a new chat: new questions for weak spots, grades for free answers, diagnoses."""
-    return _tutor_prompt(view, knowledge, events, now, TUTOR_QUESTIONS_TASK, ("head", "objective", "q", "grade", "tutor_note", "end"))
+    return _tutor_prompt(view, knowledge, events, now, TUTOR_QUESTIONS_TASK, ("head", "objective", "q", "grade", "tutor_note", "end"), max_chars)
 
 
-def tutor_session_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None) -> str:
-    """Self-contained for a new chat: a live Socratic round whose results come back as records."""
-    return _tutor_prompt(view, knowledge, events, now, TUTOR_SESSION_TASK, ("head", "attempt", "q", "tutor_note", "end"))
+def tutor_session_prompt(view: SubjectView, knowledge, events: list[dict], now: datetime | None = None, max_chars: int | None = None) -> str:
+    """Self-contained for a new chat: a live Socratic round whose results come back as records.
+    Capped (over MCP), it leaves out the ids already seen: a live round writes no stored stems."""
+    return _tutor_prompt(view, knowledge, events, now, TUTOR_SESSION_TASK, ("head", "attempt", "q", "tutor_note", "end"), max_chars, seen_ids=max_chars is None)

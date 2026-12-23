@@ -651,6 +651,18 @@ class StudyStore:
 
         self._change(apply)
 
+    def flag_question_reason(self, q_id: str, reason: str, note: str = "", by: str = "claude") -> None:
+        """A faulty question, by a reason from :data:`practice.FLAG_REASONS`: not asked again, and
+        for wrong, ambiguous or not_in_material its answers no longer count."""
+        self.append_event("flag", q=q_id, reason=reason, note=note, by=by)
+
+        def apply(knowledge: Knowledge) -> None:
+            if q_id in knowledge.questions:
+                knowledge.questions[q_id]["flagged"] = f"{reason}: {note}".strip(": ") if note else reason
+                knowledge.questions[q_id]["flag_reason"] = reason
+
+        self._change(apply)
+
     def set_suspended(self, q_id: str, suspended: bool) -> None:
         def apply(knowledge: Knowledge) -> None:
             if q_id in knowledge.questions:

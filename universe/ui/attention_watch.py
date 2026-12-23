@@ -34,6 +34,7 @@ class AttentionWatch(QObject):
         self.meter = AttentionMeter(usual_perclos=getattr(settings, "attention_perclos", 0.06) or 0.06)
         self.camera = None
         self.wanted = False
+        self._wants: dict[str, bool] = {}  # who asks for the camera: the tutor's break timer, the presence log
         self.state = ""  # "" off · "on" · "asking" · "denied" · "unavailable" · "outdated" (the launcher cannot ask)
         self.sampled.connect(self._on_sample)
         self._pulse = QTimer(self, timeout=self._pulse_tick)
@@ -49,9 +50,11 @@ class AttentionWatch(QObject):
 
     # --- on and off -----------------------------------------------------------
 
-    def want(self, on: bool) -> None:
-        """The break timer says whether the student is learning right now."""
-        on = on and self.enabled
+    def want(self, on: bool, owner: str = "tutor") -> None:
+        """The break timer (or the presence log) says whether the student is learning right now;
+        the camera runs while any of them asks for it."""
+        self._wants[owner] = bool(on)
+        on = any(self._wants.values()) and self.enabled
         if on == self.wanted and (not on or self.state in ("on", "asking", "denied", "unavailable", "outdated")):
             if on:
                 self._follow_mode()

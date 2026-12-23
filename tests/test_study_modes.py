@@ -131,6 +131,43 @@ class OverMcp(unittest.TestCase):
         brief = practice.progress_brief(self.store.knowledge(), self.store.events(), cards, datetime.now(), {})
         self.assertIn("Was sind die 4 Ps?", brief, "the live question shows up among the wrong answers")
 
+    def test_help_and_error_types_are_saved_and_counted(self):
+        self.call("study", subject=self.name, mode="learn")
+        reply, error = self.call(
+            "log_answer", subject=self.name, objective="L01-o003", question="4 Ps?", answer="Product, Price, Place, Promotion",
+            score=1.0, assisted="hint", error_types=["begriff"],
+        )
+        self.assertFalse(error, reply)
+        self.assertIn("right, 100%, hint", reply)
+        reply, _ = self.call("log_answer", subject=self.name, objective="L01-o010", question="Ansoff?", answer="nachgeschaut: ...", score=1.0, assisted="notes")
+        self.assertIn("wrong", reply, "looked up is not known")
+        saved = [e for e in self.store.events() if e.get("mode", "").startswith("claude-")]
+        self.assertEqual([e.get("assisted") for e in saved], ["hint", "notes"])
+        self.assertEqual(saved[0]["error_types"], ["begriff"])
+        self.assertEqual([e["correct"] for e in saved], [True, False])
+        cards = practice.replay(self.store.knowledge(), self.store.events())
+        self.assertEqual(practice.recall_of(cards["L01-o003"], datetime.now()), 0.5, "right after a hint: half")
+
+    def test_studying_is_the_entry_and_next_step_stays_quiet(self):
+        self.assertNotIn("Tell the student the recommendation", mcp_server.TOOLS["next_step"][1])
+        self.assertIn("lernen", mcp_server.TOOLS["start_session"][1])
+        self.assertIn("explicitly asks", mcp_server.TOOLS["weak_spot_round"][1])
+        self.assertIn("call start_session", mcp_server.INSTRUCTIONS)
+        self.assertNotIn("wait for their answer", mcp_server.INSTRUCTIONS)
+
+    def test_study_and_tutor_prompts_stay_under_the_tool_result_limit(self):
+        long = "Folieninhalt " * 4000
+        stored = self.store.knowledge()
+        for o in stored.objectives.values():
+            o["statement"] = (o.get("statement") or "") + " " + long[:3000]
+        self.store._save(stored)
+        for tool, args in (("study", {"mode": "learn"}), ("weak_spot_round", {"kind": "session"}), ("weak_spot_round", {"kind": "questions"})):
+            text, error = self.call(tool, subject=self.name, **args)
+            self.assertFalse(error, text)
+            self.assertLessEqual(len(text), mcp_server.STUDY_CHARS, tool)
+        session, _ = self.call("weak_spot_round", subject=self.name, kind="session")
+        self.assertNotIn("Question ids already seen", session)
+
     def test_calling_again_continues_todays_session(self):
         self.call("study", subject=self.name, mode="learn")
         self.call("log_answer", subject=self.name, objective="L01-o003", question="4 Ps?", answer="Product, Price, Place, Promotion", score=1.0)
@@ -163,7 +200,7 @@ class OverMcp(unittest.TestCase):
     def test_next_step_recommends_a_mode_when_everything_is_processed(self):
         text, error = self.call("next_step", subject=self.name)
         self.assertFalse(error, text)
-        self.assertIn("call study with mode", text)
+        self.assertIn("call start_session with mode", text)
 
 
 if __name__ == "__main__":

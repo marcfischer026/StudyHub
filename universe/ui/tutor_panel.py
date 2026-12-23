@@ -319,7 +319,9 @@ class TutorPanel(ScopedPanel):
         subject, chat_id, mode, topic = self.subject, self.chat_id, self.mode_key, self.topic_text
         path = self.path if mode == "zero" else None
         snapshot = copy.deepcopy(path) if path else None
-        worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), self.settings, self._search_for(subject), snapshot, self.language.currentData())
+        rules = tutor.rules_for(subject)  # R3: the same profile and lecturer rules as Claude's
+        worker = Worker(tutor.reply, mode, subject.name, topic, list(self.history), self.settings, self._search_for(subject), snapshot,
+                        self.language.currentData(), rules)
         worker.setAutoDelete(False)
         self._workers.add(worker)
 
@@ -335,6 +337,7 @@ class TutorPanel(ScopedPanel):
                 verdict = _verdict(tutor.parse_choice(answer.text)[0]) if answered else ""
                 if verdict:
                     self.timer.answer(verdict == "right")
+                    self._record_answer(verdict)
                 if not answered or self.path is None or self.path.finished or (self.path.step is not None and not self.path.step.covered):
                     answer.step_done = False
                 if answer.asks and self.path is not None:
@@ -355,6 +358,17 @@ class TutorPanel(ScopedPanel):
         worker.signals.finished.connect(done)
         worker.signals.failed.connect(failed)
         run(worker)
+
+    def _record_answer(self, verdict: str) -> None:
+        """R3: the student's answer here counts like one given to Claude (recall, Dauerbrenner, plan)."""
+        if self.subject is None or self.mode_key not in ("quiz", "zero"):
+            return
+        step = self.path.step if self.path is not None else None
+        objective = step.open_goals[0].id if step is not None and step.open_goals else ""
+        try:
+            tutor.record_answer(StudyStore(self.subject), self.history, verdict, self.mode_key, objective=objective)
+        except OSError as exc:
+            self.status.emit(f"Could not save the answer: {exc}")
 
     def _log(self, turn: tutor.Turn) -> None:
         try:

@@ -17,6 +17,7 @@ from PySide6.QtCore import QByteArray, QEvent, QFile, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QMainWindow,
@@ -197,6 +198,16 @@ class MainWindow(QMainWindow):
         self.activity.overviewRequested.connect(self.show_overview)
         self.activity.message.connect(lambda text: self.statusBar().showMessage(text, 10000))
         self.activity.efficiencyChanged.connect(self._efficiency_changed)
+        from .presence_watch import PresenceWatch  # A1: real learning time, also while learning with Claude
+
+        self.presence = PresenceWatch(self.settings, self.ai.tutor.attention, self)
+        self.presence_badge = QPushButton("● Camera on", flat=True)
+        self.presence_badge.setToolTip("The camera checks presence for the learning-time log. No image is kept. Click to switch the log off.")
+        self.presence_badge.setStyleSheet("color: #d9822b; border: none;")
+        self.presence_badge.clicked.connect(lambda: self._set_presence_log(False))
+        self.presence_badge.setVisible(False)
+        self.statusBar().insertPermanentWidget(0, self.presence_badge)
+        self.presence.changed.connect(lambda: self.presence_badge.setVisible(self.presence.camera_on))
         self.ai.claude.background_job = self._conversion_job
         self._build_menus()
         self._connect()
@@ -487,6 +498,9 @@ class MainWindow(QMainWindow):
         self.stamp_action.setShortcut(QKeySequence("Ctrl+T"))
         notes_menu.addAction(self.stamp_action)
         add(notes_menu, "Save Notes", self.notes.save, QKeySequence.StandardKey.Save)
+        notes_menu.addSeparator()
+        add(notes_menu, "Scan Handwritten Notes (iPhone)…", self._scan_notes)
+        add(notes_menu, "Upload Notes from Phone (QR Code)…", self._phone_upload)
 
         audio_menu = bar.addMenu("&Audio")
         audio_menu.addAction(self.record_action)
@@ -515,6 +529,17 @@ class MainWindow(QMainWindow):
         add(tools, "Work Overview…", self.show_overview).setToolTip(
             "What runs, what waits and what is still open in all subjects: cancel, reorder, run or leave out"
         )
+        self.presence_action = add(tools, "Log Real Learning Time", lambda checked=False: self._set_presence_log(checked))
+        self.presence_action.setCheckable(True)
+        self.presence_action.setChecked(bool(self.settings.presence_log))
+        self.presence_action.setToolTip("One status per minute (at the screen, on paper, away, distracted), also while you learn with "
+                                        "Claude. With the camera on in the Efficiency menu, it runs only while a learning app is in front. "
+                                        "No image is kept.")
+        tools.addSeparator()
+        add(tools, "Export Course Package…", self._export_package)
+        add(tools, "Import Course Package…", self._import_package)
+        add(tools, "Sharing of Sources…", self._edit_sharing)
+        tools.addSeparator()
         add(tools, "Check for Updates…", lambda: self.check_for_updates(manual=True))
         catch_up = add(tools, "Transcribe and Sort Everything Open", lambda: self.catch_up(manual=True))
         catch_up.setToolTip(
@@ -1573,6 +1598,68 @@ class MainWindow(QMainWindow):
         self.ai.refresh()
         self._refresh_welcome()
 
+    def _scan_notes(self) -> None:
+        """H1, way 1: Continuity Camera through the Finder; scans land in the subject's inbox and are
+        filed as "Handwritten notes" with the open lecture (or the one that ran last)."""
+        from ..services import note_scans
+
+        if self.subject is None:
+            QMessageBox.information(self, "Scan Handwritten Notes", "Open a subject first.")
+            return
+        folder = note_scans.inbox(self.subject)
+        subprocess.run(["open", str(folder)])
+        target = self.lecture or note_scans.target_lecture(self.subject)
+        where = f"“{target.name}”" if target else "the newest lecture"
+        QMessageBox.information(
+            self, "Scan Handwritten Notes",
+            "The Finder shows the scan inbox. Right-click inside it → “Import from iPhone or iPad” → “Scan Documents”, "
+            f"scan your pages on the iPhone and tap Save. UniVerse files them with {where} as Handwritten notes; "
+            "Claude transcribes them with the next pages_to_convert. Photos dropped in the folder work too.",
+        )
+        subject, lecture = self.subject, self.lecture
+        timer = getattr(self, "_scan_timer", None)
+        if timer is None:
+            timer = self._scan_timer = QTimer(self, interval=2000)
+            timer.timeout.connect(lambda: self._collect_scans())
+        self._scan_target, self._scan_until = (subject, lecture), time.monotonic() + 15 * 60
+        timer.start()
+
+    def _phone_upload(self) -> None:
+        """H1, way 2: any phone in the same Wi-Fi, through a web page behind a QR code."""
+        from .phone_upload_dialog import PhoneUploadDialog
+
+        if self.subject is None:
+            QMessageBox.information(self, "Upload Notes from Phone", "Open a subject first.")
+            return
+        subject, lecture = self.subject, self.lecture
+        self._scan_target, self._scan_until = (subject, lecture), time.monotonic() + 20 * 60
+        timer = getattr(self, "_scan_timer", None)
+        if timer is None:
+            timer = self._scan_timer = QTimer(self, interval=2000)
+            timer.timeout.connect(lambda: self._collect_scans())
+        timer.start()
+        try:
+            dialog = PhoneUploadDialog(subject, lecture, self)
+        except OSError as exc:
+            QMessageBox.warning(self, "Upload Notes from Phone", f"Could not start the upload page: {exc}")
+            return
+        dialog.exec()
+
+    def _collect_scans(self) -> None:
+        from ..services import note_scans
+
+        subject, lecture = self._scan_target
+        if time.monotonic() > self._scan_until:
+            self._scan_timer.stop()
+        try:
+            filed = note_scans.collect(subject, lecture)
+        except Exception as exc:  # a broken photo must not take the app down
+            self.statusBar().showMessage(f"Scan could not be filed: {exc}", 8000)
+            return
+        if filed:
+            self.statusBar().showMessage("Filed: " + "; ".join(filed), 8000)
+            self.sidebar.refresh(select=lecture or self.lecture)
+
     def _reveal(self) -> None:
         target = self.lecture.path if self.lecture else self.subject.path if self.subject else self.workspace.root
         subprocess.run(["open", str(target)])
@@ -1595,10 +1682,67 @@ class MainWindow(QMainWindow):
                 self._set_events([])
             self.refresh_moodle()
 
+    def _set_presence_log(self, on: bool) -> None:
+        self.settings.presence_log = bool(on)
+        try:
+            self.settings.save()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not save the setting: {exc}", 8000)
+        self.presence_action.setChecked(bool(on))
+        self.presence.follow_settings()
+        self.statusBar().showMessage("Learning time is logged per minute; no image is kept." if on else "Learning-time log is off.", 6000)
+
+    def _export_package(self) -> None:
+        from ..services import course_package
+        from ..services.study_store import StudyStore
+
+        if self.subject is None:
+            QMessageBox.information(self, "Export Course Package", "Open a subject first.")
+            return
+        view = load_subject(self.subject, self.professors)
+        start = str(Path.home() / "Desktop" / course_package.default_name(view))
+        path, _ = QFileDialog.getSaveFileName(self, "Export Course Package", start, "UniVerse package (*.universe)")
+        if not path:
+            return
+        try:
+            manifest = course_package.export(self.subject, view, StudyStore(self.subject).knowledge(), Path(path), self.professors)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Course Package", f"Could not write the package: {exc}")
+            return
+        QMessageBox.information(
+            self, "Export Course Package",
+            course_package.summary(manifest) + "\n\nYour answers, notes, scans, profile and chats are never in a package. "
+            "Share slide text and transcripts only where the lecturer agreed (Tools → Sharing of Sources).",
+        )
+
+    def _import_package(self) -> None:
+        from ..services import course_package
+        from ..services.study_store import StudyStore
+
+        path, _ = QFileDialog.getOpenFileName(self, "Import Course Package", str(Path.home() / "Downloads"), "UniVerse package (*.universe)")
+        if not path:
+            return
+        try:
+            result = course_package.install(Path(path), self.workspace, StudyStore, self.professors)
+        except (course_package.PackageError, OSError) as exc:
+            QMessageBox.warning(self, "Import Course Package", str(exc))
+            return
+        self.sidebar.refresh()
+        QMessageBox.information(self, "Import Course Package", course_package.describe_import(result))
+
+    def _edit_sharing(self) -> None:
+        if self.subject is None:
+            QMessageBox.information(self, "Sharing of Sources", "Open a subject first.")
+            return
+        from .sharing_dialog import SharingDialog
+
+        SharingDialog(self.subject, load_subject(self.subject, self.professors), self).exec()
+
     def _efficiency_changed(self) -> None:
         """The Efficiency menu or the automatic Battery saver switched features: everything that shows or uses one follows."""
         self.recordings.auto.setChecked(self.settings.auto_transcribe)
         self.ai.tutor.attention.settings_changed()
+        self.presence.follow_settings()
         self.ai.tutor._mark_spelling()
         self.stop_local_work_switched_off()
         self.catch_up()  # something heavy may just have been switched back on
@@ -1680,6 +1824,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         # Gone from the screen at once; what follows only finishes up in the background.
+        self.presence.close()
         self.hide()
         QApplication.processEvents()
         for timer in (self._moodle_timer, self._catch_up_timer):

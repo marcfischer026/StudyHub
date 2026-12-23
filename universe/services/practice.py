@@ -34,6 +34,12 @@ GUARD_SHARE = 0.1  # of a session: longest unseen, against a model too sure of i
 AGAIN_GAP = 3  # questions between a wrong answer and its second chance
 STRONG_STABILITY = 7.0  # from here on, ask for more than recognition
 WEAK_RECALL = 0.7
+HINT_CREDIT = 0.5  # a right answer after a hint shows the objective half known
+HINT_LAPSE = 0.5  # and counts as half a lapse
+NEAR_EXAM_DAYS = 14  # from here on, never-practised objectives join the weakest list
+META_TOPICS = frozenset({"t_lernplan"})
+FLAG_REASONS = ("wrong", "ambiguous", "not_in_material", "irrelevant")
+VOID_FLAGS = frozenset({"wrong", "ambiguous", "not_in_material"})  # irrelevant: right as it was, just not asked again  # an old workaround: a plan stored as a topic, no exam content
 BLOOM = {"remember": 0, "understand": 1, "apply": 2, "analyze": 3}
 RECALL_MIN_ANSWERS = 30
 RECALL_MIN_DAYS = 3
@@ -56,10 +62,11 @@ class Card:
     memory: Memory | None = None
     attempts: int = 0
     correct: int = 0
-    lapses: int = 0
+    lapses: float = 0  # a wrong answer is one, a right one only after a hint half of one
     last_seen: datetime | None = None
     seen: dict[str, datetime] = field(default_factory=dict)
     last_day: list[int] = field(default_factory=list)  # ratings on the day it was last answered
+    last_day_credit: list[float] = field(default_factory=list)  # and how much each answer showed it known
 
 
 @dataclass
@@ -317,6 +324,8 @@ class _Answer:
     rating: int
     graded: bool
     stale: bool
+    assisted: str = "none"  # none | hint | solution | notes
+    credit: float = 1.0  # how far this answer shows the objective known: 0 when wrong, half after a hint
 
 
 def _answers(knowledge, events) -> list[_Answer]:
@@ -352,12 +361,29 @@ def _answers(knowledge, events) -> list[_Answer]:
             rating = rating_for(score, confidence, int(_float(event.get("hints"), 0)), question)
         if _blank(event, question):  # nothing written is never right, whatever grade it got
             score, correct, rating = 0.0, False, AGAIN
+        assisted = _assisted(event)
+        if assisted in ("solution", "notes"):  # shown the answer or looked it up: not known
+            correct = False
+        if not correct:  # the verdict wins over a rating sent with it (a wrong answer rated 2 was no lapse)
+            rating = AGAIN
+        elif assisted == "hint":
+            rating = min(rating, HARD)
+        credit = 0.0 if not correct else score * (HINT_CREDIT if assisted == "hint" else 1.0)
         stale = bool(question) and event.get("rev") is not None and event["rev"] != question.get("rev", 1)
+        stale = stale or question.get("flag_reason") in VOID_FLAGS  # the question was faulty: its answers say nothing
         answers.append(
             _Answer(event_id, key, question, objective, topic, when, str(event.get("answer") or ""), score, correct, confidence,
-                    event.get("mode") or "", event.get("by") or "", rating, graded, stale)
+                    event.get("mode") or "", event.get("by") or "", rating, graded, stale, assisted, credit)
         )
     return answers
+
+
+def _assisted(event: dict) -> str:
+    """What helped with this answer. Older records only count hints."""
+    value = str(event.get("assisted") or "").strip().lower()
+    if value in ("hint", "solution", "notes"):
+        return value
+    return "hint" if _float(event.get("hints"), 0) else "none"
 
 
 def _blank(event: dict, question: dict) -> bool:
@@ -387,9 +413,11 @@ def replay(knowledge, events, exam_date: date | None = None) -> dict[str, Card]:
             card.memory = fsrs.review(card.memory, answer.rating, answer.at)
         same_day = card.last_seen is not None and card.last_seen.date() == answer.at.date()
         card.last_day = [*card.last_day, answer.rating] if same_day else [answer.rating]
+        card.last_day_credit = [*card.last_day_credit, answer.credit] if same_day else [answer.credit]
         card.attempts += 1
         card.correct += answer.correct
-        card.lapses += answer.rating == AGAIN  # FSRS counts only lapses a day or more apart
+        # FSRS counts only lapses a day or more apart; this counts every one
+        card.lapses += 1 if answer.rating == AGAIN else (HINT_LAPSE if answer.assisted == "hint" else 0)
         card.last_seen = answer.at
     return cards
 
@@ -426,15 +454,21 @@ def _answered_on(card: Card | None, day: date) -> bool:
 
 def recall_of(card: Card | None, when: datetime) -> float:
     """Model recall, honest about the day the card was answered. FSRS counts whole days, so on
-    that day it says 100% even right after a wrong answer; there the day's answers are the
-    evidence: nothing if the last one was wrong, else the share answered right."""
+    that day (and until a whole day has passed) it says 100% even right after a wrong answer;
+    there the day's answers are the
+    evidence: nothing if the last one was wrong, else the mean credit of the day's answers
+    (a score below 1 counts in part, a right answer after a hint as half)."""
     if not card or not card.memory:
         return 0.0
     recall = fsrs.retrievability(card.memory, when)
-    if card.last_seen and card.last_day and when.date() == card.last_seen.date():
+    # FSRS counts whole days: answered wrong last night, it still says 100% this morning. Until a
+    # day has passed, the last day's answers are the evidence.
+    fresh = card.last_seen and (when.date() == card.last_seen.date() or timedelta(0) <= when - card.last_seen < timedelta(days=1))
+    if fresh and card.last_day:
         if card.last_day[-1] == AGAIN:
             return 0.0
-        recall = min(recall, sum(r != AGAIN for r in card.last_day) / len(card.last_day))
+        credit = card.last_day_credit if len(card.last_day_credit) == len(card.last_day) else [float(r != AGAIN) for r in card.last_day]
+        recall = min(recall, sum(credit) / len(credit))
     return recall
 
 
@@ -442,11 +476,19 @@ def _shortfall(objective: dict, card: Card | None, now: datetime) -> float:
     return WEIGHT[_importance(objective)] * (1 - recall_of(card, now))
 
 
-def weakest(knowledge, cards: dict[str, Card], now: datetime, limit: int | None = None) -> list[dict]:
-    """Practised objectives, most importance-weighted recall missing first."""
-    practised = [(key, o) for key, o in _active_objectives(knowledge).items() if cards.get(key) and cards[key].memory]
-    practised.sort(key=lambda item: (-_shortfall(item[1], cards[item[0]], now), -cards[item[0]].lapses, item[0]))
-    return [o for _, o in practised[:limit]]
+def weakest(knowledge, cards: dict[str, Card], now: datetime, limit: int | None = None, include_new: bool = False) -> list[dict]:
+    """Practised objectives, most importance-weighted recall missing first. With ``include_new``
+    (close to the exam) never-practised objectives of importance 2 or more join in, with nothing
+    recalled; on a tie the ones answered wrong come first."""
+    chosen = []
+    for key, o in _active_objectives(knowledge).items():
+        card = cards.get(key)
+        if card and card.memory:
+            chosen.append((key, o, card, 0))
+        elif include_new and _importance(o) >= 2:
+            chosen.append((key, o, card, 1))
+    chosen.sort(key=lambda item: (-_shortfall(item[1], item[2], now), -(item[2].lapses if item[2] else 0), item[3], item[0]))
+    return [o for _, o, _, _ in chosen[:limit]]
 
 
 def exhausted(knowledge, cards: dict[str, Card]) -> list[str]:
@@ -732,7 +774,7 @@ def topic_progress(knowledge, cards: dict[str, Card], events, now: datetime, exa
             right[answer.topic] += answer.correct
     out = []
     for key, topic in _part(knowledge, "topics").items():
-        if topic.get("retired"):
+        if topic.get("retired") or key in META_TOPICS:
             continue
         own = {k: o for k, o in objectives.items() if o.get("topic") == key}
         practised = [k for k in own if cards.get(k) and cards[k].memory]
@@ -812,7 +854,8 @@ def _section(title: str, lines: list[str], budget: int, intro: str = "") -> tupl
     return text + "\n", budget - len(text) - 1
 
 
-def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exam: dict) -> str:
+def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exam: dict, max_chars: int = MAX_BRIEF_CHARS, seen_ids: bool = True) -> str:
+    """``seen_ids`` False leaves out the ids already asked: a live session writes no stems."""
     """Markdown for Claude, under about 8,000 tokens: what the student gets wrong, in their own
     words. Long tails are cut per section, and each section says how much."""
     exam = exam or {}
@@ -835,7 +878,7 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
         mock = state.last_mock
         head.append(f"Last unseen mock ({mock.at:%Y-%m-%d}): {mock.score:.0%} on {mock.n} questions, 95% interval {mock.low:.0%} to {mock.high:.0%}.")
     text = "\n".join(head) + "\n\n"
-    room, spare = MAX_BRIEF_CHARS - len(text), 0
+    room, spare = max_chars - len(text), 0
 
     topics = []
     for p in topic_progress(knowledge, cards, events, now, exam_date):
@@ -843,9 +886,13 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
         topics.append(f"- {p.id} {_short(p.title, 80)}: importance {p.importance}, recall {'never practised' if recall is None else f'{recall:.0%}'}, {p.answers} answers ({p.correct} right), {p.weak} weak of {p.objectives}")
 
     weak_lines = []
-    for objective in weakest(knowledge, cards, now):
-        card = cards[objective["id"]]
-        weak_lines.append(f"- {objective['id']} (importance {_importance(objective)}, recall {recall_of(card, now):.0%}, {card.attempts} answers, {card.lapses} lapses): {_short(objective.get('statement'), 160)}")
+    near = state.days_left is not None and state.days_left <= NEAR_EXAM_DAYS
+    for objective in weakest(knowledge, cards, now, include_new=near):
+        card = cards.get(objective["id"])
+        if not (card and card.memory):
+            weak_lines.append(f"- {objective['id']} (importance {_importance(objective)}, never practised): {_short(objective.get('statement'), 160)}")
+            continue
+        weak_lines.append(f"- {objective['id']} (importance {_importance(objective)}, recall {recall_of(card, now):.0%}, {card.attempts} answers, {card.lapses:g} lapses): {_short(objective.get('statement'), 160)}")
 
     newest = list(reversed(answers))
     sure_wrong = [a for a in newest if not a.correct and a.confidence == "sure"]
@@ -862,7 +909,7 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
             flags[key] = question["flagged"] if isinstance(question["flagged"], str) else flags.get(key, "")
     flag_lines = [f"- {key}: {_short(reason, 200) or 'no reason given'} | {_short(questions.get(key, {}).get('stem'), 160)}" for key, reason in sorted(flags.items())]
 
-    seen_ids = sorted({key for card in cards.values() for key in card.seen})
+    seen_list = sorted({key for card in cards.values() for key in card.seen})
 
     for title, lines, share, intro in (
         ("Topics", topics, 0.14, ""),
@@ -876,15 +923,15 @@ def progress_brief(knowledge, events, cards: dict[str, Card], now: datetime, exa
     ):
         part, spare = _section(title, lines, int(room * share) + spare, intro)
         text += part
-    if seen_ids:
-        room = MAX_BRIEF_CHARS - len(text) - 120
+    if seen_ids and seen_list:
+        room = max_chars - len(text) - 120
         line, kept = "", 0
-        for key in seen_ids:
+        for key in seen_list:
             if len(line) + len(key) + 2 > room:
                 break
             line += (", " if line else "") + key
             kept += 1
         text += f"## Question ids already seen\nNever reuse these stems.\n{line}\n"
-        if kept < len(seen_ids):
-            text += f"({len(seen_ids) - kept} more ids left out to keep this short.)\n"
+        if kept < len(seen_list):
+            text += f"({len(seen_list) - kept} more ids left out to keep this short.)\n"
     return text

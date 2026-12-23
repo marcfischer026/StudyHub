@@ -28,6 +28,7 @@ from typing import Callable
 
 PROTOCOL = "2025-06-18"
 CHUNK = 100_000  # characters per read_material call; a tool result much bigger gets cut by clients
+STUDY_CHARS = 25_000  # a study or tutor prompt: bigger, the client writes it to a file Claude has to grep
 PAGES_PER_CALL = 5  # pages per pages_to_convert call
 MAX_PAGES_PER_CALL = 10
 IMAGE_DPI = 100  # a 16:9 slide at about 1000x560: roughly 750 tokens, and still sharp enough for formulas
@@ -63,14 +64,20 @@ or, where that is enough, the PDF's own text; the image itself carries no stamp.
 with submit_converted (subject "{subject}"). Then call pages_to_convert again for the next pages."""
 
 
-INSTRUCTIONS = """UniVerse is the student's study app. Keep it simple for them:
-1. Find the subject (list_subjects if they did not name one), then call next_step for it before any other work.
-2. Before you start, tell them in one or two short sentences, in their language: what comes next, which model
-   next_step recommends and why, and how to switch. If you already are that model, say so and start right away.
-   If not, ask whether they want to switch first or go on with you, and wait for their answer.
-3. Do the step, then call next_step again, and give the advice again only when the recommended model changes.
-To study, use study (modes learn, gaps, review, mock, final, or auto) and log every answer with log_answer right away:
-coverage comes from UniVerse, never from your own judgment.
+INSTRUCTIONS = """UniVerse is the student's study app. They want to study, not to manage tools. Keep it simple for them:
+- A subject plus "lernen", "auto", "weiter", "abfragen" or "study" means: call start_session for it (mode auto unless
+  they name one) and start with the first step right away. Do not list options first.
+- The learning profile in that brief overrides your habits.
+- Ask with log_question, save every answer with log_answer right away.
+- Each objective in the brief names its teaching mode; teach it that way. What the student shows about the teaching
+  ("nicht verstanden", "keine ahnung vom fach", "nicht relevant", tired): log_signal, then react as it says.
+- Generate a question bank (weak_spot_round kind questions) only when they explicitly ask for new questions.
+- Otherwise, or for processing new material, call next_step first and do what it says. Name the model it recommends
+  in one line only when you are not that model; then go on, do not wait.
+- Log every answer with log_answer right away (with assisted and error_types): coverage comes from UniVerse,
+  never from your own judgment.
+- Use only UniVerse material; mark anything of your own in the chat as yours ("von mir").
+- Create nothing outside UniVerse while studying.
 When they say their usage limit is scarce, pass tight: true everywhere.
 When they ask for everything at once and you can start subagents: give each subject its own subagent (at most 3 at a time,
 never two on one subject), let each read its own material and report one line back. Not when their limit is scarce."""
@@ -251,7 +258,8 @@ def weak_spot_round(subject: str, kind: str = "questions") -> str:
     build = {"questions": claude_export.tutor_questions_prompt, "session": claude_export.tutor_session_prompt}.get(kind)
     if build is None:
         raise ToolError('kind is "questions" or "session".')
-    return build(_load(target), knowledge, store.events()) + TUTOR_NOTE.format(subject=target.name)
+    note = TUTOR_NOTE.format(subject=target.name)
+    return build(_load(target), knowledge, store.events(), max_chars=STUDY_CHARS - len(note)) + note
 
 
 def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
@@ -264,21 +272,280 @@ def study(subject: str, mode: str = "auto", minutes: int | None = None) -> str:
     if not store.knowledge().objectives:
         raise ToolError("This subject has no objectives yet: do a start_round first.")
     try:
-        return study_modes.start(target, _load(target), store, mode, minutes)
+        return study_modes.start(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
 
-def log_answer(subject: str, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0) -> str:
+def start_session(subject: str, mode: str = "auto", minutes: int | None = None, style: str = "") -> str:
+    """The one entry for live tutoring: profile, exam, plan, open question, warm-up, checklist."""
+    from .services import session_brief
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    if not store.knowledge().objectives:
+        raise ToolError("This subject has no objectives yet: do a start_round first.")
+    try:
+        return session_brief.build(target, _load(target), store, mode, minutes, max_chars=STUDY_CHARS, style=style)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def log_question(subject: str, objective: str, question: str) -> str:
+    from .services import session_brief
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    try:
+        return session_brief.log_question(store, store.knowledge(), objective, question)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def profile_get(subject: str = "") -> str:
+    from .services import profile
+
+    return profile.render(_subject(subject) if subject else None)
+
+
+def profile_update(scope: str = "global", patch: dict | None = None, reason: str = "", proposed_by: str = "student",
+                   subject: str = "", confirm: str = "", reject: str = "") -> str:
+    from .services import profile
+
+    target = _subject(subject) if subject else None
+    try:
+        if confirm or reject:
+            return profile.decide(confirm or reject, accept=bool(confirm), subject=target)
+        return profile.update(scope, patch or {}, reason, proposed_by, target)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def plan_get(subject: str, detail: bool = False) -> str:
+    from .services import plan
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    return plan.render(plan.build(target, _load(target), store.knowledge(), store.events()), detail=detail, max_chars=STUDY_CHARS)
+
+
+def plan_update(subject: str, order: list | None = None, status: dict | None = None, log: str = "",
+                add_dauerbrenner: list | None = None, remove_dauerbrenner: list | None = None, unskip: list | None = None) -> str:
+    from .services import plan
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    try:
+        return plan.update(target, StudyStore(target).knowledge(), order, status, log, add_dauerbrenner, remove_dauerbrenner, unskip)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def log_answer(
+    subject: str, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0,
+    assisted: str = "", error_types: list | None = None, term_mixup: dict | None = None, confused_with: str = "",
+) -> str:
     """One answer of a study session, saved at once, with what is still open."""
     from .services import study_modes
     from .services.study_store import StudyStore
 
     target = _subject(subject)
     try:
-        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints)
+        return study_modes.log(target, StudyStore(target), objective, question, answer, score, confidence, hints, assisted=assisted,
+                               error_types=error_types, term_mixup=term_mixup, confused_with=confused_with)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
+
+
+def log_signal(subject: str, signal: str, objective: str = "", topic: str = "", note: str = "", patch: dict | None = None) -> str:
+    from .services import didactics
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    store = StudyStore(target)
+    try:
+        return didactics.record_signal(store, target, store.knowledge(), signal, objective, topic, note, patch)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def key_terms_update(subject: str, objective: str, add: list | None = None, remove: list | None = None, kind: str = "",
+                     needs_visual: bool | None = None, has_axes: bool | None = None) -> str:
+    from .services import didactics
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    knowledge = StudyStore(target).knowledge()
+    try:
+        parts = []
+        visual = needs_visual is not None or has_axes is not None
+        if add or remove or not (kind or visual):
+            parts.append(didactics.update_terms(target, knowledge, objective, add, remove))
+        if kind:
+            parts.append(didactics.set_kind(target, knowledge, objective, kind))
+        if visual:
+            parts.append(didactics.set_visual(target, knowledge, objective, needs_visual, has_axes))
+        return " ".join(parts)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def confusable_update(subject: str, members: list | None = None, distinguishing_feature: str = "", src: str = "", remove: str = "") -> str:
+    from .services import didactics
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    try:
+        return didactics.update_confusable(target, StudyStore(target).knowledge(), members, distinguishing_feature, src, remove)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+# --- material on demand, notes, mock exams, exam facts (phase 4) --------------------------
+
+
+def _store(subject):
+    from .services.study_store import StudyStore
+
+    target = _subject(subject)
+    return target, StudyStore(target)
+
+
+def _tool(call):
+    try:
+        return call()
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def get_objective(subject: str, objective: str) -> str:
+    from .services import material
+
+    target, store = _store(subject)
+    return _tool(lambda: material.get_objective(target, _load(target), store, objective, STUDY_CHARS))
+
+
+def search_material(subject: str, query: str, kinds: list | None = None, lecture: str = "") -> str:
+    from .services import material
+
+    target = _subject(subject)
+    return _tool(lambda: material.search(_load(target), query, kinds, lecture))
+
+
+def get_page(subject: str, page: str, image: bool | None = None) -> list[dict]:
+    import pymupdf
+
+    from .services import material
+
+    target = _subject(subject)
+    text, document, view_page = _tool(lambda: material.page_text(target, _load(target), page))
+    out = [_text(text)]
+    if document is not None and (image if image is not None else material.wants_image(view_page)):
+        with pymupdf.open(document.path) as pdf:
+            pixmap = pdf[view_page.number - 1].get_pixmap(dpi=IMAGE_DPI)
+            out.append({"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(pixmap.tobytes("jpeg", jpg_quality=70)).decode()})
+    return out
+
+
+def flag_question(subject: str, question: str, reason: str, note: str = "") -> str:
+    from .services import practice
+
+    target, store = _store(subject)
+    if reason not in practice.FLAG_REASONS:
+        raise ToolError(f"reason is one of {', '.join(practice.FLAG_REASONS)}")
+    if question not in store.knowledge().questions:
+        raise ToolError(f"No stored question {question}. A question you wrote yourself needs no flag: correct the score with log_answer.")
+    store.flag_question_reason(question, reason, note)
+    void = reason in practice.VOID_FLAGS
+    return f"Flagged {question} ({reason}): not asked again" + ("; answers to it no longer count." if void else ".") + " Say so plainly to the student."
+
+
+def mock_exam(subject: str, minutes: int | None = None) -> str:
+    from .services import mock_exam as mocks
+
+    target, store = _store(subject)
+    return _tool(lambda: mocks.build(target, _load(target), store, minutes))
+
+
+def grade_mock(subject: str, answers: list | None = None, points: list | None = None, extra_tasks: list | None = None) -> str:
+    from .services import mock_exam as mocks
+
+    target, store = _store(subject)
+    return _tool(lambda: mocks.grade(target, store, _load(target), answers, points, extra_tasks))
+
+
+def save_note(subject: str, kind: str, title: str, md: str, svg: str = "", objectives: list | None = None, source: str = "", date: str = "") -> str:
+    from .services import notes
+
+    return _tool(lambda: notes.save(_subject(subject), kind, title, md, svg, objectives, source, date))
+
+
+def list_notes(subject: str, kind: str = "", read: str = "") -> str:
+    from .services import notes
+
+    target = _subject(subject)
+    if read:
+        kind_part, _, slug = read.partition("/")
+        return _tool(lambda: notes.read(target, kind_part, slug))
+    return notes.render_list(target, kind)
+
+
+def cheatsheet_update(subject: str, page: int | None = None, title: str = "", md: str = "", objectives: list | None = None,
+                      checked: bool | None = None, pages_allowed: int | None = None, note: str = "") -> str:
+    from .services import notes
+
+    target, store = _store(subject)
+    return _tool(lambda: notes.update_cheatsheet(target, store.knowledge(), page, title, md, objectives, checked, pages_allowed, note))
+
+
+def set_exam_facts(subject: str, facts: dict, source: str = "", status: str = "confirmed_by_student") -> str:
+    from .services import exam_facts
+
+    return _tool(lambda: exam_facts.update(_subject(subject), facts, source, status))
+
+
+
+# --- the lecturer's rules and the same tutor in every chat (F1, K1) ---------------------------
+
+
+def lecturer_profile_update(subject: str, lecturer: str = "", values: dict | None = None, evidence: str = "", proposed_by: str = "student",
+                            confirm: list | None = None, reject: list | None = None) -> str:
+    from .services import lecturer_profile
+
+    target = _subject(subject)
+    view = _load(target)
+    reply = _tool(lambda: lecturer_profile.update(target, view, lecturer, values or {}, evidence, proposed_by, confirm, reject))
+    return reply + "\n\n" + lecturer_profile.render(target, view)
+
+
+def session_summary(subject: str, explained: str, worked: str = "", density: str = "", open_points: str = "", model: str = "",
+                    rating: str = "", aborted: bool = False) -> str:
+    from .services import continuity
+
+    _, store = _store(subject)
+    return _tool(lambda: continuity.summarize(store, explained, worked, density, open_points, model, rating, aborted))
+
+
+def style_example(subject: str, kind: str, text: str, note: str = "") -> str:
+    from .services import continuity
+
+    return _tool(lambda: continuity.add_style_example(_subject(subject), kind, text, note))
+
+
+def onboarding(answers: dict, subject: str = "") -> str:
+    """R2: the new student's 3–4 answers, saved once; no prior knowledge puts the subject into mode NEW."""
+    from .services import didactics, profile
+    from .services.study_store import StudyStore
+
+    target = _subject(subject) if subject else None
+    reply = _tool(lambda: profile.apply_onboarding(answers or {}, target))
+    if target is not None and profile.PRIOR.get(str((answers or {}).get("prior") or "").strip().casefold()) == "none":
+        store = StudyStore(target)
+        reply += " " + _tool(lambda: didactics.record_signal(store, target, store.knowledge(), "no_prior_knowledge", note="onboarding"))
+    return reply
 
 
 # --- filtering side talk -------------------------------------------------------
@@ -293,7 +560,9 @@ Course context: {context}
 Reply with submit_sorted (subject "{subject}", lecture "{lecture}"), JSON Lines, one record per line or per run of lines:
 {{"id":"S1.12","category":"lecture","exam":false,"reason":"short, optional"}}
 {{"from":"S1.13","to":"S1.20","category":"off_topic"}}
-Records for runs are fine; every line below must be covered."""
+Records for runs are fine; every line below must be covered.
+If the lecturer states a rule for the exam (definitions, notation, rounding, aids, what comes up or not), also call
+lecturer_profile_update with that line's id as evidence and proposed_by claude."""
 
 
 def _unsorted_lines(lecture, limit: int) -> list[str]:
@@ -414,7 +683,8 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     missing = [(d, n) for d, n in missing if backlog.pdf_key(view.subject, d.key) not in ignored]
     weak = [(d, n) for d, n in weak if backlog.pdf_key(view.subject, d.key) not in ignored]
     if local_conversion.installed() and settings.pdf_handler == "local":
-        todo, local = [(d, n, "weak") for d, n in weak], len(missing)
+        hand = [(d, n) for d, n in missing if backlog.HANDWRITTEN in d.tags]  # scans of handwriting are always Claude's
+        todo, local = [(d, n, "missing") for d, n in hand] + [(d, n, "weak") for d, n in weak], len(missing) - len(hand)
     else:
         todo, local = [(d, n, "missing") for d, n in missing] + [(d, n, "weak") for d, n in weak], 0
     records = pdf_conversion.claude_pages(view.subject)
@@ -422,7 +692,7 @@ def _for_claude(view) -> tuple[list[tuple[object, int, str]], int]:
     return todo, local
 
 
-def _accepted_note(view) -> str:
+def _accepted_note(view, brief: bool = False) -> str:
     from .services import pdf_conversion
 
     by_key = {d.key: d.ref for d in view.documents}
@@ -435,6 +705,10 @@ def _accepted_note(view) -> str:
         ]
 
     accepted, skipped = pages(pdf_conversion.ACCEPTED_WITH_WARNING, "warning"), pages(pdf_conversion.SKIPPED, "reason")
+    if brief:
+        if not (accepted or skipped):
+            return ""
+        return f"Data gaps: {len(accepted)} pages accepted with a warning (e.g. numbers missing), {len(skipped)} skipped; check a cited page against the original. List: next_step with details true."
     return "\n".join(filter(None, [
         f"Accepted with a warning, not served again: {', '.join(accepted)}." if accepted else "",
         f"Skipped, keeping their earlier conversion: {', '.join(skipped)}." if skipped else "",
@@ -501,6 +775,10 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
         where = _where_numbers(page, view_page.check.missing_numbers)
         if where:
             head += f"\nWhere the missing numbers are: {where}. If one is not on the page, call skip_page."
+    if note_scans_tag(document):
+        head += ("  (my handwritten notes, scanned: transcribe the handwriting word for word, formulas in LaTeX, sketches as "
+                 "[Figure: …]; mark what you cannot read as [unleserlich]; a note like \"kommt dran!\" is an exam signal)")
+        as_image = True
     entry = [_text(head)]
     if as_image:
         pixmap = page.get_pixmap(dpi=TIGHT_DPI if tight else IMAGE_DPI)
@@ -515,6 +793,12 @@ def _page_entry(document, number: int, why: str, page, tight: bool) -> list[dict
     if why == "weak" and view_page and view_page.markdown:
         entry.append(_text(f"The earlier Markdown, to correct:\n```markdown\n{view_page.markdown.strip()}\n```"))
     return entry
+
+
+def note_scans_tag(document) -> bool:
+    from .services import note_scans
+
+    return note_scans.TAG in (document.tags or ())
 
 
 def _region(rect, page_rect) -> str:
@@ -548,10 +832,14 @@ def pages_to_convert(subject: str, max_pages: int = PAGES_PER_CALL, tight: bool 
 
     from .services import pdf_conversion
 
+    from .services import note_scans
+
     target = _subject(subject)
+    filed = note_scans.collect(target)  # scans from the iPhone that landed in the inbox
     view = _load(target)
     todo, local = _for_claude(view)
-    local_note = f"{local} pages are being converted on this Mac by UniVerse itself (it catches up in the background while it runs); leave those alone." if local else ""
+    local_note = ("Filed from the scan inbox: " + "; ".join(filed) + ". ") if filed else ""
+    local_note += f"{local} pages are being converted on this Mac by UniVerse itself (it catches up in the background while it runs); leave those alone." if local else ""
     if not todo:
         return [_text(" ".join(filter(None, ["Nothing for you to convert.", local_note])))]
     count = max(1, min(int(max_pages), MAX_PAGES_PER_CALL))
@@ -625,8 +913,13 @@ MODELS = {
 TIP_HOW = "Switch with the model menu under the message box; a new chat is not needed."
 
 
-def _advice(step: str) -> str:
+def _advice(step: str, events: list | None = None) -> str:
     model, why = MODELS[step]
+    if step == "tutor" and events:
+        from .services import continuity
+
+        if better := continuity.better_model(events):
+            model, why = better
     return f"Recommended model: {model}, because {why}. {TIP_HOW}"
 
 
@@ -642,14 +935,17 @@ def _sorting_note(target) -> str:
     return f"Sorting side talk is yours (the student chose Claude): {len(waiting)} lecture(s) with unsorted lines ({names}). Use segments_to_sort and submit_sorted first; it is cheap (Haiku is enough)."
 
 
-def next_step(subject: str, tight: bool = False) -> str:
-    """What to do next for a subject, and which model fits it: the first call of every chat.
-    Pages taken out of the queue (accepted with a warning, or skipped) are named at the end."""
+def next_step(subject: str, tight: bool = False, details: bool = False) -> str:
+    """What to do next for a subject, and which model fits it. Pages taken out of the queue
+    (accepted with a warning, or skipped) are named at the end while there is material to
+    process or ``details`` asks for them; otherwise they are one line, so studying stays quiet."""
     step = _next_step(subject, tight)
     sorting = _sorting_note(_subject(subject))
     if sorting:
         step = f"{sorting}\n{step}"
-    settled = _accepted_note(_load(_subject(subject)))
+    view = _load(_subject(subject))
+    studying = ": Everything is processed." in step  # nothing to convert or process: quiet
+    settled = _accepted_note(view, brief=studying and not details)
     return f"{step}\n{settled}" if settled else step
 
 
@@ -695,10 +991,10 @@ def _next_step(subject: str, tight: bool) -> str:
         cards = practice.replay(knowledge, store.events())
         mode, why = study_modes.recommend(knowledge, cards, datetime.now(), claude_export._exam_date(view))
         what = (
-            f"Everything is processed. Study: call study with mode {mode} ({study_modes.MODES[mode].name}), because {why}. "
+            f"Everything is processed. Study: call start_session with mode {mode} ({study_modes.MODES[mode].name}), because {why}. "
             "Other modes: learn, gaps, review, mock, final; or weak_spot_round for new questions in the app." + local_note
         )
-        return f"Next for {target.name}: {what}\n{_advice('tutor')}"
+        return f"Next for {target.name}: {what}\n{_advice('tutor', StudyStore(target).events())}"
     return f"Next for {target.name}: nothing to do yet; add slides or recordings in UniVerse first.{local_note}\n{_advice('nothing')}"
 
 
@@ -752,6 +1048,7 @@ Mit Subagents (nur wenn du welche starten kannst, z. B. in Claude Code oder Cowo
 # --- MCP ---------------------------------------------------------------------
 
 _SUBJECT = {"type": "string", "description": "The subject's name, as list_subjects shows it."}
+ERROR_TYPES = ("begriff", "konzept", "verwechslung", "rechnung", "einheit_vorzeichen", "unvollstaendig", "struktur", "formal")
 
 TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     "list_subjects": (list_subjects, "The student's subjects in UniVerse, with lectures, objectives, questions and exam date.", {}, []),
@@ -764,9 +1061,14 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "next_step": (
         next_step,
-        "Call this first, before any other work on a subject: what to do next and which Claude model fits it. "
-        "Tell the student the recommendation before you start.",
-        {"subject": _SUBJECT, "tight": {"type": "boolean", "description": "The student's usage limit is scarce."}},
+        "What to do next for a subject (convert pages, a study round, or which study mode) and which Claude model fits it. "
+        "Call it before processing new material. When the student just wants to study a subject, call start_session instead. "
+        "Mention the model in one line only if you are not the recommended one.",
+        {
+            "subject": _SUBJECT,
+            "tight": {"type": "boolean", "description": "The student's usage limit is scarce."},
+            "details": {"type": "boolean", "description": "List every page accepted with a warning or skipped (data gaps) instead of a one-line count."},
+        },
         ["subject"],
     ),
     "start_round": (
@@ -800,9 +1102,305 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
     ),
     "weak_spot_round": (
         weak_spot_round,
-        "A prompt for new questions on the student's weakest topics (kind questions), or for an interactive tutor session "
-        "(kind session), from their practice history. The answer goes back with submit_reply.",
+        "Only when the student explicitly asks for new practice questions for the app: a prompt for new questions on their "
+        "weakest topics (kind questions), from their practice history; the answer goes back with submit_reply. "
+        "Not for studying: to study or be quizzed, call start_session. kind session is the older tutor prompt, kept for compatibility.",
         {"subject": _SUBJECT, "kind": {"type": "string", "enum": ["questions", "session"]}},
+        ["subject"],
+    ),
+    "start_session": (
+        start_session,
+        "The entry point for studying: call it whenever the student names a subject with \"lernen\", \"auto\", \"weiter\" "
+        "or \"abfragen\", and start right away, without listing options or generating question sets. Returns, in one "
+        "small brief, the student's learning profile (it overrides your habits), exam facts, the plan with Dauerbrenner, "
+        "the question left open in the last chat, a warm-up and the checklist with its sources. Use only UniVerse material "
+        "and mark your own additions as yours. Ask with log_question, save each answer with log_answer.",
+        {
+            "subject": _SUBJECT,
+            "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final", "dauerbrenner"], "description": "Default auto."},
+            "minutes": {"type": "integer", "description": "How long the student has."},
+            "style": {
+                "type": "string", "enum": ["NEW", "RECALL", "APPLY", "CALC", "CONFUSABLE", "TERMS", "LAST_MINUTE"],
+                "description": "Only when the student asks for a way of teaching for all objectives; otherwise each objective gets its own.",
+            },
+        },
+        ["subject"],
+    ),
+    "log_question": (
+        log_question,
+        "Notes a question right after you ask it, so a new chat can continue with it if the answer never came. "
+        "Then save the answer with log_answer.",
+        {
+            "subject": _SUBJECT,
+            "objective": {"type": "string", "description": "The objective id, e.g. L01-o024."},
+            "question": {"type": "string", "description": "The question as you asked it."},
+        },
+        ["subject", "objective", "question"],
+    ),
+    "profile_get": (
+        profile_get,
+        "The student's learning profile (how to teach, ask and grade), merged from defaults, global and subject, with open proposals.",
+        {"subject": {"type": "string", "description": "Optional: include that subject's own settings."}},
+        [],
+    ),
+    "onboarding": (
+        onboarding,
+        "Saves a new student's answers to the onboarding questions in the brief, once: density (minimal, knapp, normal, "
+        "ausführlich), presentation (tabellen, fließtext, bilder), language (de, en), prior knowledge in this subject "
+        "(keins, etwas, gut; keins starts every objective in mode NEW). Afterwards the profile learns from signals.",
+        {
+            "answers": {"type": "object", "description": "{density, presentation, language, prior}: only what the student answered."},
+            "subject": {"type": "string", "description": "The subject, needed for prior."},
+        },
+        ["answers"],
+    ),
+    "profile_update": (
+        profile_update,
+        "Changes the learning profile. proposed_by student (they asked for it): applies now. proposed_by claude (you "
+        "inferred it, e.g. they said \"nicht verstanden\" twice after dense input): saved as a proposal, ask once, then "
+        "confirm or reject it by id. patch takes dotted keys, e.g. {\"math.formulas\": \"latex\"}; null removes a value.",
+        {
+            "scope": {"type": "string", "enum": ["global", "subject"], "description": "global (default) or just this subject."},
+            "patch": {"type": "object", "description": "The values to change."},
+            "reason": {"type": "string", "description": "Why, in a few words (what the student said or did)."},
+            "proposed_by": {"type": "string", "enum": ["student", "claude"]},
+            "subject": {"type": "string", "description": "For scope subject, and to find a subject's proposal."},
+            "confirm": {"type": "string", "description": "A proposal id the student said yes to."},
+            "reject": {"type": "string", "description": "A proposal id the student said no to."},
+        },
+        [],
+    ),
+    "plan_get": (
+        plan_get,
+        "The subject's study plan: topics in an order that builds up, per lecturer, with status from the answers "
+        "(✅ recall ≥ 80% and 2 right answers without help, 🟡 started, ⬜ open, ⏭ skipped), Dauerbrenner and the log.",
+        {"subject": _SUBJECT, "detail": {"type": "boolean", "description": "Also each objective's status."}},
+        ["subject"],
+    ),
+    "plan_update": (
+        plan_update,
+        "Sets what the data cannot know: the topic order, a topic's status by hand (skip when the student says it is not "
+        "relevant; auto to go back), a one-line log at the end of a block, Dauerbrenner added or removed by hand. "
+        "Saving once also retires the old t_lernplan guide.",
+        {
+            "subject": _SUBJECT,
+            "order": {"type": "array", "items": {"type": "string"}, "description": "Topic ids, first to last."},
+            "status": {"type": "object", "description": "Topic id → done, started, open, skip or auto."},
+            "log": {"type": "string", "description": "What was done in this block, one line."},
+            "add_dauerbrenner": {"type": "array", "items": {"type": "string"}},
+            "remove_dauerbrenner": {"type": "array", "items": {"type": "string"}},
+            "unskip": {"type": "array", "items": {"type": "string"}, "description": "Objectives skipped with log_signal not_relevant, back in."},
+        },
+        ["subject"],
+    ),
+    "log_signal": (
+        log_signal,
+        "Saves what the student just showed about how the teaching lands, and says how to react. not_understood (\"nicht "
+        "verstanden\", \"keine ahnung was du willst\"): less dense input for that topic. no_prior_knowledge (\"keine ahnung "
+        "von dem fach\"): mode NEW for the subject or topic. too_much (\"zu wirr\"). is_relevant (\"ist das relevant?\"). "
+        "not_relevant (\"nicht relevant für die klausur\"): skips the objective or topic, still shown in the plan. objection "
+        "(a reasoned objection to your question). used_notes. next (\"weiter\"). presentation (\"mach das grafisch\", "
+        "\"formeln schöner\"; pass patch for the profile). fatigue (shorter answers, evening). The same signal on two days "
+        "becomes a profile proposal.",
+        {
+            "subject": _SUBJECT,
+            "signal": {"type": "string", "enum": ["not_understood", "no_prior_knowledge", "too_much", "is_relevant", "not_relevant",
+                                                  "objection", "used_notes", "next", "presentation", "fatigue"]},
+            "objective": {"type": "string", "description": "The objective it is about, if any."},
+            "topic": {"type": "string", "description": "The topic, if no objective (no_prior_knowledge without both: the whole subject)."},
+            "note": {"type": "string", "description": "The student's words, short."},
+            "patch": {"type": "object", "description": "presentation only: the profile change it suggests, e.g. {\"math.formulas\": \"latex\"}."},
+        },
+        ["subject", "signal"],
+    ),
+    "key_terms_update": (
+        key_terms_update,
+        "Sets an objective's key terms: the slide terms an answer must use when the question asks for them (synonyms "
+        "and English count). Also its kind (calc, procedure and formula are taught with a worked example). Mix-ups "
+        "logged with log_answer term_mixup are added on their own.",
+        {
+            "subject": _SUBJECT,
+            "objective": {"type": "string"},
+            "add": {"type": "array", "items": {"type": "object"}, "description": "[{term, synonyms_de[], synonyms_en[], src}]"},
+            "remove": {"type": "array", "items": {"type": "string"}, "description": "Terms to drop."},
+            "kind": {"type": "string", "enum": ["concept", "list", "model_2x2", "procedure", "formula", "calc", "definition", "auto"]},
+            "needs_visual": {"type": "boolean", "description": "Best shown as a picture."},
+            "has_axes": {"type": "boolean", "description": "A graph or matrix with axes: draw it for real."},
+        },
+        ["subject", "objective"],
+    ),
+    "lecturer_profile_update": (
+        lecturer_profile_update,
+        "The lecturer's rules, per lecturer: definitions (verbatim, meaning, not_tested), terms_strictness, notation, "
+        "solution_style, rounding, units, question_types, aids, emphasis. From the material: proposed_by claude with the "
+        "id that says so (R22@7520, EX15.p1), then the student confirms; what the student says: proposed_by student. "
+        "In grading these beat the student's taste. Returns the profiles.",
+        {
+            "subject": _SUBJECT,
+            "lecturer": {"type": "string", "description": "The lecturer's name or PR id; empty when the subject has none set."},
+            "values": {"type": "object", "description": "Field → value; null removes it."},
+            "evidence": {"type": "string", "description": "The id that says so."},
+            "proposed_by": {"type": "string", "enum": ["student", "claude"]},
+            "confirm": {"type": "array", "items": {"type": "string"}, "description": "Fields the student confirmed."},
+            "reject": {"type": "array", "items": {"type": "string"}, "description": "Fields the student rejected."},
+        },
+        ["subject"],
+    ),
+    "session_summary": (
+        session_summary,
+        "At the end of a block, and whenever the chat may end: what you explained, which pictures and analogies worked, "
+        "the density that fit, what is open, your model name and the student's verdict (good, ok, bad). The next chat "
+        "starts from the last two, so it teaches the same way.",
+        {
+            "subject": _SUBJECT,
+            "explained": {"type": "string"},
+            "worked": {"type": "string", "description": "Pictures, analogies, formats that landed."},
+            "density": {"type": "string", "description": "How dense the input could be."},
+            "open_points": {"type": "string"},
+            "model": {"type": "string", "description": "The model you are, e.g. Claude Opus 5.5."},
+            "rating": {"type": "string", "enum": ["good", "ok", "bad"]},
+            "aborted": {"type": "boolean", "description": "The block broke off."},
+        },
+        ["subject", "explained"],
+    ),
+    "style_example": (
+        style_example,
+        "The student marked a message of yours as good (\"gut so, merken\"): keep it as the template for its kind "
+        "(input_question, grading, worked_solution, overview). New chats follow it.",
+        {
+            "subject": _SUBJECT,
+            "kind": {"type": "string", "enum": ["input_question", "grading", "worked_solution", "overview"]},
+            "text": {"type": "string", "description": "Your message, as sent."},
+            "note": {"type": "string", "description": "What the student liked about it."},
+        },
+        ["subject", "kind", "text"],
+    ),
+    "get_objective": (
+        get_objective,
+        "One objective with everything behind it: its mode and presentation, key terms, confusable pairs, relevance with "
+        "the evidence ids, slide excerpts with [[SLxx p.yy]] markers, transcript lines, exam tasks, stems asked before and "
+        "the student's wrong answers. Use it instead of reading exports.",
+        {"subject": _SUBJECT, "objective": {"type": "string", "description": "The objective id, e.g. L01-o012."}},
+        ["subject", "objective"],
+    ),
+    "search_material": (
+        search_material,
+        "Finds words in the subject's slides (SL), exams (EX), tasks (TK), other documents (DO), transcripts (R) and notes "
+        "(N): each hit with its id and a line of context. Use it instead of grep.",
+        {
+            "subject": _SUBJECT,
+            "query": {"type": "string", "description": "Words that must all occur."},
+            "kinds": {"type": "array", "items": {"type": "string", "enum": ["SL", "EX", "TK", "DO", "R", "N"]}},
+            "lecture": {"type": "string", "description": "Only this lecture, e.g. L03."},
+        },
+        ["subject", "query"],
+    ),
+    "get_page": (
+        get_page,
+        "One page as Markdown with its data gaps, plus the page image when it has figures, formulas or tables (or pass "
+        "image), so you can read axis labels yourself.",
+        {
+            "subject": _SUBJECT,
+            "page": {"type": "string", "description": "Like SL34.p9."},
+            "image": {"type": "boolean", "description": "Force the image on or off."},
+        },
+        ["subject", "page"],
+    ),
+    "flag_question": (
+        flag_question,
+        "A stored question is faulty: wrong, ambiguous, not_in_material (answers to it stop counting) or irrelevant (just "
+        "not asked again). Use it when the student's reasoned objection holds.",
+        {
+            "subject": _SUBJECT,
+            "question": {"type": "string", "description": "The question id, e.g. q_L03_004."},
+            "reason": {"type": "string", "enum": ["wrong", "ambiguous", "not_in_material", "irrelevant"]},
+            "note": {"type": "string"},
+        },
+        ["subject", "question", "reason"],
+    ),
+    "mock_exam": (
+        mock_exam,
+        "A mock exam built like the real one (structure from the exam facts, unseen questions, points), keys kept in "
+        "UniVerse. Post it in one go; no hints until all answers are in. Then grade_mock.",
+        {"subject": _SUBJECT, "minutes": {"type": "integer", "description": "Default: the exam's length."}},
+        ["subject"],
+    ),
+    "grade_mock": (
+        grade_mock,
+        "Grades the open mock exam in two calls: first answers [{n, answer}] (from the photo or chat; plus extra_tasks "
+        "[{n, stem, objective, points, key}] for tasks you wrote), which returns the keys; then points [{n, points, "
+        "error_types}], which saves one attempt per task, closes it and keeps the result in the history.",
+        {
+            "subject": _SUBJECT,
+            "answers": {"type": "array", "items": {"type": "object"}},
+            "points": {"type": "array", "items": {"type": "object"}},
+            "extra_tasks": {"type": "array", "items": {"type": "object"}},
+        },
+        ["subject"],
+    ),
+    "save_note": (
+        save_note,
+        "Keeps what you make while studying in UniVerse, never in a Claude document: overview, concept_map, mnemonic, "
+        "formula_sheet, cheatsheet_page, current_affairs (needs source and date). Same kind and title again updates it.",
+        {
+            "subject": _SUBJECT,
+            "kind": {"type": "string", "enum": ["overview", "concept_map", "mnemonic", "formula_sheet", "cheatsheet_page", "current_affairs"]},
+            "title": {"type": "string"},
+            "md": {"type": "string", "description": "The note as Markdown (LaTeX for formulas)."},
+            "svg": {"type": "string", "description": "Optional drawing, the SVG document."},
+            "objectives": {"type": "array", "items": {"type": "string"}},
+            "source": {"type": "string"},
+            "date": {"type": "string"},
+        },
+        ["subject", "kind", "title", "md"],
+    ),
+    "list_notes": (
+        list_notes,
+        "The notes saved in UniVerse for a subject; read one with read \"kind/slug\".",
+        {"subject": _SUBJECT, "kind": {"type": "string"}, "read": {"type": "string", "description": "e.g. mnemonic/osi-schichten"}},
+        ["subject"],
+    ),
+    "cheatsheet_update": (
+        cheatsheet_update,
+        "The cheat-sheet planner: how many pages are allowed, what goes on each page, which objectives it covers, and "
+        "whether the student's handwritten page was checked (they send a photo: compare, then checked true). Returns the "
+        "plan with the central objectives on no page yet.",
+        {
+            "subject": _SUBJECT,
+            "page": {"type": "integer"},
+            "title": {"type": "string"},
+            "md": {"type": "string", "description": "The page's content; new content resets checked."},
+            "objectives": {"type": "array", "items": {"type": "string"}},
+            "checked": {"type": "boolean"},
+            "pages_allowed": {"type": "integer"},
+            "note": {"type": "string", "description": "What to fix on the handwritten page."},
+        },
+        ["subject"],
+    ),
+    "set_exam_facts": (
+        set_exam_facts,
+        "Saves an exam fact once so it is never asked again: calculator, formula_sheet, cheat_sheet, structure (parts and "
+        "points), points, rounding, definitions (tested / not_tested), solution_style (the lecturer's write-up rules), "
+        "excluded_sources (e.g. another lecturer's old exam EX14). null removes one.",
+        {
+            "subject": _SUBJECT,
+            "facts": {"type": "object"},
+            "source": {"type": "string", "description": "Where it comes from: the student, or an id like R22@7520."},
+            "status": {"type": "string", "enum": ["confirmed_by_student", "from_material", "guessed"]},
+        },
+        ["subject", "facts"],
+    ),
+    "confusable_update": (
+        confusable_update,
+        "Saves objectives the student mixes up (Ansoff vs. BCG, NAT vs. ARP) with what tells them apart; they are "
+        "then asked side by side. Confusions logged with log_answer confused_with count on their own.",
+        {
+            "subject": _SUBJECT,
+            "members": {"type": "array", "items": {"type": "string"}, "description": "Two or more objective ids."},
+            "distinguishing_feature": {"type": "string"},
+            "src": {"type": "string", "description": "Where it says so, e.g. SL20.p76."},
+            "remove": {"type": "string", "description": "The id of a pair set by hand, to delete it."},
+        },
         ["subject"],
     ),
     "study": (
@@ -812,7 +1410,8 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
         "gaps (Lücken schließen): what they answered wrong or blank. review (Wiederholen): quick recall of what is fading. "
         "mock (Probeklausur): an exam under exam conditions, graded at the end. final (Endspurt): cheat sheet and quick check "
         "for the last day or two. auto: the mode that helps most now. Follow the prompt it returns and log every answer "
-        "with log_answer. Calling it again the same day continues an unfinished session of that mode.",
+        "with log_answer. Calling it again the same day continues an unfinished session of that mode. "
+        "For a new chat, start_session is the better entry: it adds the profile, plan and the open question.",
         {
             "subject": _SUBJECT,
             "mode": {"type": "string", "enum": ["auto", "learn", "gaps", "review", "mock", "final"], "description": "Default auto."},
@@ -833,6 +1432,18 @@ TOOLS: dict[str, tuple[Callable, str, dict, list[str]]] = {
             "score": {"type": "number", "description": "0 to 1, strictly against the slides."},
             "confidence": {"type": "string", "enum": ["sure", "unsure", "guess"], "description": "How sure the student said they were, if asked."},
             "hints": {"type": "integer", "description": "Hints given before this answer."},
+            "assisted": {
+                "type": "string", "enum": ["none", "hint", "solution", "notes"],
+                "description": "What helped: hint (right only after a hint, counts half), solution (you had to give it), notes (they looked it up). The last two count as wrong.",
+            },
+            "error_types": {
+                "type": "array", "items": {"type": "string", "enum": list(ERROR_TYPES)},
+                "description": "What went wrong, if anything. formal is a formality and costs no points (e.g. a missing ×100).",
+            },
+            "term_mixup": {
+                "type": "object", "description": "A wrong term: {said: what the student wrote, slide_term: the slide's term}. Becomes a key term.",
+            },
+            "confused_with": {"type": "string", "description": "The objective the student mixed this one up with."},
         },
         ["subject", "objective", "question", "answer", "score"],
     ),
@@ -897,9 +1508,23 @@ def _text(text: str) -> dict:
     return {"type": "text", "text": text}
 
 
+READ_ONLY = frozenset({
+    "list_subjects", "next_step", "todos", "read_material", "profile_get", "plan_get", "get_objective", "search_material",
+    "get_page", "list_notes",
+})
+IDEMPOTENT = frozenset({"onboarding", "lecturer_profile_update", "profile_update", "plan_update", "key_terms_update", "confusable_update", "save_note", "cheatsheet_update", "set_exam_facts"})
+
+
+def _annotations(name: str) -> dict:
+    if name in READ_ONLY:
+        return {"readOnlyHint": True}
+    return {"readOnlyHint": False, "destructiveHint": False, **({"idempotentHint": True} if name in IDEMPOTENT else {})}
+
+
 def _tool_list() -> list[dict]:
     return [
-        {"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required}}
+        {"name": name, "description": description, "inputSchema": {"type": "object", "properties": properties, "required": required},
+         "annotations": _annotations(name)}
         for name, (_, description, properties, required) in TOOLS.items()
     ]
 

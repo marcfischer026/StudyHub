@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from . import practice
+from . import practice, presence
 from .practice import WEAK_RECALL, Card
 
 SESSION_FILE = "mcp study session.json"
@@ -80,6 +80,11 @@ definition, list or formula from the slides, and the trap the student fell into,
 2. Then one quick check question per objective, in order. Log each answer with log_answer. Wrong: correct it in one \
 sentence and move on; no long explanations today.""",
     ),
+    "dauerbrenner": Mode(
+        "dauerbrenner", "Dauerbrenner", "only what keeps going wrong, mixed", 20, 2.0,
+        """Mixed recall of the Dauerbrenner below, in this order (confusable ones come side by side on purpose). One \
+question each, no input first; wrong: a hint, then the answer in two sentences. Log every answer with log_answer.""",
+    ),
 }
 
 COMMON_RULES = """<rules>
@@ -130,12 +135,17 @@ def _spread(items: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
     return out
 
 
-def checklist(mode: str, knowledge, cards: dict[str, Card], now: datetime, count: int) -> list[dict]:
-    """The objectives a session in ``mode`` works through, in order."""
-    objectives = practice._active_objectives(knowledge)
+def checklist(mode: str, knowledge, cards: dict[str, Card], now: datetime, count: int, skipped=frozenset(), events=None) -> list[dict]:
+    """The objectives a session in ``mode`` works through, in order. ``skipped``: called not
+    relevant by the student, never put on a checklist."""
+    objectives = {k: o for k, o in practice._active_objectives(knowledge).items() if k not in skipped}
     relevant = _exam_relevant(objectives)
     imp = practice._importance
-    if mode == "learn":
+    if mode == "dauerbrenner":
+        from . import plan as plans
+
+        chosen = [(d["id"], objectives[d["id"]]) for d in plans.dauerbrenner(knowledge, events or [], skipped=skipped) if d["id"] in objectives]
+    elif mode == "learn":
         chosen = sorted(((k, o) for k, o in relevant.items() if not (cards.get(k) and cards[k].attempts)), key=lambda i: (-imp(i[1]), i[0]))
     elif mode == "gaps":
         chosen = [(o["id"], o) for o in practice.weakest(knowledge, cards, now) if o["id"] in objectives and _weak(cards.get(o["id"]), now)]
@@ -156,9 +166,9 @@ def checklist(mode: str, knowledge, cards: dict[str, Card], now: datetime, count
     return [dict(o, id=k) for k, o in chosen[: max(1, count)]]
 
 
-def recommend(knowledge, cards: dict[str, Card], now: datetime, exam_date: date | None) -> tuple[str, str]:
+def recommend(knowledge, cards: dict[str, Card], now: datetime, exam_date: date | None, skipped=frozenset()) -> tuple[str, str]:
     """The mode that helps most now, and why, in one sentence."""
-    objectives = practice._active_objectives(knowledge)
+    objectives = {k: o for k, o in practice._active_objectives(knowledge).items() if k not in skipped}
     relevant = _exam_relevant(objectives)
     days = (exam_date - now.date()).days if exam_date and exam_date >= now.date() else None
     never = [k for k, o in relevant.items() if not (cards.get(k) and cards[k].attempts)]
@@ -215,7 +225,7 @@ def status_line(session: dict) -> str:
         right = sum(1 for item in items if (item.get("score") or 0) >= practice.PASS)
         return (
             f"Checklist finished: all {len(items)} objectives of this {mode.name} session were asked and answered "
-            f"({right} right at the last try). Tell the student, sum up the gaps in two or three lines, and suggest the next mode (call study with mode auto)."
+            f"({right} right at the last try). Tell the student, sum up the gaps in two or three lines, and suggest the next mode (call start_session with mode auto)."
         )
     nxt = left[0]
     return f"{len(items) - len(left)} of {len(items)} objectives done. Next: {nxt['id']}: {nxt['statement']}. Still open: {', '.join(i['id'] for i in left)}."
@@ -234,20 +244,45 @@ def _wrong_lines(knowledge, events: list[dict], ids: set[str]) -> dict[str, list
 # --- what the MCP tools do -----------------------------------------------------------
 
 SOURCE_CHARS = 60_000  # about 15,000 tokens of slides and transcript for the checklist
+MORE_SOURCES = "(Their sources come when you call start_session (or study) again with the same mode, once the objectives above are done.)\n"
 
 
-def start(subject, view, store, mode: str, minutes: int | None = None, now: datetime | None = None) -> str:
+def _side_by_side(chosen: list[dict], pairs: list[dict]) -> list[dict]:
+    """Confusable objectives on one checklist come right after each other (mixed practice, D2)."""
+    from . import didactics
+
+    partners = didactics.partners(pairs)
+    by_id = {o["id"]: o for o in chosen}
+    out, placed = [], set()
+    for objective in chosen:
+        if objective["id"] in placed:
+            continue
+        out.append(objective)
+        placed.add(objective["id"])
+        for pair in partners.get(objective["id"], []):
+            for member in pair["members"]:
+                if member in by_id and member not in placed:
+                    out.append(by_id[member])
+                    placed.add(member)
+    return out
+
+
+def start(subject, view, store, mode: str, minutes: int | None = None, now: datetime | None = None, max_chars: int | None = None,
+          style: str = "") -> str:
     """The prompt for a session in ``mode`` ("auto" picks one). An unfinished session of the same
-    mode from today goes on where it stopped instead of starting over."""
-    from . import claude_export
+    mode from today goes on where it stopped instead of starting over. Each objective carries its
+    teaching mode (didactics); ``style`` forces one for all, when the student asks for it."""
+    from . import claude_export, didactics
+    from . import plan as plans
 
     now = now or datetime.now()
     knowledge, events = store.knowledge(), store.events()
     cards = practice.replay(knowledge, events)
     exam_date = claude_export._exam_date(view)
+    skipped = plans.skipped_objectives(subject, knowledge)
     reason = ""
     if mode == "auto":
-        mode, reason = recommend(knowledge, cards, now, exam_date)
+        mode, reason = recommend(knowledge, cards, now, exam_date, skipped)
     if mode not in MODES:
         raise ValueError(f"mode is one of auto, {', '.join(MODES)}")
     spec = MODES[mode]
@@ -258,9 +293,9 @@ def start(subject, view, store, mode: str, minutes: int | None = None, now: date
     resumed = bool(session and session.get("mode") == mode and open_items(session) and str(session.get("day")) == now.date().isoformat())
     if not resumed:
         count = min(MAX_ITEMS, max(1, round(minutes / spec.per_item)))
-        chosen = checklist(mode, knowledge, cards, now, count)
+        chosen = _side_by_side(checklist(mode, knowledge, cards, now, count, skipped, events), didactics.confusables(subject, knowledge, events))
         if not chosen:
-            other, why = recommend(knowledge, cards, now, exam_date)
+            other, why = recommend(knowledge, cards, now, exam_date, skipped)
             return f"Nothing to do in mode {mode} ({spec.name}) right now. Suggested instead: {other} ({MODES[other].name}), because {why}."
         session = {
             "mode": mode, "day": now.date().isoformat(), "started": now.isoformat(timespec="seconds"), "minutes": minutes,
@@ -274,22 +309,37 @@ def start(subject, view, store, mode: str, minutes: int | None = None, now: date
     for i in ids:
         card = cards.get(i)
         if card and card.memory:
-            extra.setdefault(i, []).insert(0, f"My record: recall {practice.recall_of(card, now):.0%}, {card.attempts} answers, {card.correct} right, {card.lapses} wrong.")
+            extra.setdefault(i, []).insert(0, f"My record: recall {practice.recall_of(card, now):.0%}, {card.attempts} answers, {card.correct} right, {card.lapses:g} wrong.")
+    ctx = didactics.context(subject, view, knowledge, events, cards, now, style)
+    teaching, used = didactics.objective_notes(subject, knowledge, events, cards, ids, ctx)
+    from . import material
+
+    for i, lines in teaching.items():
+        extra[i] = lines + ["Relevance: " + " ".join(material.relevance(subject, view, knowledge, i))] + extra.get(i, [])
+    modes = didactics.modes_block(used, didactics.offers(knowledge, events, now, didactics.confusables(subject, knowledge, events)))
     outgoing = claude_export._outgoing(view, knowledge)
-    sources = claude_export.objective_sources(view, outgoing, [t for t in targets], SOURCE_CHARS, "# The checklist with its sources\n\n", extra)
     head = HEAD.format(subject=view.name, exam=claude_export._exam_sentence(view, now), name=spec.name, purpose=spec.purpose, minutes=minutes)
     checklist_lines = "\n".join(f"{n}. {item['id']}: {item['statement']}" for n, item in enumerate(session["items"], start=1) if not item.get("done"))
     note = f"\nPicked automatically because {reason}." if reason else ""
     if resumed:
         note += f"\nThis continues today's session: {status_line(session)}"
-    return (
-        f"{head}{note}\n\n<documents>\n{sources}</documents>\n\n<checklist>\n{checklist_lines}\n</checklist>\n\n"
-        f"<task>\n{spec.task}\n</task>\n\n{COMMON_RULES.format(subject=view.name)}\n\n"
+    before = f"{head}{note}\n\n<documents>\n"
+    after = (
+        f"</documents>\n\n<checklist>\n{checklist_lines}\n</checklist>\n\n"
+        f"<task>\n{spec.task}\n</task>\n\n" + (f"{modes}\n\n" if modes else "") + f"{COMMON_RULES.format(subject=view.name)}\n\n"
         f"Start now with a one-line overview for the student (mode, how many objectives, about how long), then the first objective."
     )
+    room = SOURCE_CHARS if max_chars is None else max(2_000, min(SOURCE_CHARS, max_chars - len(before) - len(after) - len(MORE_SOURCES)))
+    sources = claude_export.objective_sources(view, outgoing, [t for t in targets], room, "# The checklist with its sources\n\n", extra)
+    if "left out to keep this short" in sources:
+        sources += MORE_SOURCES
+    return before + sources + after
 
 
-def log(subject, store, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0, now: datetime | None = None) -> str:
+def log(
+    subject, store, objective: str, question: str, answer: str, score: float, confidence: str = "", hints: int = 0, now: datetime | None = None,
+    assisted: str = "", error_types: list | None = None, term_mixup: dict | None = None, confused_with: str = "",
+) -> str:
     """Saves one answer as a practice attempt and says what is still open in the session."""
     knowledge = store.knowledge()
     objectives = practice._active_objectives(knowledge)
@@ -304,20 +354,42 @@ def log(subject, store, objective: str, question: str, answer: str, score: float
     confidence = confidence if confidence in ("sure", "unsure", "guess") else ""
     session = load_session(subject)
     mode = session["mode"] if session else "chat"
-    rating = practice.rating_for(score, confidence, int(hints or 0), {"type": "short"})
+    assisted = assisted if assisted in ("hint", "solution", "notes") else ("hint" if hints else "none")
+    right = score >= practice.PASS and assisted not in ("solution", "notes")
+    rating = practice.rating_for(score, confidence, int(hints or 0) + (assisted == "hint"), {"type": "short"}) if right else practice.AGAIN
+    extra = {"assisted": assisted} if assisted != "none" else {}
+    errors = [str(e).strip().lower() for e in (error_types or []) if str(e).strip()]
+    if errors:
+        extra["error_types"] = errors
+    if isinstance(term_mixup, dict) and str(term_mixup.get("slide_term") or "").strip():
+        extra["term_mixup"] = {"said": str(term_mixup.get("said") or "").strip()[:200], "slide_term": str(term_mixup["slide_term"]).strip()[:200]}
+        if "begriff" not in errors:
+            extra["error_types"] = [*errors, "begriff"]
+    if confused_with.strip():
+        other = practice._canon(confused_with.strip(), aliases)
+        if other in objectives and other != key:
+            extra["confused_with"] = other
+            if "verwechslung" not in extra.get("error_types", []):
+                extra["error_types"] = [*extra.get("error_types", errors), "verwechslung"]
+    timing = presence.answer_fields(store.events(), key, now)  # A1: only the minutes the student was really there
+    extra.update(timing)
+    away = int(timing.get("away_s") or 0) // 60
+    recap = (f" The student was away {away} min before this answer: start the next question with a short recap."
+             if away >= presence.RECAP_MINUTES else "")
     store.append_event(
         "attempt", q="", o=key, topic=objectives[key].get("topic", ""), mode=f"claude-{mode}", stem=question.strip()[:1000], qtype="short",
-        answer=answer, correct=score >= practice.PASS, score=score, confidence=confidence, hints=int(hints or 0), ms=0, by="claude", rating=rating,
+        answer=answer, correct=right, score=score, confidence=confidence, hints=int(hints or 0), ms=0, by="claude", rating=rating, **extra,
     )
     if not session:
-        return "Saved. (No study session is running: call study to start one.)"
+        return "Saved. (No study session is running: call start_session to start one.)" + recap
     item = next((i for i in session["items"] if i["id"] == key), None)
     if item is None:
-        return f"Saved, but {key} is not on this session's checklist. Back to the checklist: {status_line(session)}"
+        return f"Saved, but {key} is not on this session's checklist.{recap} Back to the checklist: {status_line(session)}"
     item["tries"] = int(item.get("tries") or 0) + 1
     item["score"] = score
     # Asked and answered: done. In learn and gaps a wrong answer gets one more go from another angle first.
-    item["done"] = score >= practice.PASS or session["mode"] not in ("learn", "gaps") or item["tries"] >= 2
+    item["done"] = right or session["mode"] not in ("learn", "gaps") or item["tries"] >= 2
     save_session(subject, session)
     retry = "" if item["done"] else f" Not right yet: explain what was missing and ask {key} once more from another angle."
-    return f"Saved ({'right' if score >= practice.PASS else 'wrong'}, {score:.0%}).{retry} {status_line(session)}"
+    help_note = f", {assisted}" if assisted != "none" else ""
+    return f"Saved ({'right' if right else 'wrong'}, {score:.0%}{help_note}).{retry}{recap} {status_line(session)}"

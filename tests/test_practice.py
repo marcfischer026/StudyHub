@@ -844,6 +844,58 @@ class SameDayWeakSpots(unittest.TestCase):
         self.assertEqual((cards["o"].correct, cards["o"].lapses), (1, 0))
 
 
+class AssistedAnswers(unittest.TestCase):
+    """B2: what the tutor judged wrong is a lapse, whatever rating came with it; help counts."""
+
+    def setUp(self):
+        self.k = knowledge(
+            [objective("w", importance=3), objective("h", importance=3), objective("s", importance=3), objective("ok"), objective("new", importance=3), objective("minor", importance=1)],
+            [question(f"q_{key}", key, type="short", answer="model") for key in ("w", "h", "s", "ok")],
+        )
+        self.events = [
+            # as Claude sent them on 18.12.: wrong, but rated 2 ("hard"), no hint count
+            {**attempt("q_w", NOW, score=0.6, by="claude", type="short"), "correct": False, "rating": 2},
+            attempt("q_h", NOW, score=1.0, by="claude", type="short", assisted="hint"),
+            attempt("q_s", NOW, score=1.0, by="claude", type="short", assisted="solution"),
+            attempt("q_ok", NOW, score=1.0, by="claude", type="short"),
+        ]
+        self.cards = practice.replay(self.k, self.events)
+        self.now = NOW + timedelta(minutes=30)
+
+    def test_a_wrong_verdict_is_a_lapse_even_with_a_hard_rating(self):
+        card = self.cards["w"]
+        self.assertEqual((card.correct, card.lapses), (0, 1))
+        self.assertEqual(practice.recall_of(card, self.now), 0.0)
+
+    def test_a_hint_counts_half_and_a_solution_fully(self):
+        self.assertEqual(self.cards["h"].lapses, 0.5)
+        self.assertEqual(practice.recall_of(self.cards["h"], self.now), 0.5)
+        self.assertEqual((self.cards["s"].correct, self.cards["s"].lapses), (0, 1))
+
+    def test_a_score_below_one_counts_in_part(self):
+        cards = practice.replay(self.k, [attempt("q_ok", NOW, score=0.7, by="claude", type="short")])
+        self.assertAlmostEqual(practice.recall_of(cards["ok"], self.now), 0.7)
+
+    def test_wrong_last_night_is_not_100_percent_this_morning(self):
+        evening = NOW.replace(hour=19)
+        cards = practice.replay(self.k, [{**attempt("q_w", evening, score=0.6, by="claude", type="short"), "correct": False, "rating": 2}])
+        self.assertEqual(practice.recall_of(cards["w"], evening + timedelta(hours=14)), 0.0)
+        later = evening + timedelta(days=1, hours=1)
+        self.assertEqual(practice.recall_of(cards["w"], later), fsrs.retrievability(cards["w"].memory, later))
+
+    def test_near_the_exam_never_practised_important_objectives_join_the_weakest(self):
+        ids = [o["id"] for o in practice.weakest(self.k, self.cards, self.now, include_new=True)]
+        self.assertEqual(ids[:2], ["s", "w"])  # wrong first, on a tie with the never-practised
+        self.assertIn("new", ids)
+        self.assertNotIn("minor", ids)
+        self.assertNotIn("new", [o["id"] for o in practice.weakest(self.k, self.cards, self.now)])
+        text = practice.progress_brief(self.k, self.events, self.cards, self.now, {"date": (NOW + timedelta(days=3)).date().isoformat()})
+        weakest = text[text.index("## Weakest objectives"):]
+        self.assertIn("- w (importance 3, recall 0%, 1 answers, 1 lapses)", weakest)
+        self.assertIn("- new (importance 3, never practised)", weakest)
+        self.assertIn("0.5 lapses", weakest)
+
+
 class Interfaces(unittest.TestCase):
     def test_knowledge_may_be_an_object(self):
         class Knowledge:
