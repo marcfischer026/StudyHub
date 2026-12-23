@@ -7,4 +7,4 @@ import concurrent.futures as _futures
 # LanceDB fails at import. Touching it here, before any Qt import, resolves it.
 _futures.ThreadPoolExecutor
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
